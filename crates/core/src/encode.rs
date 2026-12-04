@@ -6,6 +6,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::filters::FilterSettings;
+
 /// `--speed` (overrides the numeric preset).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Speed {
@@ -167,6 +169,8 @@ pub struct EncodeSettings {
     /// Quality zones (Auto-Boost output, display-only in v1 UI).
     pub zones: Vec<Zone>,
     pub grain: GrainSettings,
+    /// VapourSynth filter pipeline (Phase 2): denoise + resize + order.
+    pub filters: FilterSettings,
 }
 
 /// `--skip` / `--frames` for a short test encode of part of the source.
@@ -276,6 +280,7 @@ mod tests {
             two_pass: false,
             zones: Vec::new(),
             grain: GrainSettings::default(),
+            filters: Default::default(),
         }
     }
 

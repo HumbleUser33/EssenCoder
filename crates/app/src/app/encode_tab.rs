@@ -1,6 +1,7 @@
-//! The Encode screen: source card, encoder settings, WebM encode with
-//! live progress, and the 10-second test encode.
+//! The Encode screen: source card, encoder settings, VapourSynth filters,
+//! WebM encode with live progress, and the 10-second test encode.
 
+use std::ffi::OsString;
 use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -10,6 +11,7 @@ use std::time::Instant;
 
 use eframe::egui;
 use essencoder_core::encode::{build_encode_args, GrainMode, RateControl, SampleRange, Speed};
+use essencoder_core::filters::{render_vpy, FilterOrder, ResizeKernel};
 use essencoder_core::probe::VideoInfo;
 use essencoder_core::progress::{parse_progress_line, EncodeProgress};
 
@@ -39,12 +41,16 @@ pub struct EncodeState {
     pub test_length_sec: f64,
     pub running: bool,
     pub progress: Option<EncodeProgress>,
+    /// Frame count fallback for the progress bar when the encoder does not
+    /// know the total (piped y4m input).
+    pub total_hint: Option<u64>,
     pub done_msg: Option<(String, bool)>, // (text, is_error)
     pub encoder_log: Vec<String>,
     pub started_at: Option<Instant>,
     /// Cancel plumbing shared with the encode worker.
     pub cancel: Arc<AtomicBool>,
-    pub pid: Arc<Mutex<Option<u32>>>,
+    /// Pids of all running child processes (encoder + vspipe).
+    pub pids: Arc<Mutex<Vec<u32>>>,
 }
 
 impl EncodeState {
@@ -85,6 +91,62 @@ fn test_output_for(output: &str) -> String {
         .to_string()
 }
 
+/// The generated `.vpy` goes next to the output file for debugging.
+fn vpy_path_for(output: &Path) -> PathBuf {
+    output.with_extension("essencoder.vpy")
+}
+
+/// VapourSynth install root (`tools/vapoursynth`, holds python312.dll).
+fn vapoursynth_root() -> PathBuf {
+    essencoder_tools::paths::tools_dir().join("vapoursynth")
+}
+
+/// (vspipe.exe, install root) when VapourSynth is set up.
+fn vapoursynth_paths() -> Option<(PathBuf, PathBuf)> {
+    let root = vapoursynth_root();
+    let vspipe = root
+        .join("lib")
+        .join("site-packages")
+        .join("vapoursynth")
+        .join("vspipe.exe");
+    vspipe.is_file().then_some((vspipe, root))
+}
+
+/// The tools updater installs `fft3dneocl.dll` into
+/// `tools/vapoursynth/plugins`; vspipe loads plugins from the package
+/// folder. Keep the runtime copy fresh after an updater install.
+fn refresh_vapoursynth_plugins(vs_root: &Path) -> Vec<String> {
+    let mut notes = Vec::new();
+    let updater_dir = vapoursynth_root().join("plugins");
+    let runtime_dir = vs_root
+        .join("lib")
+        .join("site-packages")
+        .join("vapoursynth")
+        .join("plugins");
+    for name in ["fft3dneocl.dll"] {
+        let src = updater_dir.join(name);
+        if !src.is_file() {
+            continue;
+        }
+        let dst = runtime_dir.join(name);
+        let needs_copy = match (src.metadata(), dst.metadata()) {
+            (Ok(s), Ok(d)) => match (s.modified(), d.modified()) {
+                (Ok(sm), Ok(dm)) => sm > dm,
+                _ => true,
+            },
+            (_, Err(_)) => true,
+            _ => false,
+        };
+        if needs_copy {
+            match std::fs::create_dir_all(&runtime_dir).and_then(|()| std::fs::copy(&src, &dst)) {
+                Ok(_) => notes.push(format!("updated {name} in the VapourSynth plugin folder")),
+                Err(err) => notes.push(format!("ERROR copying {name}: {err}")),
+            }
+        }
+    }
+    notes
+}
+
 fn fmt_secs(total: f64) -> String {
     if !total.is_finite() || total <= 0.0 {
         return "-".to_string();
@@ -101,6 +163,19 @@ fn fmt_secs(total: f64) -> String {
     }
 }
 
+/// `Temporal mode` labels for the bt combo.
+const BT_MODES: [(&str, i32); 7] = [
+    ("-1 - sharpen only", -1),
+    ("0 - Kalman", 0),
+    ("1 - 2D (no temporal)", 1),
+    ("2 - 3D light", 2),
+    ("3 - 3D (recommended)", 3),
+    ("4 - 3D strong", 4),
+    ("5 - 3D strongest", 5),
+];
+
+const BLOCK_SIZES: [i32; 4] = [16, 32, 64, 128];
+
 impl EssenCoderApp {
     pub(super) fn encode_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         // Deferred actions (executed after the widgets, no borrow conflicts).
@@ -109,360 +184,382 @@ impl EssenCoderApp {
         let mut want_test = false;
         let mut want_cancel = false;
 
-        // ---- source ------------------------------------------------------
-        ui.horizontal(|ui| {
-            if ui.button("Open video...").clicked() {
-                want_open = true;
-            }
-            match &self.encode.source {
-                Some(path) => {
-                    ui.strong(
-                        path.file_name()
-                            .map(|s| s.to_string_lossy().to_string())
-                            .unwrap_or_default(),
-                    );
-                    if let Some(info) = &self.encode.info {
-                        let hdr = info.hdr.label();
-                        let color = if hdr == "SDR" {
-                            egui::Color32::GRAY
-                        } else {
-                            egui::Color32::from_rgb(255, 190, 90)
-                        };
-                        ui.colored_label(color, hdr);
-                        if let Some(dv) = info.dovi_label() {
-                            ui.colored_label(egui::Color32::from_rgb(255, 190, 90), dv);
-                        }
-                    }
-                }
-                None => {
-                    ui.weak("no source loaded");
-                }
-            }
-        });
-        if let Some(err) = &self.encode.probe_error {
-            ui.colored_label(egui::Color32::from_rgb(230, 140, 90), err);
-        }
-        if let Some(info) = &self.encode.info {
-            egui::Grid::new("source_info")
-                .num_columns(4)
-                .spacing([16.0, 4.0])
-                .show(ui, |ui| {
-                    let frames = info
-                        .frame_count
-                        .map(|n| n.to_string())
-                        .unwrap_or_else(|| "?".to_string());
-                    ui.label(format!("{} x {}", info.width, info.height));
-                    ui.label(format!("{:.3} fps", info.fps));
-                    ui.label(format!("{}-bit", info.bit_depth));
-                    ui.label(info.codec.to_uppercase());
-                    ui.end_row();
-                    ui.label(format!("length {}", fmt_secs(info.duration_secs)));
-                    ui.label(format!("{frames} frames"));
-                    ui.label(
-                        info.bit_rate_kbps
-                            .map(|kbps| format!("{:.1} Mb/s source", kbps as f64 / 1000.0))
-                            .unwrap_or_else(|| "bitrate ?".to_string()),
-                    );
-                    ui.label(format!(
-                        "{} audio track(s) (ignored in v1)",
-                        info.audio_streams
-                    ));
-                    ui.end_row();
-                    ui.weak(&info.color);
-                });
-        }
-        ui.separator();
-
-        // ---- encoder settings --------------------------------------------
-        let running = self.encode.running;
-        egui::Grid::new("encoder_settings")
-            .num_columns(2)
-            .spacing([16.0, 6.0])
-            .show(ui, |ui| {
-                ui.label("Speed");
-                egui::ComboBox::from_id_salt("speed_combo")
-                    .selected_text(self.encode.settings.speed.as_str())
-                    .show_ui(ui, |ui| {
-                        for speed in Speed::ALL {
-                            ui.selectable_value(
-                                &mut self.encode.settings.speed,
-                                speed,
-                                speed.as_str(),
-                            );
-                        }
-                    });
-                ui.end_row();
-
-                ui.label("Rate control");
-                egui::ComboBox::from_id_salt("rc_combo")
-                    .selected_text(match self.encode.settings.rate_control {
-                        RateControl::Crf => "CRF (quality)",
-                        RateControl::Vbr => "VBR (target bitrate)",
-                        RateControl::Cbr => "CBR (constant bitrate)",
-                    })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(
-                            &mut self.encode.settings.rate_control,
-                            RateControl::Crf,
-                            "CRF (quality)",
-                        );
-                        ui.selectable_value(
-                            &mut self.encode.settings.rate_control,
-                            RateControl::Vbr,
-                            "VBR (target bitrate)",
-                        );
-                        ui.selectable_value(
-                            &mut self.encode.settings.rate_control,
-                            RateControl::Cbr,
-                            "CBR (constant bitrate)",
-                        );
-                    });
-                ui.end_row();
-
-                match self.encode.settings.rate_control {
-                    RateControl::Crf => {
-                        ui.label("CRF (0.25 steps)");
-                        ui.add(
-                            egui::Slider::new(&mut self.encode.settings.crf, 14.0..=50.0)
-                                .step_by(0.25)
-                                .show_value(true),
-                        );
-                        ui.end_row();
-                        ui.label("Max bitrate cap (--mbr)");
-                        let mut enabled = self.encode.settings.max_bitrate.is_some();
-                        let mut value = self.encode.settings.max_bitrate.unwrap_or(20_000);
-                        ui.horizontal(|ui| {
-                            ui.checkbox(&mut enabled, "");
-                            ui.add_enabled_ui(enabled, |ui| {
-                                ui.add(
-                                    egui::DragValue::new(&mut value)
-                                        .range(100..=100_000)
-                                        .suffix(" kb/s"),
-                                );
-                            });
-                        });
-                        self.encode.settings.max_bitrate = if enabled { Some(value) } else { None };
-                        ui.end_row();
-                    }
-                    RateControl::Vbr | RateControl::Cbr => {
-                        ui.label("Target bitrate");
-                        ui.add(
-                            egui::DragValue::new(&mut self.encode.settings.target_bitrate)
-                                .range(100..=100_000)
-                                .speed(50)
-                                .suffix(" kb/s"),
-                        );
-                        ui.end_row();
-                        if self.encode.settings.rate_control == RateControl::Vbr {
-                            ui.label("Two-pass");
-                            ui.checkbox(&mut self.encode.settings.two_pass, "");
-                            ui.end_row();
-                        }
-                    }
-                }
-
-                ui.label("Grain");
-                egui::ComboBox::from_id_salt("grain_combo")
-                    .selected_text(match self.encode.settings.grain.mode {
-                        GrainMode::Off => "off",
-                        GrainMode::Auto => "Auto-FGS (analyze source)",
-                        GrainMode::Manual => "film grain (1-50)",
-                        GrainMode::Photon => "photon noise (ISO)",
-                    })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(
-                            &mut self.encode.settings.grain.mode,
-                            GrainMode::Off,
-                            "off",
-                        );
-                        ui.selectable_value(
-                            &mut self.encode.settings.grain.mode,
-                            GrainMode::Auto,
-                            "Auto-FGS (analyze source)",
-                        );
-                        ui.selectable_value(
-                            &mut self.encode.settings.grain.mode,
-                            GrainMode::Manual,
-                            "film grain (1-50)",
-                        );
-                        ui.selectable_value(
-                            &mut self.encode.settings.grain.mode,
-                            GrainMode::Photon,
-                            "photon noise (ISO)",
-                        );
-                    });
-                ui.end_row();
-
-                match self.encode.settings.grain.mode {
-                    GrainMode::Off => {}
-                    GrainMode::Auto => {
-                        ui.label("FGS multiplier");
-                        ui.add(
-                            egui::Slider::new(
-                                &mut self.encode.settings.grain.fgs_multiplier,
-                                0.0..=2.0,
-                            )
-                            .step_by(0.05),
-                        );
-                        ui.end_row();
-                        ui.label("FGS seed (0 = vary per frame)");
-                        let mut seed = self.encode.settings.grain.fgs_seed.unwrap_or(0) as i64;
-                        if ui
-                            .add(egui::DragValue::new(&mut seed).range(0..=65535))
-                            .changed()
-                        {
-                            self.encode.settings.grain.fgs_seed =
-                                if seed == 0 { None } else { Some(seed as i32) };
-                        }
-                        ui.end_row();
-                    }
-                    GrainMode::Manual => {
-                        ui.label("Level");
-                        let mut level = self.encode.settings.grain.manual_level as f64;
-                        if ui
-                            .add(egui::Slider::new(&mut level, 1.0..=50.0).step_by(1.0))
-                            .changed()
-                        {
-                            self.encode.settings.grain.manual_level = level as i32;
-                        }
-                        ui.end_row();
-                        ui.label("Denoise (--film-grain-denoise)");
-                        ui.checkbox(&mut self.encode.settings.grain.denoise, "");
-                        ui.end_row();
-                        ui.label("Adaptive block size");
-                        ui.checkbox(&mut self.encode.settings.grain.adaptive, "");
-                        ui.end_row();
-                    }
-                    GrainMode::Photon => {
-                        ui.label("ISO");
-                        ui.add(
-                            egui::DragValue::new(&mut self.encode.settings.grain.photon_iso)
-                                .range(1..=100_000)
-                                .speed(50),
-                        );
-                        ui.end_row();
-                        ui.label("Chroma noise");
-                        ui.checkbox(&mut self.encode.settings.grain.photon_chroma, "");
-                        ui.end_row();
-                    }
-                }
-
-                if !self.encode.settings.zones.is_empty() {
-                    ui.label("Zones (Auto-Boost)");
-                    ui.label(format!(
-                        "{} zones - shown here, edited in Phase 4",
-                        self.encode.settings.zones.len()
-                    ));
-                    ui.end_row();
-                }
-            });
-        ui.separator();
-
-        // ---- output + actions ---------------------------------------------
-        ui.horizontal(|ui| {
-            ui.label("Output");
-            ui.add_sized(
-                [ui.available_width().max(300.0), 0.0],
-                egui::TextEdit::singleline(&mut self.encode.output),
-            );
-        });
-        ui.horizontal(|ui| {
-            ui.add_enabled_ui(!running && self.encode.source.is_some(), |ui| {
-                if ui
-                    .add(egui::Button::new(
-                        egui::RichText::new("Encode to WebM").strong(),
-                    ))
-                    .clicked()
-                {
-                    want_encode = true;
-                }
-                if ui
-                    .button("Test 10 s")
-                    .on_hover_text("encodes a short sample with the same settings")
-                    .clicked()
-                {
-                    want_test = true;
-                }
-                ui.label("from");
-                ui.add_enabled_ui(!running, |ui| {
-                    ui.add(
-                        egui::DragValue::new(&mut self.encode.test_start_sec)
-                            .range(0.0..=86_400.0)
-                            .suffix(" s"),
-                    );
-                });
-            });
-            ui.add_enabled_ui(running, |ui| {
-                if ui
-                    .add(egui::Button::new(
-                        egui::RichText::new("Cancel").color(egui::Color32::from_rgb(235, 120, 100)),
-                    ))
-                    .clicked()
-                {
-                    want_cancel = true;
-                }
-            });
-        });
-
-        // ---- progress -------------------------------------------------------
-        if self.encode.running {
-            let frac = self
-                .encode
-                .progress
-                .filter(|p| p.frames_total > 0)
-                .map(|p| p.frames_done as f32 / p.frames_total as f32)
-                .unwrap_or(0.0);
-            let bar = match self.encode.progress {
-                Some(p) => {
-                    let eta = if p.fps > 0.0 && p.frames_total >= p.frames_done {
-                        fmt_secs((p.frames_total - p.frames_done) as f64 / p.fps)
-                    } else {
-                        "-".to_string()
-                    };
-                    egui::ProgressBar::new(frac.min(1.0)).text(format!(
-                        "{} / {} frames    {:.1} fps    {:.0} kb/s    {:.1} MB    ETA {eta}",
-                        p.frames_done, p.frames_total, p.fps, p.kbps, p.size_mb
-                    ))
-                }
-                None => egui::ProgressBar::new(frac).text("starting encoder (indexing input)..."),
-            };
-            ui.add(bar);
-        }
-        if let Some((msg, is_error)) = &self.encode.done_msg {
-            ui.colored_label(
-                if *is_error {
-                    egui::Color32::from_rgb(235, 120, 100)
-                } else {
-                    egui::Color32::from_rgb(120, 200, 120)
-                },
-                msg,
-            );
-        }
-
-        // ---- command preview + encoder log ---------------------------------
-        if let (Some(source), false) = (&self.encode.source, running) {
-            let preview = build_encode_args(
-                &self.encode.settings,
-                source,
-                Path::new(&self.encode.output),
-                None,
-            )
-            .join(" ");
-            ui.collapsing("Command line (advanced)", |ui| {
-                ui.monospace(egui::RichText::new(preview).small());
-            });
-        }
-
-        ui.strong("Encoder output");
         egui::ScrollArea::vertical()
-            .id_salt("encoder_log_area")
-            .stick_to_bottom(true)
-            .max_height(180.0)
+            .id_salt("encode_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                for line in &self.encode.encoder_log {
-                    ui.monospace(egui::RichText::new(line).small());
+                // ---- source --------------------------------------------------
+                ui.horizontal(|ui| {
+                    if ui.button("Open video...").clicked() {
+                        want_open = true;
+                    }
+                    match &self.encode.source {
+                        Some(path) => {
+                            ui.strong(
+                                path.file_name()
+                                    .map(|s| s.to_string_lossy().to_string())
+                                    .unwrap_or_default(),
+                            );
+                            if let Some(info) = &self.encode.info {
+                                let hdr = info.hdr.label();
+                                let color = if hdr == "SDR" {
+                                    egui::Color32::GRAY
+                                } else {
+                                    egui::Color32::from_rgb(255, 190, 90)
+                                };
+                                ui.colored_label(color, hdr);
+                                if let Some(dv) = info.dovi_label() {
+                                    ui.colored_label(egui::Color32::from_rgb(255, 190, 90), dv);
+                                }
+                            }
+                        }
+                        None => {
+                            ui.weak("no source loaded");
+                        }
+                    }
+                });
+                if let Some(err) = &self.encode.probe_error {
+                    ui.colored_label(egui::Color32::from_rgb(230, 140, 90), err);
                 }
+                if let Some(info) = &self.encode.info {
+                    egui::Grid::new("source_info")
+                        .num_columns(4)
+                        .spacing([16.0, 4.0])
+                        .show(ui, |ui| {
+                            let frames = info
+                                .frame_count
+                                .map(|n| n.to_string())
+                                .unwrap_or_else(|| "?".to_string());
+                            ui.label(format!("{} x {}", info.width, info.height));
+                            ui.label(format!("{:.3} fps", info.fps));
+                            ui.label(format!("{}-bit", info.bit_depth));
+                            ui.label(info.codec.to_uppercase());
+                            ui.end_row();
+                            ui.label(format!("length {}", fmt_secs(info.duration_secs)));
+                            ui.label(format!("{frames} frames"));
+                            ui.label(
+                                info.bit_rate_kbps
+                                    .map(|kbps| format!("{:.1} Mb/s source", kbps as f64 / 1000.0))
+                                    .unwrap_or_else(|| "bitrate ?".to_string()),
+                            );
+                            ui.label(format!(
+                                "{} audio track(s) (ignored in v1)",
+                                info.audio_streams
+                            ));
+                            ui.end_row();
+                            ui.weak(&info.color);
+                        });
+                }
+                ui.separator();
+
+                // ---- encoder settings ----------------------------------------
+                egui::Grid::new("encoder_settings")
+                    .num_columns(2)
+                    .spacing([16.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label("Speed");
+                        egui::ComboBox::from_id_salt("speed_combo")
+                            .selected_text(self.encode.settings.speed.as_str())
+                            .show_ui(ui, |ui| {
+                                for speed in Speed::ALL {
+                                    ui.selectable_value(
+                                        &mut self.encode.settings.speed,
+                                        speed,
+                                        speed.as_str(),
+                                    );
+                                }
+                            });
+                        ui.end_row();
+
+                        ui.label("Rate control");
+                        egui::ComboBox::from_id_salt("rc_combo")
+                            .selected_text(match self.encode.settings.rate_control {
+                                RateControl::Crf => "CRF (quality)",
+                                RateControl::Vbr => "VBR (target bitrate)",
+                                RateControl::Cbr => "CBR (constant bitrate)",
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.encode.settings.rate_control,
+                                    RateControl::Crf,
+                                    "CRF (quality)",
+                                );
+                                ui.selectable_value(
+                                    &mut self.encode.settings.rate_control,
+                                    RateControl::Vbr,
+                                    "VBR (target bitrate)",
+                                );
+                                ui.selectable_value(
+                                    &mut self.encode.settings.rate_control,
+                                    RateControl::Cbr,
+                                    "CBR (constant bitrate)",
+                                );
+                            });
+                        ui.end_row();
+
+                        match self.encode.settings.rate_control {
+                            RateControl::Crf => {
+                                ui.label("CRF (0.25 steps)");
+                                ui.add(
+                                    egui::Slider::new(&mut self.encode.settings.crf, 14.0..=50.0)
+                                        .step_by(0.25)
+                                        .show_value(true),
+                                );
+                                ui.end_row();
+                                ui.label("Max bitrate cap (--mbr)");
+                                let mut enabled = self.encode.settings.max_bitrate.is_some();
+                                let mut value = self.encode.settings.max_bitrate.unwrap_or(20_000);
+                                ui.horizontal(|ui| {
+                                    ui.checkbox(&mut enabled, "");
+                                    ui.add_enabled_ui(enabled, |ui| {
+                                        ui.add(
+                                            egui::DragValue::new(&mut value)
+                                                .range(100..=100_000)
+                                                .suffix(" kb/s"),
+                                        );
+                                    });
+                                });
+                                self.encode.settings.max_bitrate =
+                                    if enabled { Some(value) } else { None };
+                                ui.end_row();
+                            }
+                            RateControl::Vbr | RateControl::Cbr => {
+                                ui.label("Target bitrate");
+                                ui.add(
+                                    egui::DragValue::new(&mut self.encode.settings.target_bitrate)
+                                        .range(100..=100_000)
+                                        .speed(50)
+                                        .suffix(" kb/s"),
+                                );
+                                ui.end_row();
+                                if self.encode.settings.rate_control == RateControl::Vbr {
+                                    ui.label("Two-pass");
+                                    ui.checkbox(&mut self.encode.settings.two_pass, "");
+                                    ui.end_row();
+                                }
+                            }
+                        }
+
+                        ui.label("Grain");
+                        egui::ComboBox::from_id_salt("grain_combo")
+                            .selected_text(match self.encode.settings.grain.mode {
+                                GrainMode::Off => "off",
+                                GrainMode::Auto => "Auto-FGS (analyze source)",
+                                GrainMode::Manual => "film grain (1-50)",
+                                GrainMode::Photon => "photon noise (ISO)",
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.encode.settings.grain.mode,
+                                    GrainMode::Off,
+                                    "off",
+                                );
+                                ui.selectable_value(
+                                    &mut self.encode.settings.grain.mode,
+                                    GrainMode::Auto,
+                                    "Auto-FGS (analyze source)",
+                                );
+                                ui.selectable_value(
+                                    &mut self.encode.settings.grain.mode,
+                                    GrainMode::Manual,
+                                    "film grain (1-50)",
+                                );
+                                ui.selectable_value(
+                                    &mut self.encode.settings.grain.mode,
+                                    GrainMode::Photon,
+                                    "photon noise (ISO)",
+                                );
+                            });
+                        ui.end_row();
+
+                        match self.encode.settings.grain.mode {
+                            GrainMode::Off => {}
+                            GrainMode::Auto => {
+                                ui.label("FGS multiplier");
+                                ui.add(
+                                    egui::Slider::new(
+                                        &mut self.encode.settings.grain.fgs_multiplier,
+                                        0.0..=2.0,
+                                    )
+                                    .step_by(0.05),
+                                );
+                                ui.end_row();
+                                ui.label("FGS seed (0 = vary per frame)");
+                                let mut seed =
+                                    self.encode.settings.grain.fgs_seed.unwrap_or(0) as i64;
+                                if ui
+                                    .add(egui::DragValue::new(&mut seed).range(0..=65535))
+                                    .changed()
+                                {
+                                    self.encode.settings.grain.fgs_seed =
+                                        if seed == 0 { None } else { Some(seed as i32) };
+                                }
+                                ui.end_row();
+                            }
+                            GrainMode::Manual => {
+                                ui.label("Level");
+                                let mut level = self.encode.settings.grain.manual_level as f64;
+                                if ui
+                                    .add(egui::Slider::new(&mut level, 1.0..=50.0).step_by(1.0))
+                                    .changed()
+                                {
+                                    self.encode.settings.grain.manual_level = level as i32;
+                                }
+                                ui.end_row();
+                                ui.label("Denoise (--film-grain-denoise)");
+                                ui.checkbox(&mut self.encode.settings.grain.denoise, "");
+                                ui.end_row();
+                                ui.label("Adaptive block size");
+                                ui.checkbox(&mut self.encode.settings.grain.adaptive, "");
+                                ui.end_row();
+                            }
+                            GrainMode::Photon => {
+                                ui.label("ISO");
+                                ui.add(
+                                    egui::DragValue::new(
+                                        &mut self.encode.settings.grain.photon_iso,
+                                    )
+                                    .range(1..=100_000)
+                                    .speed(50),
+                                );
+                                ui.end_row();
+                                ui.label("Chroma noise");
+                                ui.checkbox(&mut self.encode.settings.grain.photon_chroma, "");
+                                ui.end_row();
+                            }
+                        }
+
+                        if !self.encode.settings.zones.is_empty() {
+                            ui.label("Zones (Auto-Boost)");
+                            ui.label(format!(
+                                "{} zones - shown here, edited in Phase 4",
+                                self.encode.settings.zones.len()
+                            ));
+                            ui.end_row();
+                        }
+                    });
+
+                // ---- filters --------------------------------------------------
+                ui.separator();
+                self.filters_ui(ui);
+
+                // ---- output + actions -----------------------------------------
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label("Output");
+                    ui.add_sized(
+                        [ui.available_width().max(300.0), 0.0],
+                        egui::TextEdit::singleline(&mut self.encode.output),
+                    );
+                });
+                let running = self.encode.running;
+                ui.horizontal(|ui| {
+                    ui.add_enabled_ui(!running && self.encode.source.is_some(), |ui| {
+                        if ui
+                            .add(egui::Button::new(
+                                egui::RichText::new("Encode to WebM").strong(),
+                            ))
+                            .clicked()
+                        {
+                            want_encode = true;
+                        }
+                        if ui
+                            .button("Test 10 s")
+                            .on_hover_text("encodes a short sample with the same settings")
+                            .clicked()
+                        {
+                            want_test = true;
+                        }
+                        ui.label("from");
+                        ui.add_enabled_ui(!running, |ui| {
+                            ui.add(
+                                egui::DragValue::new(&mut self.encode.test_start_sec)
+                                    .range(0.0..=86_400.0)
+                                    .suffix(" s"),
+                            );
+                        });
+                    });
+                    ui.add_enabled_ui(running, |ui| {
+                        if ui
+                            .add(egui::Button::new(
+                                egui::RichText::new("Cancel")
+                                    .color(egui::Color32::from_rgb(235, 120, 100)),
+                            ))
+                            .clicked()
+                        {
+                            want_cancel = true;
+                        }
+                    });
+                });
+
+                // ---- progress ---------------------------------------------------
+                if self.encode.running {
+                    self.progress_ui(ui);
+                }
+                if let Some((msg, is_error)) = &self.encode.done_msg {
+                    ui.colored_label(
+                        if *is_error {
+                            egui::Color32::from_rgb(235, 120, 100)
+                        } else {
+                            egui::Color32::from_rgb(120, 200, 120)
+                        },
+                        msg,
+                    );
+                }
+
+                // ---- command preview + encoder log -----------------------------
+                if let (Some(source), false) = (&self.encode.source, running) {
+                    let filters = self.encode.settings.filters.active();
+                    let input = if filters {
+                        "-".to_string()
+                    } else {
+                        source.display().to_string()
+                    };
+                    let preview = build_encode_args(
+                        &self.encode.settings,
+                        Path::new(&input),
+                        Path::new(&self.encode.output),
+                        None,
+                    )
+                    .join(" ");
+                    let preview = if filters {
+                        let vpy = vpy_path_for(Path::new(&self.encode.output));
+                        format!(
+                            "vspipe -c y4m {} -  |  {preview}",
+                            vpy.file_name()
+                                .map(|s| s.to_string_lossy().to_string())
+                                .unwrap_or_default()
+                        )
+                    } else {
+                        preview
+                    };
+                    ui.collapsing("Command line (advanced)", |ui| {
+                        ui.monospace(egui::RichText::new(preview).small());
+                        if filters {
+                            let (w, h) = self
+                                .encode
+                                .info
+                                .as_ref()
+                                .map(|i| (i.width, i.height))
+                                .unwrap_or((0, 0));
+                            let script = render_vpy(source, &self.encode.settings.filters, w, h);
+                            ui.label("VapourSynth script:");
+                            ui.monospace(egui::RichText::new(script).small());
+                        }
+                    });
+                }
+
+                ui.strong("Encoder output");
+                egui::ScrollArea::vertical()
+                    .id_salt("encoder_log_area")
+                    .stick_to_bottom(true)
+                    .max_height(180.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for line in &self.encode.encoder_log {
+                            ui.monospace(egui::RichText::new(line).small());
+                        }
+                    });
             });
 
         // ---- execute deferred actions ---------------------------------------
@@ -478,6 +575,395 @@ impl EssenCoderApp {
         if want_cancel {
             self.cancel_encode();
         }
+    }
+
+    /// VapourSynth filter settings: FFT3dNeoCL denoise + resize + order.
+    fn filters_ui(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new("Filters (VapourSynth)").strong());
+        let f = &mut self.encode.settings.filters;
+        egui::Grid::new("filter_settings")
+            .num_columns(2)
+            .spacing([16.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("Denoise FFT3dNeoCL (GPU)");
+                ui.checkbox(&mut f.denoise.enabled, "");
+                ui.end_row();
+
+                if f.denoise.enabled {
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        egui::Grid::new("denoise_main")
+                            .num_columns(2)
+                            .spacing([16.0, 4.0])
+                            .show(ui, |ui| {
+                                ui.label("sigma (strength)");
+                                ui.add(
+                                    egui::Slider::new(&mut f.denoise.sigma, 0.0..=8.0)
+                                        .step_by(0.05)
+                                        .show_value(true),
+                                );
+                                ui.end_row();
+                                ui.label("Temporal mode");
+                                egui::ComboBox::from_id_salt("bt_combo")
+                                    .selected_text(
+                                        BT_MODES
+                                            .iter()
+                                            .find(|(_, v)| *v == f.denoise.bt)
+                                            .map(|(l, _)| *l)
+                                            .unwrap_or("custom"),
+                                    )
+                                    .show_ui(ui, |ui| {
+                                        for (label, value) in BT_MODES {
+                                            ui.selectable_value(&mut f.denoise.bt, value, label);
+                                        }
+                                    });
+                                ui.end_row();
+                                ui.label("Planes");
+                                ui.horizontal(|ui| {
+                                    ui.checkbox(&mut f.denoise.plane_y, "Y");
+                                    ui.checkbox(&mut f.denoise.plane_u, "U");
+                                    ui.checkbox(&mut f.denoise.plane_v, "V");
+                                });
+                                ui.end_row();
+                                ui.label("Block width");
+                                egui::ComboBox::from_id_salt("bw_combo")
+                                    .selected_text(f.denoise.bw.to_string())
+                                    .show_ui(ui, |ui| {
+                                        for size in BLOCK_SIZES {
+                                            ui.selectable_value(
+                                                &mut f.denoise.bw,
+                                                size,
+                                                size.to_string(),
+                                            );
+                                        }
+                                    });
+                                ui.end_row();
+                                ui.label("Block height");
+                                egui::ComboBox::from_id_salt("bh_combo")
+                                    .selected_text(f.denoise.bh.to_string())
+                                    .show_ui(ui, |ui| {
+                                        for size in BLOCK_SIZES {
+                                            ui.selectable_value(
+                                                &mut f.denoise.bh,
+                                                size,
+                                                size.to_string(),
+                                            );
+                                        }
+                                    });
+                                ui.end_row();
+                            });
+                        ui.collapsing("More denoise (advanced)", |ui| {
+                            egui::Grid::new("denoise_advanced")
+                                .num_columns(2)
+                                .spacing([16.0, 4.0])
+                                .show(ui, |ui| {
+                                    ui.label("beta (floor, >= 1)");
+                                    ui.add(
+                                        egui::DragValue::new(&mut f.denoise.beta)
+                                            .range(1.0..=4.0)
+                                            .speed(0.05),
+                                    );
+                                    ui.end_row();
+                                    ui.label("overlap ow / oh (-1 auto)");
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            egui::DragValue::new(&mut f.denoise.ow).range(-1..=128),
+                                        );
+                                        ui.add(
+                                            egui::DragValue::new(&mut f.denoise.oh).range(-1..=128),
+                                        );
+                                    });
+                                    ui.end_row();
+                                    ui.label("Window type");
+                                    egui::ComboBox::from_id_salt("wintype_combo")
+                                        .selected_text(match f.denoise.wintype {
+                                            0 => "0 half-cosine (default)",
+                                            1 => "1 cubic",
+                                            _ => "2 raised-cosine",
+                                        })
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(
+                                                &mut f.denoise.wintype,
+                                                0,
+                                                "0 half-cosine (default)",
+                                            );
+                                            ui.selectable_value(
+                                                &mut f.denoise.wintype,
+                                                1,
+                                                "1 cubic",
+                                            );
+                                            ui.selectable_value(
+                                                &mut f.denoise.wintype,
+                                                2,
+                                                "2 raised-cosine",
+                                            );
+                                        });
+                                    ui.end_row();
+                                    ui.label("degrid");
+                                    ui.add(
+                                        egui::Slider::new(&mut f.denoise.degrid, 0.0..=1.0)
+                                            .step_by(0.05),
+                                    );
+                                    ui.end_row();
+                                    if f.denoise.bt == 0 {
+                                        ui.label("kratio (Kalman)");
+                                        ui.add(
+                                            egui::Slider::new(&mut f.denoise.kratio, 1.0..=5.0)
+                                                .step_by(0.1),
+                                        );
+                                        ui.end_row();
+                                    }
+                                    ui.label("sharpen (0 = off)");
+                                    ui.add(
+                                        egui::Slider::new(&mut f.denoise.sharpen, 0.0..=2.0)
+                                            .step_by(0.05),
+                                    );
+                                    ui.end_row();
+                                    if f.denoise.sharpen > 0.0 {
+                                        ui.label("scutoff / svr");
+                                        ui.horizontal(|ui| {
+                                            ui.add(
+                                                egui::DragValue::new(&mut f.denoise.scutoff)
+                                                    .range(0.1..=0.6)
+                                                    .speed(0.01),
+                                            );
+                                            ui.add(
+                                                egui::DragValue::new(&mut f.denoise.svr)
+                                                    .range(0.5..=2.0)
+                                                    .speed(0.01),
+                                            );
+                                        });
+                                        ui.end_row();
+                                        ui.label("smin / smax");
+                                        ui.horizontal(|ui| {
+                                            ui.add(
+                                                egui::DragValue::new(&mut f.denoise.smin)
+                                                    .range(0.0..=20.0),
+                                            );
+                                            ui.add(
+                                                egui::DragValue::new(&mut f.denoise.smax)
+                                                    .range(0.0..=40.0),
+                                            );
+                                        });
+                                        ui.end_row();
+                                    }
+                                    ui.label("dehalo (0 = off)");
+                                    ui.add(
+                                        egui::Slider::new(&mut f.denoise.dehalo, 0.0..=2.0)
+                                            .step_by(0.05),
+                                    );
+                                    ui.end_row();
+                                    if f.denoise.dehalo > 0.0 {
+                                        ui.label("hr / ht");
+                                        ui.horizontal(|ui| {
+                                            ui.add(
+                                                egui::DragValue::new(&mut f.denoise.hr)
+                                                    .range(1.0..=4.0)
+                                                    .speed(0.05),
+                                            );
+                                            ui.add(
+                                                egui::DragValue::new(&mut f.denoise.ht)
+                                                    .range(10.0..=150.0),
+                                            );
+                                        });
+                                        ui.end_row();
+                                    }
+                                    ui.label("pattern pfactor (0 = flat)");
+                                    ui.add(
+                                        egui::Slider::new(&mut f.denoise.pfactor, 0.0..=1.0)
+                                            .step_by(0.05),
+                                    );
+                                    ui.end_row();
+                                    if f.denoise.pfactor > 0.0 {
+                                        ui.label("pframe / px / py");
+                                        ui.horizontal(|ui| {
+                                            ui.add(
+                                                egui::DragValue::new(&mut f.denoise.pframe)
+                                                    .range(0..=999_999),
+                                            );
+                                            ui.add(
+                                                egui::DragValue::new(&mut f.denoise.px)
+                                                    .range(0..=9999),
+                                            );
+                                            ui.add(
+                                                egui::DragValue::new(&mut f.denoise.py)
+                                                    .range(0..=9999),
+                                            );
+                                        });
+                                        ui.end_row();
+                                        ui.label("pcutoff");
+                                        ui.add(
+                                            egui::DragValue::new(&mut f.denoise.pcutoff)
+                                                .range(0.01..=0.5)
+                                                .speed(0.005),
+                                        );
+                                        ui.end_row();
+                                    }
+                                    ui.label("sigma2/3/4 (-1 = sigma)");
+                                    ui.horizontal(|ui| {
+                                        for value in [
+                                            &mut f.denoise.sigma2,
+                                            &mut f.denoise.sigma3,
+                                            &mut f.denoise.sigma4,
+                                        ] {
+                                            ui.add(
+                                                egui::DragValue::new(value)
+                                                    .range(-1.0..=8.0)
+                                                    .speed(0.05),
+                                            );
+                                        }
+                                    });
+                                    ui.end_row();
+                                    ui.label("borders l/t/r/b");
+                                    ui.horizontal(|ui| {
+                                        for value in [
+                                            &mut f.denoise.crop_l,
+                                            &mut f.denoise.crop_t,
+                                            &mut f.denoise.crop_r,
+                                            &mut f.denoise.crop_b,
+                                        ] {
+                                            ui.add(egui::DragValue::new(value).range(0..=9999));
+                                        }
+                                    });
+                                    ui.end_row();
+                                    ui.label("GPU device_id / platform_id");
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            egui::DragValue::new(&mut f.denoise.device_id)
+                                                .range(0..=15)
+                                                .suffix(" dev"),
+                                        );
+                                        ui.add(
+                                            egui::DragValue::new(&mut f.denoise.platform_id)
+                                                .range(-1..=15)
+                                                .suffix(" plat"),
+                                        );
+                                    });
+                                    ui.end_row();
+                                });
+                        });
+                    });
+                }
+
+                ui.label("Resize");
+                ui.checkbox(&mut f.resize.enabled, "");
+                ui.end_row();
+
+                if f.resize.enabled {
+                    let (src_w, src_h) = self
+                        .encode
+                        .info
+                        .as_ref()
+                        .map(|i| (i.width, i.height))
+                        .unwrap_or((0, 0));
+                    ui.label("Kernel");
+                    egui::ComboBox::from_id_salt("resize_kernel_combo")
+                        .selected_text(format!("{:?}", f.resize.kernel))
+                        .show_ui(ui, |ui| {
+                            for kernel in [
+                                ResizeKernel::Spline36,
+                                ResizeKernel::Spline64,
+                                ResizeKernel::Spline16,
+                                ResizeKernel::Lanczos,
+                                ResizeKernel::Bicubic,
+                                ResizeKernel::Bilinear,
+                                ResizeKernel::Point,
+                            ] {
+                                ui.selectable_value(
+                                    &mut f.resize.kernel,
+                                    kernel,
+                                    format!("{kernel:?}"),
+                                );
+                            }
+                        });
+                    ui.end_row();
+                    ui.label("Target");
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::DragValue::new(&mut f.resize.width)
+                                .range(128..=7680)
+                                .suffix(" px"),
+                        );
+                        ui.add_enabled_ui(!f.resize.keep_aspect, |ui| {
+                            ui.add(
+                                egui::DragValue::new(&mut f.resize.height)
+                                    .range(128..=4320)
+                                    .suffix(" px"),
+                            );
+                        });
+                        ui.checkbox(&mut f.resize.keep_aspect, "keep aspect");
+                        if f.resize.keep_aspect && src_w > 0 {
+                            let (_, h) = f.resize_target(src_w, src_h);
+                            ui.weak(format!("-> {h}"));
+                        }
+                    });
+                    ui.end_row();
+                }
+
+                if f.active() {
+                    ui.label("Order");
+                    egui::ComboBox::from_id_salt("filter_order_combo")
+                        .selected_text(match f.order {
+                            FilterOrder::DenoiseFirst => "denoise at full res, then resize",
+                            FilterOrder::ResizeFirst => "resize, then denoise (faster)",
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut f.order,
+                                FilterOrder::DenoiseFirst,
+                                "denoise at full res, then resize",
+                            );
+                            ui.selectable_value(
+                                &mut f.order,
+                                FilterOrder::ResizeFirst,
+                                "resize, then denoise (faster)",
+                            );
+                        });
+                    ui.end_row();
+                    if vapoursynth_paths().is_none() {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(235, 120, 100),
+                            "VapourSynth not found - run scripts\\install-vapoursynth.ps1 once \
+                             (downloads Python + VapourSynth + LSMASH into tools/).",
+                        );
+                    }
+                }
+            });
+    }
+
+    fn progress_ui(&self, ui: &mut egui::Ui) {
+        let total = self
+            .encode
+            .progress
+            .filter(|p| p.frames_total > 0)
+            .map(|p| p.frames_total)
+            .or(self.encode.total_hint)
+            .unwrap_or(0);
+        let done = self.encode.progress.map(|p| p.frames_done).unwrap_or(0);
+        let frac = if total > 0 {
+            (done as f32 / total as f32).min(1.0)
+        } else {
+            0.0
+        };
+        let bar = match self.encode.progress {
+            Some(p) => {
+                let eta = if p.fps > 0.0 && total > done {
+                    fmt_secs((total - done) as f64 / p.fps)
+                } else {
+                    "-".to_string()
+                };
+                let total_text = if total > 0 {
+                    total.to_string()
+                } else {
+                    "?".to_string()
+                };
+                egui::ProgressBar::new(frac).text(format!(
+                    "{done} / {total_text} frames    {:.1} fps    {:.0} kb/s    {:.1} MB    ETA {eta}",
+                    p.fps, p.kbps, p.size_mb
+                ))
+            }
+            None => egui::ProgressBar::new(frac).text("starting encoder (indexing input)..."),
+        };
+        ui.add(bar);
     }
 
     fn open_video_dialog(&mut self, ctx: &egui::Context) {
@@ -562,6 +1048,40 @@ impl EssenCoderApp {
             return;
         };
 
+        // Filters: generate the .vpy and feed the encoder from vspipe's y4m.
+        let use_filters = self.encode.settings.filters.active();
+        let mut pipeline: Option<(PathBuf, PathBuf)> = None;
+        let encode_input = if use_filters {
+            let Some((vspipe, vs_root)) = vapoursynth_paths() else {
+                self.push_log(
+                    "ERROR: VapourSynth is not set up - run scripts\\install-vapoursynth.ps1",
+                );
+                return;
+            };
+            let (w, h) = match self.encode.info.as_ref() {
+                Some(i) if i.width > 0 && i.height > 0 => (i.width, i.height),
+                _ => {
+                    self.push_log(
+                        "ERROR: open a video first (dimensions are needed by the filters)",
+                    );
+                    return;
+                }
+            };
+            let vpy_path = vpy_path_for(&output);
+            let script = render_vpy(&source, &self.encode.settings.filters, w, h);
+            if let Err(err) = std::fs::write(&vpy_path, &script) {
+                self.push_log(format!("ERROR writing {}: {err}", vpy_path.display()));
+                return;
+            }
+            for note in refresh_vapoursynth_plugins(&vs_root) {
+                self.push_log(note);
+            }
+            pipeline = Some((vspipe, vpy_path));
+            Path::new("-")
+        } else {
+            &source
+        };
+
         // Persist the settings for the next run.
         self.settings.encode = self.encode.settings.clone();
         if let Err(err) = self
@@ -587,49 +1107,124 @@ impl EssenCoderApp {
         } else {
             None
         };
-        let args = build_encode_args(&self.encode.settings, &source, &output, sample);
+        let args = build_encode_args(&self.encode.settings, encode_input, &output, sample);
+
+        // Progress fallback: the encoder reports no total for piped input,
+        // so estimate from the probed frame count.
+        self.encode.total_hint = self
+            .encode
+            .info
+            .as_ref()
+            .and_then(|i| i.frame_count)
+            .map(|fc| match sample {
+                Some(s) => {
+                    let skip = (s.start_seconds * s.fps).round() as u64;
+                    let frames = ((s.duration_seconds * s.fps).round() as u64).max(1);
+                    fc.saturating_sub(skip).min(frames)
+                }
+                None => fc,
+            });
 
         self.encode.running = true;
         self.encode.progress = None;
         self.encode.done_msg = None;
         self.encode.started_at = Some(Instant::now());
         self.encode.encoder_log.clear();
+        if let Some((_, vpy)) = &pipeline {
+            self.encode
+                .encoder_log
+                .push(format!("vspipe -c y4m {} -", vpy.display()));
+        }
         self.encode.encoder_log.push(args.join(" "));
         self.encode.cancel = Arc::new(AtomicBool::new(false));
-        self.encode.pid = Arc::new(Mutex::new(None));
+        self.encode.pids = Arc::new(Mutex::new(Vec::new()));
 
         self.push_log(format!(
-            "{} started: {}",
+            "{} started: {}{}",
             if test { "test encode" } else { "encode" },
-            output.display()
+            output.display(),
+            if use_filters { " (with filters)" } else { "" }
         ));
 
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         let cancel = self.encode.cancel.clone();
-        let pid_slot = self.encode.pid.clone();
+        let pid_slot = self.encode.pids.clone();
         std::thread::spawn(move || {
             let started = Instant::now();
             let send = |event: WorkerEvent| {
                 tx.send(event).ok();
                 ctx.request_repaint();
             };
-            let mut child =
-                match essencoder_runner::StreamedChild::spawn(Command::new(&encoder).args(&args)) {
-                    Ok(child) => child,
+            let fail = |why: String, output: &Path| {
+                send(WorkerEvent::EncodeDone(Box::new(EncodeDoneReport {
+                    cancelled: false,
+                    ok: false,
+                    why,
+                    output: output.to_path_buf(),
+                    size_bytes: 0,
+                    secs: 0,
+                })));
+            };
+
+            // Start vspipe first when the filter pipeline is active.
+            let mut vspipe: Option<essencoder_runner::StreamedChild> = None;
+            let mut encoder_stdin: Option<std::process::ChildStdout> = None;
+            if let Some((vspipe_exe, vpy)) = &pipeline {
+                let mut vs_cmd = Command::new(vspipe_exe);
+                vs_cmd.args(["-c", "y4m"]);
+                vs_cmd.arg(vpy);
+                vs_cmd.arg("-");
+                // vspipe needs python312.dll from the VapourSynth root.
+                let mut path_env = OsString::from(vapoursynth_root());
+                path_env.push(";");
+                path_env.push(std::env::var_os("PATH").unwrap_or_default());
+                vs_cmd.env("PATH", path_env);
+                match essencoder_runner::StreamedChild::spawn(&mut vs_cmd) {
+                    Ok(mut vp) => {
+                        pid_slot.lock().unwrap().push(vp.pid());
+                        if let Some(err) = vp.take_stderr() {
+                            let tx2 = tx.clone();
+                            let ctx2 = ctx.clone();
+                            std::thread::spawn(move || {
+                                for line in std::io::BufReader::new(err).lines() {
+                                    let Ok(line) = line else { break };
+                                    let trimmed = line.trim();
+                                    if !trimmed.is_empty() {
+                                        tx2.send(WorkerEvent::EncodeLine(format!(
+                                            "vspipe: {trimmed}"
+                                        )))
+                                        .ok();
+                                        ctx2.request_repaint();
+                                    }
+                                }
+                            });
+                        }
+                        encoder_stdin = vp.take_stdout();
+                        vspipe = Some(vp);
+                    }
                     Err(err) => {
-                        send(WorkerEvent::EncodeDone(Box::new(EncodeDoneReport {
-                            cancelled: false,
-                            ok: false,
-                            why: format!("could not start the encoder: {err}"),
-                            output,
-                            size_bytes: 0,
-                            secs: 0,
-                        })));
+                        fail(format!("could not start vspipe: {err}"), &output);
                         return;
                     }
-                };
-            *pid_slot.lock().unwrap() = Some(child.pid());
+                }
+            }
+
+            let mut child = match essencoder_runner::StreamedChild::spawn_with_stdin(
+                Command::new(&encoder).args(&args),
+                encoder_stdin,
+            ) {
+                Ok(child) => child,
+                Err(err) => {
+                    if let Some(mut vp) = vspipe {
+                        let _ = vp.kill();
+                        let _ = vp.wait();
+                    }
+                    fail(format!("could not start the encoder: {err}"), &output);
+                    return;
+                }
+            };
+            pid_slot.lock().unwrap().push(child.pid());
 
             // Drain stdout into the void (the bitstream goes to the file).
             if let Some(stdout) = child.take_stdout() {
@@ -639,14 +1234,13 @@ impl EssenCoderApp {
                 });
             }
             let Some(stderr) = child.take_stderr() else {
-                send(WorkerEvent::EncodeDone(Box::new(EncodeDoneReport {
-                    cancelled: false,
-                    ok: false,
-                    why: "encoder has no stderr?".to_string(),
-                    output,
-                    size_bytes: 0,
-                    secs: 0,
-                })));
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(mut vp) = vspipe {
+                    let _ = vp.kill();
+                    let _ = vp.wait();
+                }
+                fail("encoder has no stderr?".to_string(), &output);
                 return;
             };
             for line in std::io::BufReader::new(stderr).lines() {
@@ -662,8 +1256,14 @@ impl EssenCoderApp {
             }
             let status = child.wait();
             let cancelled = cancel.load(Ordering::Relaxed);
-            // The pid is gone once the process exited.
-            *pid_slot.lock().unwrap() = None;
+            // vspipe is usually done; kill it if it lingers on a full pipe
+            // (e.g. the encoder stopped early on --frames).
+            if let Some(mut vp) = vspipe {
+                let _ = vp.kill();
+                let _ = vp.wait();
+            }
+            // The processes are gone once they exited.
+            pid_slot.lock().unwrap().clear();
             let (ok, why) = match status {
                 Ok(status) if status.success() => (true, String::new()),
                 Ok(status) => (false, format!("encoder exited with {status}")),
@@ -686,13 +1286,19 @@ impl EssenCoderApp {
             return;
         }
         self.encode.cancel.store(true, Ordering::Relaxed);
-        let pid = *self.encode.pid.lock().unwrap();
-        if let Some(pid) = pid {
-            match essencoder_runner::kill_pid(pid) {
-                Ok(()) => self.push_log("cancel requested - stopping encoder..."),
-                Err(err) => self.push_log(format!("ERROR cancelling encode: {err}")),
+        let pids = std::mem::take(&mut *self.encode.pids.lock().unwrap());
+        if pids.is_empty() {
+            return;
+        }
+        let mut killed = 0;
+        for pid in pids {
+            if essencoder_runner::kill_pid(pid).is_ok() {
+                killed += 1;
             }
         }
+        self.push_log(format!(
+            "cancel requested - stopped {killed} process(es)..."
+        ));
     }
 
     /// Called from the event drain for probe results.
@@ -762,6 +1368,14 @@ mod tests {
         assert_eq!(
             test_output_for(r"C:\v\Sample.av1.webm"),
             r"C:\v\Sample.av1-test.webm"
+        );
+    }
+
+    #[test]
+    fn vpy_next_to_output() {
+        assert_eq!(
+            vpy_path_for(Path::new(r"C:\v\Sample.av1.webm")),
+            PathBuf::from(r"C:\v\Sample.av1.essencoder.vpy")
         );
     }
 

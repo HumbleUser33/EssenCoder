@@ -51,9 +51,21 @@ pub struct StreamedChild {
 impl StreamedChild {
     /// Spawn with both pipes open, stdin null, assigned to the job.
     pub fn spawn(cmd: &mut Command) -> io::Result<Self> {
+        Self::spawn_with_stdin(cmd, None)
+    }
+
+    /// Like `spawn`, but the child reads its stdin from `stdin` (e.g. the
+    /// stdout of a `vspipe` process - the filter pipeline).
+    pub fn spawn_with_stdin(
+        cmd: &mut Command,
+        stdin: Option<std::process::ChildStdout>,
+    ) -> io::Result<Self> {
         configure(cmd);
+        match stdin {
+            Some(pipe) => cmd.stdin(std::process::Stdio::from(pipe)),
+            None => cmd.stdin(std::process::Stdio::null()),
+        };
         let mut child = cmd
-            .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()?;

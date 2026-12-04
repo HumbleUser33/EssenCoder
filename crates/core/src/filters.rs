@@ -1,0 +1,521 @@
+//! VapourSynth filter settings and the pure `.vpy` script generator.
+//!
+//! Parameter names are the authoritative list dumped from the installed
+//! `fft3dneocl.dll` (VapourSynth function signature); names, order and
+//! defaults match the original neo_FFT3D. Default values below come from
+//! the FFT3dNeoCL parameter manual (docs/params-en.md of the plugin repo).
+//!
+//! Parameters the plugin accepts but ignores on GPU (`measure`, `opt`,
+//! `ncpu`, `mt`) and the rejected `pshow` are not exposed.
+
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+/// Sentinel for "same as the plugin default / leave out of the call".
+pub const AUTO: f64 = -1.0;
+
+/// `core.fft3dneocl.FFT3D(...)` - OpenCL GPU denoiser (fft3dneocl.dll).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DenoiseSettings {
+    pub enabled: bool,
+    /// Denoise strength, 8-bit scale (plugin default 2.0).
+    pub sigma: f64,
+    /// Wiener floor, >= 1.0 (default 1.0 = maximum strength).
+    pub beta: f64,
+    /// Temporal mode: -1 sharpen only, 0 Kalman, 1 2D, 2..=5 3D (default 3).
+    pub bt: i32,
+    /// `planes`: which of Y/U/V to filter (default all).
+    pub plane_y: bool,
+    pub plane_u: bool,
+    pub plane_v: bool,
+    /// Block size, powers of two 16..=128 (default 32x32).
+    pub bw: i32,
+    pub bh: i32,
+    /// Overlap, -1 = plugin default (bw/3).
+    pub ow: i32,
+    pub oh: i32,
+    /// 0 half-cosine (default), 1 cubic, 2 raised-cosine.
+    pub wintype: i32,
+    /// Field-aware tiling for true interlaced sources.
+    pub interlaced: bool,
+    /// Grid compensation, 0..=1 (default 1.0).
+    pub degrid: f64,
+    /// Kalman motion trust, 1..=5 (default 2.0; only used with bt=0).
+    pub kratio: f64,
+    // Sharpen pass.
+    pub sharpen: f64,
+    pub scutoff: f64,
+    pub svr: f64,
+    pub smin: f64,
+    pub smax: f64,
+    // Dehalo pass.
+    pub dehalo: f64,
+    pub hr: f64,
+    pub ht: f64,
+    // Noise-pattern mode. AUTO (-1) on sigma2..4 means "same as sigma".
+    pub pfactor: f64,
+    pub pframe: i64,
+    pub px: i32,
+    pub py: i32,
+    pub pcutoff: f64,
+    pub sigma2: f64,
+    pub sigma3: f64,
+    pub sigma4: f64,
+    // Untouched borders in pixels.
+    pub crop_l: u32,
+    pub crop_t: u32,
+    pub crop_r: u32,
+    pub crop_b: u32,
+    // GPU selection.
+    pub device_id: i32,
+    /// -1 = auto-pick the best OpenCL device.
+    pub platform_id: i32,
+}
+
+impl Default for DenoiseSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            sigma: 2.0,
+            beta: 1.0,
+            bt: 3,
+            plane_y: true,
+            plane_u: true,
+            plane_v: true,
+            bw: 32,
+            bh: 32,
+            ow: -1,
+            oh: -1,
+            wintype: 0,
+            interlaced: false,
+            degrid: 1.0,
+            kratio: 2.0,
+            sharpen: 0.0,
+            scutoff: 0.3,
+            svr: 1.0,
+            smin: 4.0,
+            smax: 20.0,
+            dehalo: 0.0,
+            hr: 2.0,
+            ht: 50.0,
+            pfactor: 0.0,
+            pframe: 0,
+            px: 0,
+            py: 0,
+            pcutoff: 0.1,
+            sigma2: AUTO,
+            sigma3: AUTO,
+            sigma4: AUTO,
+            crop_l: 0,
+            crop_t: 0,
+            crop_r: 0,
+            crop_b: 0,
+            device_id: 0,
+            platform_id: -1,
+        }
+    }
+}
+
+impl DenoiseSettings {
+    /// Keyword arguments for the FFT3D call. Only non-default values are
+    /// emitted, so the generated script stays readable and future plugin
+    /// default changes do not silently alter old profiles.
+    fn vpy_args(&self) -> String {
+        let mut a: Vec<String> = Vec::new();
+        if (self.sigma - 2.0).abs() > f64::EPSILON {
+            a.push(format!("sigma={}", fmt_f(self.sigma)));
+        }
+        if (self.beta - 1.0).abs() > f64::EPSILON {
+            a.push(format!("beta={}", fmt_f(self.beta)));
+        }
+        if self.bt != 3 {
+            a.push(format!("bt={}", self.bt));
+        }
+        let planes = [(self.plane_y, 0), (self.plane_u, 1), (self.plane_v, 2)]
+            .into_iter()
+            .filter(|(on, _)| *on)
+            .map(|(_, i)| i.to_string())
+            .collect::<Vec<_>>();
+        if planes.len() != 3 {
+            a.push(format!("planes=[{}]", planes.join(", ")));
+        }
+        if self.bw != 32 {
+            a.push(format!("bw={}", self.bw));
+        }
+        if self.bh != 32 {
+            a.push(format!("bh={}", self.bh));
+        }
+        if self.ow >= 0 {
+            a.push(format!("ow={}", self.ow));
+        }
+        if self.oh >= 0 {
+            a.push(format!("oh={}", self.oh));
+        }
+        if self.wintype != 0 {
+            a.push(format!("wintype={}", self.wintype));
+        }
+        if self.interlaced {
+            a.push("interlaced=1".to_string());
+        }
+        if (self.degrid - 1.0).abs() > f64::EPSILON {
+            a.push(format!("degrid={}", fmt_f(self.degrid)));
+        }
+        if self.bt == 0 && (self.kratio - 2.0).abs() > f64::EPSILON {
+            a.push(format!("kratio={}", fmt_f(self.kratio)));
+        }
+        if self.sharpen > 0.0 {
+            a.push(format!("sharpen={}", fmt_f(self.sharpen)));
+            if (self.scutoff - 0.3).abs() > f64::EPSILON {
+                a.push(format!("scutoff={}", fmt_f(self.scutoff)));
+            }
+            if (self.svr - 1.0).abs() > f64::EPSILON {
+                a.push(format!("svr={}", fmt_f(self.svr)));
+            }
+            if (self.smin - 4.0).abs() > f64::EPSILON {
+                a.push(format!("smin={}", fmt_f(self.smin)));
+            }
+            if (self.smax - 20.0).abs() > f64::EPSILON {
+                a.push(format!("smax={}", fmt_f(self.smax)));
+            }
+        }
+        if self.dehalo > 0.0 {
+            a.push(format!("dehalo={}", fmt_f(self.dehalo)));
+            if (self.hr - 2.0).abs() > f64::EPSILON {
+                a.push(format!("hr={}", fmt_f(self.hr)));
+            }
+            if (self.ht - 50.0).abs() > f64::EPSILON {
+                a.push(format!("ht={}", fmt_f(self.ht)));
+            }
+        }
+        for (name, value) in [
+            ("sigma2", self.sigma2),
+            ("sigma3", self.sigma3),
+            ("sigma4", self.sigma4),
+        ] {
+            if value > 0.0 && (value - self.sigma).abs() > f64::EPSILON {
+                a.push(format!("{name}={}", fmt_f(value)));
+            }
+        }
+        if self.pfactor > 0.0 {
+            a.push(format!("pfactor={}", fmt_f(self.pfactor)));
+            if self.pframe > 0 {
+                a.push(format!("pframe={}", self.pframe));
+            }
+            if self.px > 0 {
+                a.push(format!("px={}", self.px));
+            }
+            if self.py > 0 {
+                a.push(format!("py={}", self.py));
+            }
+            if (self.pcutoff - 0.1).abs() > f64::EPSILON {
+                a.push(format!("pcutoff={}", fmt_f(self.pcutoff)));
+            }
+        }
+        for (name, value) in [
+            ("l", self.crop_l),
+            ("t", self.crop_t),
+            ("r", self.crop_r),
+            ("b", self.crop_b),
+        ] {
+            if value > 0 {
+                a.push(format!("{name}={value}"));
+            }
+        }
+        if self.device_id != 0 {
+            a.push(format!("device_id={}", self.device_id));
+        }
+        if self.platform_id >= 0 {
+            a.push(format!("platform_id={}", self.platform_id));
+        }
+        a.join(", ")
+    }
+}
+
+/// VapourSynth built-in resizers (zimg). Enum name == filter attribute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ResizeKernel {
+    Spline16,
+    /// StaxRip's default downscaler.
+    #[default]
+    Spline36,
+    Spline64,
+    Lanczos,
+    Bicubic,
+    Bilinear,
+    Point,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ResizeSettings {
+    pub enabled: bool,
+    /// Target width when enabled (height is derived when `keep_aspect`).
+    pub width: u32,
+    /// Ignored when `keep_aspect` is set.
+    pub height: u32,
+    pub kernel: ResizeKernel,
+    /// Derive the height from the source display aspect ratio.
+    pub keep_aspect: bool,
+}
+
+impl Default for ResizeSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            width: 1920,
+            height: 1080,
+            kernel: ResizeKernel::default(),
+            keep_aspect: true,
+        }
+    }
+}
+
+/// Which comes first: denoise or resize. Denoising after the resize is
+/// much faster (fewer pixels) and usually good enough; denoising at full
+/// resolution keeps more information for the filter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum FilterOrder {
+    #[default]
+    DenoiseFirst,
+    ResizeFirst,
+}
+
+/// The whole filter pipeline (persisted inside `EncodeSettings`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FilterSettings {
+    pub denoise: DenoiseSettings,
+    pub resize: ResizeSettings,
+    pub order: FilterOrder,
+}
+
+impl FilterSettings {
+    /// True when at least one filter would run (=> use the VapourSynth pipe).
+    pub fn active(&self) -> bool {
+        self.denoise.enabled || self.resize.enabled
+    }
+
+    /// Final resize target: keeps the source aspect (even dimensions) when
+    /// requested, otherwise uses the user values verbatim.
+    pub fn resize_target(&self, src_width: u32, src_height: u32) -> (u32, u32) {
+        let r = &self.resize;
+        if !r.enabled {
+            return (src_width, src_height);
+        }
+        if r.keep_aspect && src_width > 0 && src_height > 0 {
+            let height = (r.width as f64 * src_height as f64 / src_width as f64).round() as u32;
+            let height = if height % 2 == 1 { height - 1 } else { height };
+            (r.width.max(2), height.max(2))
+        } else {
+            (r.width.max(2), r.height.max(2))
+        }
+    }
+}
+
+/// Formats floats the way the plugin manual writes them (1 -> 1.0).
+fn fmt_f(value: f64) -> String {
+    if value.fract() == 0.0 {
+        format!("{value:.1}")
+    } else {
+        value.to_string()
+    }
+}
+
+/// Python string literal for a Windows path.
+fn py_path(path: &Path) -> String {
+    let text = path.display().to_string();
+    if !text.contains('\'') && !text.ends_with('\\') {
+        format!("r'{text}'")
+    } else {
+        // Escape backslashes and quotes for a plain literal.
+        let escaped = text.replace('\\', "\\\\").replace('\'', "\\'");
+        format!("'{escaped}'")
+    }
+}
+
+/// Renders a complete `.vpy` script. `src_width`/`src_height` come from the
+/// ffprobe info card and are used for the aspect-ratio-preserving resize.
+pub fn render_vpy(
+    source: &Path,
+    settings: &FilterSettings,
+    src_width: u32,
+    src_height: u32,
+) -> String {
+    let mut lines: Vec<String> = vec![
+        "# Generated by EssenCoder - do not edit, it is rewritten on every run.".to_string(),
+        "import vapoursynth as vs".to_string(),
+        String::new(),
+        "core = vs.core".to_string(),
+        format!(
+            "clip = core.lsmas.LWLibavSource(source={})",
+            py_path(source)
+        ),
+    ];
+    match settings.order {
+        FilterOrder::DenoiseFirst => {
+            push_denoise(settings, &mut lines);
+            push_resize(settings, src_width, src_height, &mut lines);
+        }
+        FilterOrder::ResizeFirst => {
+            push_resize(settings, src_width, src_height, &mut lines);
+            push_denoise(settings, &mut lines);
+        }
+    }
+    lines.push("clip.set_output()".to_string());
+    lines.push(String::new());
+    lines.join("\n")
+}
+
+fn push_denoise(settings: &FilterSettings, lines: &mut Vec<String>) {
+    if !settings.denoise.enabled {
+        return;
+    }
+    let args = settings.denoise.vpy_args();
+    if args.is_empty() {
+        lines.push("clip = core.fft3dneocl.FFT3D(clip)".to_string());
+    } else {
+        lines.push(format!("clip = core.fft3dneocl.FFT3D(clip, {args})"));
+    }
+}
+
+fn push_resize(
+    settings: &FilterSettings,
+    src_width: u32,
+    src_height: u32,
+    lines: &mut Vec<String>,
+) {
+    if !settings.resize.enabled {
+        return;
+    }
+    let (w, h) = settings.resize_target(src_width, src_height);
+    lines.push(format!(
+        "clip = core.resize.{}(clip, width={w}, height={h})",
+        kernel_name(settings.resize.kernel)
+    ));
+}
+
+fn kernel_name(kernel: ResizeKernel) -> &'static str {
+    match kernel {
+        ResizeKernel::Spline16 => "Spline16",
+        ResizeKernel::Spline36 => "Spline36",
+        ResizeKernel::Spline64 => "Spline64",
+        ResizeKernel::Lanczos => "Lanczos",
+        ResizeKernel::Bicubic => "Bicubic",
+        ResizeKernel::Bilinear => "Bilinear",
+        ResizeKernel::Point => "Point",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn source() -> std::path::PathBuf {
+        Path::new(r"C:\video\Sample.mkv").to_path_buf()
+    }
+
+    #[test]
+    fn plain_source_only() {
+        let s = FilterSettings::default();
+        assert!(!s.active());
+        let vpy = render_vpy(&source(), &s, 3840, 2160);
+        assert!(
+            vpy.contains("clip = core.lsmas.LWLibavSource(source=r'C:\\video\\Sample.mkv')"),
+            "{vpy}"
+        );
+        assert!(!vpy.contains("FFT3D"));
+        assert!(!vpy.contains("resize"));
+        assert!(vpy.contains("clip.set_output()"));
+    }
+
+    #[test]
+    fn defaults_emit_no_arguments() {
+        let mut s = FilterSettings::default();
+        s.denoise.enabled = true;
+        let vpy = render_vpy(&source(), &s, 3840, 2160);
+        assert!(vpy.contains("clip = core.fft3dneocl.FFT3D(clip)"), "{vpy}");
+    }
+
+    #[test]
+    fn custom_denoise_all_params() {
+        let mut s = FilterSettings::default();
+        s.denoise.enabled = true;
+        s.denoise.sigma = 3.0;
+        s.denoise.bt = 4;
+        s.denoise.plane_u = false;
+        s.denoise.plane_v = false;
+        s.denoise.bw = 64;
+        s.denoise.ow = 16;
+        s.denoise.sharpen = 1.5;
+        s.denoise.sigma2 = 3.5;
+        s.denoise.sigma3 = 2.0;
+        s.denoise.device_id = 1;
+        s.denoise.crop_l = 8;
+        let vpy = render_vpy(&source(), &s, 3840, 2160);
+        assert!(vpy.contains(
+            "FFT3D(clip, sigma=3.0, bt=4, planes=[0], bw=64, ow=16, sharpen=1.5, sigma2=3.5, sigma3=2.0, l=8, device_id=1)"
+        ), "{vpy}");
+    }
+
+    #[test]
+    fn resize_keeps_aspect_even() {
+        let mut s = FilterSettings::default();
+        s.resize.enabled = true;
+        s.resize.width = 1920;
+        // 4K 16:9 -> exactly 1080.
+        assert_eq!(s.resize_target(3840, 2160), (1920, 1080));
+        // Odd aspect -> even height (3840:1608 -> 1920:804).
+        assert_eq!(s.resize_target(3840, 1608), (1920, 804));
+        // Odd computed height is rounded down to even.
+        assert_eq!(s.resize_target(3000, 1001), (1920, 640));
+    }
+
+    #[test]
+    fn resize_fixed_when_aspect_off() {
+        let mut s = FilterSettings::default();
+        s.resize.enabled = true;
+        s.resize.keep_aspect = false;
+        s.resize.width = 1280;
+        s.resize.height = 960;
+        let vpy = render_vpy(&source(), &s, 3840, 2160);
+        assert!(
+            vpy.contains("core.resize.Spline36(clip, width=1280, height=960)"),
+            "{vpy}"
+        );
+    }
+
+    #[test]
+    fn order_switch_changes_script() {
+        let mut s = FilterSettings::default();
+        s.denoise.enabled = true;
+        s.resize.enabled = true;
+        s.order = FilterOrder::ResizeFirst;
+        let vpy = render_vpy(&source(), &s, 3840, 2160);
+        let den = vpy.find("FFT3D").unwrap();
+        let res = vpy.find("resize").unwrap();
+        assert!(res < den, "{vpy}");
+        s.order = FilterOrder::DenoiseFirst;
+        let vpy = render_vpy(&source(), &s, 3840, 2160);
+        assert!(vpy.find("FFT3D").unwrap() < vpy.find("resize").unwrap());
+    }
+
+    #[test]
+    fn path_with_quote_is_escaped() {
+        let s = FilterSettings::default();
+        let vpy = render_vpy(Path::new(r"C:\it's\Sample.mkv"), &s, 1920, 1080);
+        assert!(
+            vpy.contains(r#"clip = core.lsmas.LWLibavSource(source='C:\\it\'s\\Sample.mkv')"#),
+            "{vpy}"
+        );
+    }
+
+    #[test]
+    fn active_flag_covers_both_filters() {
+        let mut s = FilterSettings::default();
+        assert!(!s.active());
+        s.resize.enabled = true;
+        assert!(s.active());
+    }
+}
