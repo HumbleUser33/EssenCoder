@@ -1,8 +1,8 @@
-//! The Encode screen: source card, encoder settings, VapourSynth filters,
-//! WebM encode with live progress, and the 10-second test encode.
+//! The Encode screen: source card, encoder settings, WebM encode with live
+//! progress, and the 10-second test encode. Filters live in their own tab.
 
 use std::ffi::OsString;
-use std::io::{BufRead, Read};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use eframe::egui;
 use essencoder_core::encode::{build_encode_args, GrainMode, RateControl, SampleRange, Speed};
-use essencoder_core::filters::{render_vpy, FilterOrder, ResizeKernel};
+use essencoder_core::filters::{render_vpy, FilterOrder, FilterSettings, ResizeKernel};
 use essencoder_core::probe::VideoInfo;
 use essencoder_core::progress::{parse_progress_line, EncodeProgress};
 
@@ -163,6 +163,29 @@ fn fmt_secs(total: f64) -> String {
     }
 }
 
+/// One-line summary of the active filters, shown in the Encode tab.
+fn describe_filters(f: &FilterSettings, src: Option<(u32, u32)>) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if f.denoise.enabled {
+        parts.push(format!("FFT3D denoise (sigma {:.2})", f.denoise.sigma));
+    }
+    if f.resize.enabled {
+        let (w, h) = match src {
+            Some((sw, sh)) if sw > 0 && sh > 0 => f.resize_target(sw, sh),
+            _ => (f.resize.width, f.resize.height),
+        };
+        parts.push(format!("{:?} resize to {}x{}", f.resize.kernel, w, h));
+    }
+    let mut s = parts.join(" + ");
+    if f.denoise.enabled && f.resize.enabled {
+        s.push_str(match f.order {
+            FilterOrder::DenoiseFirst => " (denoise first)",
+            FilterOrder::ResizeFirst => " (resize first)",
+        });
+    }
+    s
+}
+
 /// `Temporal mode` labels for the bt combo.
 const BT_MODES: [(&str, i32); 7] = [
     ("-1 - sharpen only", -1),
@@ -183,6 +206,7 @@ impl EssenCoderApp {
         let mut want_encode = false;
         let mut want_test = false;
         let mut want_cancel = false;
+        let mut want_filters = false;
 
         egui::ScrollArea::vertical()
             .id_salt("encode_scroll")
@@ -439,9 +463,22 @@ impl EssenCoderApp {
                         }
                     });
 
-                // ---- filters --------------------------------------------------
+                // ---- filters summary (edited in the Filters tab) ---------------
                 ui.separator();
-                self.filters_ui(ui);
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Filters").strong());
+                    if self.encode.settings.filters.active() {
+                        ui.label(describe_filters(
+                            &self.encode.settings.filters,
+                            self.encode.info.as_ref().map(|i| (i.width, i.height)),
+                        ));
+                    } else {
+                        ui.weak("none");
+                    }
+                    if ui.button("Edit...").clicked() {
+                        want_filters = true;
+                    }
+                });
 
                 // ---- output + actions -----------------------------------------
                 ui.separator();
@@ -575,19 +612,38 @@ impl EssenCoderApp {
         if want_cancel {
             self.cancel_encode();
         }
+        if want_filters {
+            self.tab = super::Tab::Filters;
+        }
     }
 
-    /// VapourSynth filter settings: FFT3dNeoCL denoise + resize + order.
-    fn filters_ui(&mut self, ui: &mut egui::Ui) {
-        ui.label(egui::RichText::new("Filters (VapourSynth)").strong());
-        let f = &mut self.encode.settings.filters;
-        egui::Grid::new("filter_settings")
-            .num_columns(2)
-            .spacing([16.0, 6.0])
+    /// Filters tab: FFT3dNeoCL denoise + resize, each in its own section so
+    /// enabling one never moves the other.
+    pub(super) fn filters_tab(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical()
+            .id_salt("filters_scroll")
+            .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.label("Denoise FFT3dNeoCL (GPU)");
-                ui.checkbox(&mut f.denoise.enabled, "");
-                ui.end_row();
+                if vapoursynth_paths().is_some() {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(120, 200, 120),
+                        "VapourSynth portable found - filters run as a vspipe | encoder pipeline.",
+                    );
+                } else {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(235, 120, 100),
+                        "VapourSynth not found - run scripts\\install-vapoursynth.ps1 once \
+                         (downloads Python + VapourSynth + LSMASH into tools/).",
+                    );
+                }
+                ui.separator();
+                let f = &mut self.encode.settings.filters;
+
+                // ---- denoise --------------------------------------------------
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut f.denoise.enabled, "");
+                    ui.strong("Denoise - FFT3dNeoCL (GPU)");
+                });
 
                 if f.denoise.enabled {
                     egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -844,9 +900,13 @@ impl EssenCoderApp {
                     });
                 }
 
-                ui.label("Resize");
-                ui.checkbox(&mut f.resize.enabled, "");
-                ui.end_row();
+                // ---- resize ---------------------------------------------------
+                ui.add_space(6.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut f.resize.enabled, "");
+                    ui.strong("Resize");
+                });
 
                 if f.resize.enabled {
                     let (src_w, src_h) = self
@@ -875,7 +935,6 @@ impl EssenCoderApp {
                                 );
                             }
                         });
-                    ui.end_row();
                     ui.label("Target");
                     ui.horizontal(|ui| {
                         ui.add(
@@ -896,10 +955,12 @@ impl EssenCoderApp {
                             ui.weak(format!("-> {h}"));
                         }
                     });
-                    ui.end_row();
                 }
 
+                // ---- order ----------------------------------------------------
                 if f.active() {
+                    ui.add_space(6.0);
+                    ui.separator();
                     ui.label("Order");
                     egui::ComboBox::from_id_salt("filter_order_combo")
                         .selected_text(match f.order {
@@ -918,14 +979,6 @@ impl EssenCoderApp {
                                 "resize, then denoise (faster)",
                             );
                         });
-                    ui.end_row();
-                    if vapoursynth_paths().is_none() {
-                        ui.colored_label(
-                            egui::Color32::from_rgb(235, 120, 100),
-                            "VapourSynth not found - run scripts\\install-vapoursynth.ps1 once \
-                             (downloads Python + VapourSynth + LSMASH into tools/).",
-                        );
-                    }
                 }
             });
     }
@@ -961,7 +1014,7 @@ impl EssenCoderApp {
                     p.fps, p.kbps, p.size_mb
                 ))
             }
-            None => egui::ProgressBar::new(frac).text("starting encoder (indexing input)..."),
+            None => egui::ProgressBar::new(frac).text("starting encoder..."),
         };
         ui.add(bar);
     }
@@ -1187,8 +1240,7 @@ impl EssenCoderApp {
                             let tx2 = tx.clone();
                             let ctx2 = ctx.clone();
                             std::thread::spawn(move || {
-                                for line in std::io::BufReader::new(err).lines() {
-                                    let Ok(line) = line else { break };
+                                essencoder_core::lineio::for_each_line(err, |line| {
                                     let trimmed = line.trim();
                                     if !trimmed.is_empty() {
                                         tx2.send(WorkerEvent::EncodeLine(format!(
@@ -1197,7 +1249,7 @@ impl EssenCoderApp {
                                         .ok();
                                         ctx2.request_repaint();
                                     }
-                                }
+                                });
                             });
                         }
                         encoder_stdin = vp.take_stdout();
@@ -1243,17 +1295,18 @@ impl EssenCoderApp {
                 fail("encoder has no stderr?".to_string(), &output);
                 return;
             };
-            for line in std::io::BufReader::new(stderr).lines() {
-                let Ok(line) = line else { break };
-                if let Some(progress) = parse_progress_line(&line) {
+            essencoder_core::lineio::for_each_line(stderr, |line| {
+                if let Some(progress) = parse_progress_line(line) {
                     send(WorkerEvent::EncodeProgress(progress));
                 } else {
-                    let trimmed = line.trim().to_string();
-                    if !trimmed.is_empty() {
-                        send(WorkerEvent::EncodeLine(trimmed));
+                    let trimmed = line.trim();
+                    // Status-line artifacts (bare "Encoding" fragments between
+                    // updates): never worth showing in the log panel.
+                    if !trimmed.is_empty() && !trimmed.starts_with("Encoding") {
+                        send(WorkerEvent::EncodeLine(trimmed.to_string()));
                     }
                 }
-            }
+            });
             let status = child.wait();
             let cancelled = cancel.load(Ordering::Relaxed);
             // vspipe is usually done; kill it if it lingers on a full pipe

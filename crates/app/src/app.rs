@@ -33,6 +33,7 @@ pub enum WorkerEvent {
 enum Tab {
     Tools,
     Encode,
+    Filters,
 }
 
 pub struct EssenCoderApp {
@@ -256,6 +257,7 @@ impl eframe::App for EssenCoderApp {
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.tab, Tab::Tools, "Tools");
                 ui.selectable_value(&mut self.tab, Tab::Encode, "Encode");
+                ui.selectable_value(&mut self.tab, Tab::Filters, "Filters");
                 ui.add_enabled_ui(false, |ui| {
                     let _ = ui.selectable_label(false, "Filters (Phase 2)");
                 });
@@ -276,6 +278,7 @@ impl eframe::App for EssenCoderApp {
         egui::CentralPanel::default().show(ui, |ui| match self.tab {
             Tab::Tools => self.tools_tab(ui, &ctx),
             Tab::Encode => self.encode_tab(ui, &ctx),
+            Tab::Filters => self.filters_tab(ui),
         });
     }
 }

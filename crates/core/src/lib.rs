@@ -4,6 +4,7 @@
 
 pub mod encode;
 pub mod filters;
+pub mod lineio;
 pub mod manifest;
 pub mod probe;
 pub mod progress;

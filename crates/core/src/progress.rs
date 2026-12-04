@@ -30,7 +30,11 @@ pub fn parse_progress_line(line: &str) -> Option<EncodeProgress> {
         return None;
     }
     let (frames_done, frames_total) = parse_fraction(line)?;
-    let fps = parse_token_before(line, "fps")?;
+    // Speed unit is "fps", or "fpm" (frames per minute) early in slow runs.
+    let fps = match parse_token_before(line, "fps") {
+        Some(v) => v,
+        None => parse_token_before(line, "fpm")? / 60.0,
+    };
     let kbps = parse_token_before(line, "kb/s")?;
     // "Size: 0.51 MB" - the bracketed value is the same at the end, ignore.
     let size_mb = line
@@ -93,6 +97,20 @@ mod tests {
         assert!(parse_progress_line("Svt[info]: SVT [version]: xxx").is_none());
         assert!(parse_progress_line("").is_none());
         assert!(parse_progress_line("Encoding: garbage").is_none());
+    }
+
+    #[test]
+    fn parses_pipe_run_lines_from_user_log() {
+        // Frames-per-minute unit lines: the encoder shows fpm while slow.
+        let fpm = "Encoding:    1/240 Frames @ 6.65 fpm | 192.10 kb/s | Size: 0.14 MB [33.89 MB] | Time: 0:00:09 [-0:35:56]";
+        let p = parse_progress_line(fpm).unwrap();
+        assert_eq!(p.frames_done, 1);
+        assert_eq!(p.frames_total, 240);
+        assert!((p.fps - 6.65 / 60.0).abs() < 1e-9);
+        let fps = "Encoding:  102/240 Frames @ 6.15 fps | 515.54 kb/s | Size: 0.65 MB [1.52 MB] | Time: 0:00:17 [-0:00:22]";
+        let p = parse_progress_line(fps).unwrap();
+        assert_eq!(p.frames_done, 102);
+        assert_eq!(p.fps, 6.15);
     }
 
     #[test]
