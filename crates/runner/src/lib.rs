@@ -39,6 +39,77 @@ pub fn run_status(cmd: &mut Command) -> io::Result<std::process::ExitStatus> {
         .status()
 }
 
+/// A child process with piped stdout/stderr, for live progress reading.
+/// Take the pipes once (`take_stdout`/`take_stderr`), read them on helper
+/// threads, then `wait`. `kill` stops a running encode.
+pub struct StreamedChild {
+    inner: std::process::Child,
+    stdout: Option<std::process::ChildStdout>,
+    stderr: Option<std::process::ChildStderr>,
+}
+
+impl StreamedChild {
+    /// Spawn with both pipes open, stdin null, assigned to the job.
+    pub fn spawn(cmd: &mut Command) -> io::Result<Self> {
+        configure(cmd);
+        let mut child = cmd
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        assign_child(&child);
+        Ok(Self {
+            stdout: child.stdout.take(),
+            stderr: child.stderr.take(),
+            inner: child,
+        })
+    }
+
+    pub fn take_stdout(&mut self) -> Option<std::process::ChildStdout> {
+        self.stdout.take()
+    }
+
+    pub fn take_stderr(&mut self) -> Option<std::process::ChildStderr> {
+        self.stderr.take()
+    }
+
+    pub fn kill(&mut self) -> io::Result<()> {
+        self.inner.kill()
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.inner.id()
+    }
+
+    pub fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
+        self.inner.wait()
+    }
+}
+
+/// Terminate a process by pid (used to cancel a running encode whose
+/// handle lives on the worker thread).
+pub fn kill_pid(pid: u32) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+        // SAFETY: standard OpenProcess/TerminateProcess call; the handle
+        // is closed right after, and errors are checked.
+        unsafe {
+            let handle = OpenProcess(PROCESS_TERMINATE, false, pid)
+                .map_err(|_| io::Error::last_os_error())?;
+            let result = TerminateProcess(handle, 1).map_err(|_| io::Error::last_os_error());
+            let _ = CloseHandle(handle);
+            result
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        Err(io::Error::other("kill_pid is Windows-only"))
+    }
+}
+
 #[cfg(windows)]
 fn configure(cmd: &mut Command) {
     use std::os::windows::process::CommandExt;
@@ -174,5 +245,24 @@ mod tests {
             .unwrap();
         assign_child(&child);
         let _ = child.wait();
+    }
+
+    #[test]
+    fn streamed_child_reads_stdout() {
+        use std::io::Read;
+        let mut child =
+            StreamedChild::spawn(Command::new("cmd").args(["/C", "echo streamed"])).unwrap();
+        let mut out = String::new();
+        child
+            .take_stdout()
+            .unwrap()
+            .read_to_string(&mut out)
+            .unwrap();
+        // Drain stderr so the child cannot block on it.
+        let mut err = Vec::new();
+        child.take_stderr().unwrap().read_to_end(&mut err).unwrap();
+        let status = child.wait().unwrap();
+        assert!(status.success());
+        assert!(out.contains("streamed"), "got: {out:?}");
     }
 }

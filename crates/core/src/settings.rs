@@ -14,6 +14,8 @@ pub struct AppSettings {
     /// Force a specific release-asset substring for the encoder
     /// (e.g. "x86-64-v3") instead of auto-detecting the CPU variant.
     pub svt_variant_override: Option<String>,
+    /// Last used encoder-tab settings (kept between runs).
+    pub encode: crate::encode::EncodeSettings,
 }
 
 impl AppSettings {
@@ -64,10 +66,16 @@ mod tests {
         let path = dir.join("settings.json");
         let s = AppSettings {
             svt_variant_override: Some("x86-64-v3".to_string()),
+            ..Default::default()
         };
         s.save(&path).unwrap();
         let back = AppSettings::load_or_default(&path);
         assert_eq!(back.svt_variant_override.as_deref(), Some("x86-64-v3"));
+        assert_eq!(
+            back.encode,
+            crate::encode::EncodeSettings::default(),
+            "missing encode section must default"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

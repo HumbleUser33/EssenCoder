@@ -2,7 +2,10 @@
 //!
 //! Everything here is offline and unit-testable: no processes, no network.
 
+pub mod encode;
 pub mod manifest;
+pub mod probe;
+pub mod progress;
 pub mod settings;
 pub mod version;
 

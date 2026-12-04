@@ -15,3 +15,4 @@ eframe = "0.38"
 essencoder-core.workspace = true
 essencoder-runner.workspace = true
 essencoder-tools.workspace = true
+rfd = "0.18"

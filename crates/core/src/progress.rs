@@ -1,0 +1,107 @@
+//! Tolerant parser for the encoder progress lines on stderr.
+//!
+//! Verified format of v4.3.1-fast (`--progress 2`, one line per update,
+//! rewritten on the same line with `\r`):
+//!
+//! ```text
+//! Encoding:   30/30 Frames @ 21.39 fps | 3284.38 kb/s | Size: 0.51 MB [0.51 MB] | Time: 0:00:01 [-0:00:00]
+//! ```
+//!
+//! The parser is deliberately forgiving: a format change should degrade to
+//! "no progress" instead of breaking the encode.
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct EncodeProgress {
+    pub frames_done: u64,
+    /// 0 when the encoder does not know the total.
+    pub frames_total: u64,
+    pub fps: f64,
+    /// Instantaneous output bitrate in kilobits/s.
+    pub kbps: f64,
+    /// Output size in megabytes.
+    pub size_mb: f64,
+}
+
+/// Returns Some for a progress line, None for anything else.
+pub fn parse_progress_line(line: &str) -> Option<EncodeProgress> {
+    let line = line.trim();
+    if !line.starts_with("Encoding:") {
+        return None;
+    }
+    let (frames_done, frames_total) = parse_fraction(line)?;
+    let fps = parse_token_before(line, "fps")?;
+    let kbps = parse_token_before(line, "kb/s")?;
+    // "Size: 0.51 MB" - the bracketed value is the same at the end, ignore.
+    let size_mb = line
+        .split_once("Size:")
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0.0);
+    Some(EncodeProgress {
+        frames_done,
+        frames_total,
+        fps,
+        kbps,
+        size_mb,
+    })
+}
+
+/// Extracts the "30/30" preceding "Frames".
+fn parse_fraction(line: &str) -> Option<(u64, u64)> {
+    let idx = line.find("Frames")?;
+    let before = line[..idx].trim_end();
+    let token = before.split_whitespace().next_back()?;
+    let (done, total) = token.split_once('/')?;
+    Some((done.parse().ok()?, total.parse().ok()?))
+}
+
+/// Extracts the number immediately before `unit` ("fps", "kb/s").
+fn parse_token_before(line: &str, unit: &str) -> Option<f64> {
+    let idx = line.find(unit)?;
+    let before = line[..idx].trim_end();
+    let token = before.split_whitespace().next_back()?;
+    token.parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_real_v431_line() {
+        let line = "Encoding:   30/30 Frames @ 21.39 fps | 3284.38 kb/s | Size: 0.51 MB [0.51 MB] | Time: 0:00:01 [-0:00:00]";
+        let p = parse_progress_line(line).unwrap();
+        assert_eq!(p.frames_done, 30);
+        assert_eq!(p.frames_total, 30);
+        assert_eq!(p.fps, 21.39);
+        assert_eq!(p.kbps, 3284.38);
+        assert_eq!(p.size_mb, 0.51);
+    }
+
+    #[test]
+    fn parses_big_values() {
+        let line = "Encoding: 1142/1142 Frames @ 7.19 fps | 11853.02 kb/s | Size: 412.77 MB [412.77 MB] | Time: 2:11:03 [0:00:00]";
+        let p = parse_progress_line(line).unwrap();
+        assert_eq!(p.frames_done, 1142);
+        assert_eq!(p.fps, 7.19);
+        assert_eq!(p.size_mb, 412.77);
+    }
+
+    #[test]
+    fn ignores_other_lines() {
+        assert!(parse_progress_line("Svt[info]: SVT [version]: xxx").is_none());
+        assert!(parse_progress_line("").is_none());
+        assert!(parse_progress_line("Encoding: garbage").is_none());
+    }
+
+    #[test]
+    fn missing_fields_degrade_not_panic() {
+        // No "Size:" part (future format?) -> size 0, still usable.
+        let line = "Encoding: 5/100 Frames @ 12.0 fps | 900.0 kb/s";
+        let p = parse_progress_line(line).unwrap();
+        assert_eq!(p.frames_done, 5);
+        assert_eq!(p.frames_total, 100);
+        assert_eq!(p.size_mb, 0.0);
+    }
+}

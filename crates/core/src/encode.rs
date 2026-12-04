@@ -1,0 +1,414 @@
+//! Encoder settings and the pure command-line builder for SvtAv1EncApp.
+//!
+//! Source of truth for every flag: `--full-help` of the bundled binary,
+//! kept in `docs/SvtAv1EncApp-full-help-v4.3.1-fast.txt`. Do not add a
+//! flag here without checking that file.
+
+use serde::{Deserialize, Serialize};
+
+/// `--speed` (overrides the numeric preset).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Speed {
+    Slower,
+    /// Encoder default.
+    #[default]
+    Slow,
+    Medium,
+    Fast,
+    Faster,
+}
+
+impl Speed {
+    pub const ALL: [Speed; 5] = [
+        Speed::Slower,
+        Speed::Slow,
+        Speed::Medium,
+        Speed::Fast,
+        Speed::Faster,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Speed::Slower => "slower",
+            Speed::Slow => "slow",
+            Speed::Medium => "medium",
+            Speed::Fast => "fast",
+            Speed::Faster => "faster",
+        }
+    }
+}
+
+/// `--rc` rate control mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum RateControl {
+    /// `--rc 0` with `--crf` (default, quality based).
+    #[default]
+    Crf,
+    /// `--rc 1` with `--tbr`.
+    Vbr,
+    /// `--rc 2` with `--tbr`.
+    Cbr,
+}
+
+/// One quality zone: `--zones start,end,quality`. Produced by the
+/// Auto-Boost pipeline (Phase 4); the UI only displays them for now.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Zone {
+    pub start: u64,
+    pub end: u64,
+    pub quality: f64,
+}
+
+/// Grain strategy. Each mode emits only its own documented flags; the
+/// interaction between film-grain and photon-noise is not documented, so
+/// modes are mutually exclusive by design.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GrainMode {
+    /// No grain flags at all.
+    Off,
+    /// `--film-grain -1`: the encoder analyses the source and synthesizes
+    /// matching grain (Auto-FGS). Tuned by multiplier / seed.
+    Auto,
+    /// `--film-grain 1..=50`: classic grain modeling from the source.
+    Manual,
+    /// `--photon-noise <iso>`: generated photon-noise table (ISO value).
+    Photon,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GrainSettings {
+    pub mode: GrainMode,
+    /// Manual mode level, 1-50.
+    pub manual_level: i32,
+    /// `--film-grain-denoise 1` (manual mode only).
+    pub denoise: bool,
+    /// `--adaptive-film-grain 1` (manual mode only).
+    pub adaptive: bool,
+    /// `--fgs-multiplier` 0.0-2.0 (Auto mode; encoder default is 1).
+    pub fgs_multiplier: f64,
+    /// `--fgs-seed` 1-65535 (Auto mode; None = encoder default).
+    pub fgs_seed: Option<i32>,
+    /// `--photon-noise` ISO value, 1-100000 (Photon mode).
+    pub photon_iso: u32,
+    /// `--photon-noise-chroma 1` (Photon mode).
+    pub photon_chroma: bool,
+}
+
+impl Default for GrainSettings {
+    fn default() -> Self {
+        Self {
+            mode: GrainMode::Off,
+            manual_level: 8,
+            denoise: false,
+            adaptive: false,
+            fgs_multiplier: 1.0,
+            fgs_seed: None,
+            photon_iso: 1600,
+            photon_chroma: false,
+        }
+    }
+}
+
+impl GrainSettings {
+    /// Flags for the selected mode, per the verified `--full-help` text.
+    pub fn build_args(&self) -> Vec<String> {
+        let mut args = Vec::new();
+        match self.mode {
+            GrainMode::Off => {}
+            GrainMode::Auto => {
+                args.extend(["--film-grain".into(), "-1".into()]);
+                if (self.fgs_multiplier - 1.0).abs() > f64::EPSILON {
+                    args.extend([
+                        "--fgs-multiplier".into(),
+                        format_quarter(self.fgs_multiplier),
+                    ]);
+                }
+                if let Some(seed) = self.fgs_seed {
+                    args.extend(["--fgs-seed".into(), seed.to_string()]);
+                }
+            }
+            GrainMode::Manual => {
+                let level = self.manual_level.clamp(1, 50);
+                args.extend(["--film-grain".into(), level.to_string()]);
+                if self.denoise {
+                    args.extend(["--film-grain-denoise".into(), "1".into()]);
+                }
+                if self.adaptive {
+                    args.extend(["--adaptive-film-grain".into(), "1".into()]);
+                }
+            }
+            GrainMode::Photon => {
+                let iso = self.photon_iso.clamp(1, 100_000);
+                args.extend(["--photon-noise".into(), iso.to_string()]);
+                if self.photon_chroma {
+                    args.extend(["--photon-noise-chroma".into(), "1".into()]);
+                }
+            }
+        }
+        args
+    }
+}
+
+/// Everything the encoder tab exposes.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EncodeSettings {
+    pub speed: Speed,
+    pub rate_control: RateControl,
+    /// CRF value, supports 0.25 steps (v4.3.x quarter-step CRF).
+    pub crf: f64,
+    /// `--tbr` in kbps (VBR/CBR).
+    pub target_bitrate: u32,
+    /// `--mbr` in kbps (CRF cap; None = off).
+    pub max_bitrate: Option<u32>,
+    /// Two-pass encode; the encoder only allows it for VBR.
+    pub two_pass: bool,
+    /// Quality zones (Auto-Boost output, display-only in v1 UI).
+    pub zones: Vec<Zone>,
+    pub grain: GrainSettings,
+}
+
+/// `--skip` / `--frames` for a short test encode of part of the source.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SampleRange {
+    pub start_seconds: f64,
+    pub duration_seconds: f64,
+    /// Frames per second of the source.
+    pub fps: f64,
+}
+
+/// Formats a quarter-step value with the shortest representation:
+/// 32.0 -> "32", 32.25 -> "32.25", 32.5 -> "32.5".
+pub fn format_quarter(value: f64) -> String {
+    let quarters = (value * 4.0).round() as i64;
+    if quarters % 4 == 0 {
+        (quarters / 4).to_string()
+    } else if quarters % 2 == 0 {
+        format!("{}.5", quarters / 4)
+    } else {
+        format!("{}.{:02}", quarters / 4, (quarters % 4) * 25)
+    }
+}
+
+/// Builds the zones string `start,end,quality;...` (`--zones`).
+pub fn zones_to_arg(zones: &[Zone]) -> Option<String> {
+    if zones.is_empty() {
+        return None;
+    }
+    Some(
+        zones
+            .iter()
+            .map(|z| format!("{},{},{}", z.start, z.end, format_quarter(z.quality)))
+            .collect::<Vec<_>>()
+            .join(";"),
+    )
+}
+
+/// Builds the full SvtAv1EncApp argument vector (excluding argv[0]).
+///
+/// `sample` is set for a test encode (`--skip`/`--frames`).
+pub fn build_encode_args(
+    settings: &EncodeSettings,
+    input: &std::path::Path,
+    output: &std::path::Path,
+    sample: Option<SampleRange>,
+) -> Vec<String> {
+    let mut args = vec![
+        "-i".to_string(),
+        input.display().to_string(),
+        "-b".to_string(),
+        output.display().to_string(),
+        "--speed".to_string(),
+        settings.speed.as_str().to_string(),
+        // Takes a value: 1 = do not print the encoder parameters block.
+        "--hide-banner".to_string(),
+        "1".to_string(),
+    ];
+    match settings.rate_control {
+        RateControl::Crf => {
+            args.extend(["--rc".into(), "0".into()]);
+            args.extend(["--crf".into(), format_quarter(settings.crf)]);
+            if let Some(mbr) = settings.max_bitrate {
+                args.extend(["--mbr".into(), mbr.to_string()]);
+            }
+        }
+        RateControl::Vbr => {
+            args.extend(["--rc".into(), "1".into()]);
+            args.extend(["--tbr".into(), settings.target_bitrate.to_string()]);
+            if settings.two_pass {
+                args.extend(["--passes".into(), "2".into()]);
+            }
+        }
+        RateControl::Cbr => {
+            args.extend(["--rc".into(), "2".into()]);
+            args.extend(["--tbr".into(), settings.target_bitrate.to_string()]);
+        }
+    }
+    if let Some(zones) = zones_to_arg(&settings.zones) {
+        args.extend(["--zones".into(), zones]);
+    }
+    args.extend(settings.grain.build_args());
+    if let Some(sample) = sample {
+        let skip = (sample.start_seconds.max(0.0) * sample.fps).round() as u64;
+        let frames = (sample.duration_seconds.max(0.0) * sample.fps)
+            .round()
+            .max(1.0) as u64;
+        if skip > 0 {
+            args.extend(["--skip".into(), skip.to_string()]);
+        }
+        args.extend(["--frames".into(), frames.to_string()]);
+    }
+    args
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings() -> EncodeSettings {
+        EncodeSettings {
+            speed: Speed::Fast,
+            rate_control: RateControl::Crf,
+            crf: 32.0,
+            target_bitrate: 4000,
+            max_bitrate: None,
+            two_pass: false,
+            zones: Vec::new(),
+            grain: GrainSettings::default(),
+        }
+    }
+
+    #[test]
+    fn format_quarter_shortest_forms() {
+        assert_eq!(format_quarter(32.0), "32");
+        assert_eq!(format_quarter(32.25), "32.25");
+        assert_eq!(format_quarter(32.5), "32.5");
+        assert_eq!(format_quarter(32.75), "32.75");
+        assert_eq!(format_quarter(1.5), "1.5");
+        assert_eq!(format_quarter(0.25), "0.25");
+    }
+
+    #[test]
+    fn crf_default_line() {
+        let args = build_encode_args(
+            &settings(),
+            std::path::Path::new("in.mkv"),
+            std::path::Path::new("out.webm"),
+            None,
+        );
+        assert_eq!(args[0], "-i");
+        assert_eq!(args[1], "in.mkv");
+        assert_eq!(args[2], "-b");
+        assert_eq!(args[3], "out.webm");
+        let joined = args.join(" ");
+        assert!(joined.contains("--speed fast"), "{joined}");
+        assert!(joined.contains("--rc 0"), "{joined}");
+        assert!(joined.contains("--crf 32"), "{joined}");
+        assert!(joined.contains("--hide-banner 1"), "{joined}");
+        assert!(!joined.contains("--mbr"), "{joined}");
+    }
+
+    #[test]
+    fn vbr_two_pass_line() {
+        let mut s = settings();
+        s.rate_control = RateControl::Vbr;
+        s.target_bitrate = 8000;
+        s.two_pass = true;
+        let joined = build_encode_args(
+            &s,
+            std::path::Path::new("in.mkv"),
+            std::path::Path::new("out.webm"),
+            None,
+        )
+        .join(" ");
+        assert!(joined.contains("--rc 1"), "{joined}");
+        assert!(joined.contains("--tbr 8000"), "{joined}");
+        assert!(joined.contains("--passes 2"), "{joined}");
+    }
+
+    #[test]
+    fn zones_and_grain_line() {
+        let mut s = settings();
+        s.crf = 33.25;
+        s.zones = vec![
+            Zone {
+                start: 0,
+                end: 119,
+                quality: 30.5,
+            },
+            Zone {
+                start: 120,
+                end: 239,
+                quality: 35.0,
+            },
+        ];
+        s.grain.mode = GrainMode::Auto;
+        s.grain.fgs_multiplier = 1.25;
+        s.grain.fgs_seed = Some(4242);
+        let joined = build_encode_args(
+            &s,
+            std::path::Path::new("in.mkv"),
+            std::path::Path::new("out.webm"),
+            None,
+        )
+        .join(" ");
+        assert!(joined.contains("--crf 33.25"), "{joined}");
+        assert!(joined.contains("--zones 0,119,30.5;120,239,35"), "{joined}");
+        assert!(joined.contains("--film-grain -1"), "{joined}");
+        assert!(joined.contains("--fgs-multiplier 1.25"), "{joined}");
+        assert!(joined.contains("--fgs-seed 4242"), "{joined}");
+    }
+
+    #[test]
+    fn manual_and_photon_grain_lines() {
+        let mut s = settings();
+        s.grain.mode = GrainMode::Manual;
+        s.grain.manual_level = 12;
+        s.grain.adaptive = true;
+        let joined = build_encode_args(
+            &s,
+            std::path::Path::new("in.mkv"),
+            std::path::Path::new("out.webm"),
+            None,
+        )
+        .join(" ");
+        assert!(joined.contains("--film-grain 12"), "{joined}");
+        assert!(joined.contains("--adaptive-film-grain 1"), "{joined}");
+        assert!(!joined.contains("--fgs-multiplier"), "{joined}");
+
+        let mut s2 = settings();
+        s2.grain.mode = GrainMode::Photon;
+        s2.grain.photon_iso = 3200;
+        s2.grain.photon_chroma = true;
+        let joined2 = build_encode_args(
+            &s2,
+            std::path::Path::new("in.mkv"),
+            std::path::Path::new("out.webm"),
+            None,
+        )
+        .join(" ");
+        assert!(joined2.contains("--photon-noise 3200"), "{joined2}");
+        assert!(joined2.contains("--photon-noise-chroma 1"), "{joined2}");
+        assert!(!joined2.contains("--film-grain"), "{joined2}");
+    }
+
+    #[test]
+    fn test_sample_adds_skip_and_frames() {
+        let sample = SampleRange {
+            start_seconds: 12.0,
+            duration_seconds: 10.0,
+            fps: 23.976,
+        };
+        let joined = build_encode_args(
+            &settings(),
+            std::path::Path::new("in.mkv"),
+            std::path::Path::new("test.webm"),
+            Some(sample),
+        )
+        .join(" ");
+        // 12 * 23.976 = 287.7 -> 288 ; 10 * 23.976 = 239.76 -> 240
+        assert!(joined.contains("--skip 288"), "{joined}");
+        assert!(joined.contains("--frames 240"), "{joined}");
+    }
+}

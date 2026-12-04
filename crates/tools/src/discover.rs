@@ -29,6 +29,25 @@ pub fn discover_tools(manifest: &ToolManifest, tools_root: &Path) -> Vec<ToolSta
         .collect()
 }
 
+/// Absolute path of an installed tool binary. `binary` is relative to the
+/// tool's install dir ("" = the tool's first binary). None when the tool
+/// is unknown to the manifest or the file does not exist.
+pub fn binary_path(
+    manifest: &ToolManifest,
+    tools_root: &Path,
+    tool_id: &str,
+    binary: &str,
+) -> Option<PathBuf> {
+    let info = manifest.tools.get(tool_id)?;
+    let rel = if binary.is_empty() {
+        info.binaries.first()?
+    } else {
+        binary
+    };
+    let path = bin_path(info, tools_root, rel);
+    path.is_file().then_some(path)
+}
+
 fn probe(id: &str, info: &ToolInfo, tools_root: &Path) -> ToolStatus {
     let mut status = ToolStatus {
         id: id.to_string(),
