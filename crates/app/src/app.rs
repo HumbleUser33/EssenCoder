@@ -82,6 +82,12 @@ impl EssenCoderApp {
 
     fn rescan(&mut self) {
         self.plans.clear();
+        self.refresh_statuses();
+    }
+
+    /// Re-probe the tools folder without discarding pending update plans
+    /// (used after an install, so the remaining updates stay visible).
+    fn refresh_statuses(&mut self) {
         self.statuses =
             essencoder_tools::discover_tools(&self.manifest, &essencoder_tools::paths::tools_dir());
         self.push_log("scanned tools/ folder");
@@ -184,7 +190,7 @@ impl EssenCoderApp {
                     self.push_log(format!("sha256 {}", report.sha256));
                     self.busy = None;
                     self.plans.retain(|p| p.tool_id != report.tool_id);
-                    self.rescan();
+                    self.refresh_statuses();
                 }
                 WorkerEvent::Error { context, error } => {
                     self.push_log(format!("ERROR [{context}]: {error}"));
