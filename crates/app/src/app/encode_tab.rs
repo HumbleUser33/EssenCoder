@@ -1224,6 +1224,51 @@ impl EssenCoderApp {
             let mut vspipe: Option<essencoder_runner::StreamedChild> = None;
             let mut encoder_stdin: Option<std::process::ChildStdout> = None;
             if let Some((vspipe_exe, vpy)) = &pipeline {
+                // Preflight: let vspipe evaluate the script once with --info.
+                // A bad source (locked by an encode still running, a stale or
+                // corrupt .lwi index) then fails here with a readable message
+                // instead of a broken stream reaching the encoder.
+                send(WorkerEvent::EncodeLine(
+                    "checking filter pipeline (vspipe --info, first run builds the source index)...".to_string(),
+                ));
+                let mut info_cmd = Command::new(vspipe_exe);
+                info_cmd.args(["--info"]);
+                info_cmd.arg(vpy);
+                let mut path_env = OsString::from(vapoursynth_root());
+                path_env.push(";");
+                path_env.push(std::env::var_os("PATH").unwrap_or_default());
+                info_cmd.env("PATH", path_env);
+                match info_cmd.output() {
+                    Ok(out) if out.status.success() => {}
+                    Ok(out) => {
+                        let err = String::from_utf8_lossy(&out.stderr);
+                        let detail = err
+                            .lines()
+                            .map(str::trim)
+                            .filter(|l| {
+                                !l.is_empty()
+                                    && !l.starts_with("Creating lwi index file")
+                                    && !l.starts_with("VapourSynth version")
+                            })
+                            .take(6)
+                            .collect::<Vec<_>>()
+                            .join(" | ");
+                        let mut why =
+                            format!("VapourSynth could not read the filtered source: {detail}");
+                        if err.contains("failed to construct index") {
+                            why.push_str(
+                                " - hint: delete the .lwi file next to the source, make sure no \
+                                 other encode is still writing that file, then try again",
+                            );
+                        }
+                        fail(why, &output);
+                        return;
+                    }
+                    Err(err) => {
+                        fail(format!("could not run vspipe --info: {err}"), &output);
+                        return;
+                    }
+                }
                 let mut vs_cmd = Command::new(vspipe_exe);
                 vs_cmd.args(["-c", "y4m"]);
                 vs_cmd.arg(vpy);
@@ -1319,7 +1364,15 @@ impl EssenCoderApp {
             pid_slot.lock().unwrap().clear();
             let (ok, why) = match status {
                 Ok(status) if status.success() => (true, String::new()),
-                Ok(status) => (false, format!("encoder exited with {status}")),
+                Ok(status) => {
+                    let mut why = format!("encoder exited with {status}");
+                    if pipeline.is_some() {
+                        why.push_str(
+                            " - if the log above has vspipe: errors, the filter pipeline failed",
+                        );
+                    }
+                    (false, why)
+                }
                 Err(err) => (false, format!("waiting for the encoder: {err}")),
             };
             let size_bytes = std::fs::metadata(&output).map(|m| m.len()).unwrap_or(0);
