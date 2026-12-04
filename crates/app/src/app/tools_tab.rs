@@ -23,30 +23,52 @@ impl EssenCoderApp {
                 open_in_explorer(&essencoder_tools::paths::tools_dir());
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label("CPU variant override:");
-                let mut text = self
+                ui.label("CPU variant:");
+                let current = self
                     .settings
                     .svt_variant_override
                     .clone()
                     .unwrap_or_default();
-                ui.add_sized(
-                    [180.0, 0.0],
-                    egui::TextEdit::singleline(&mut text).hint_text("auto (x86-64-v3)"),
-                );
-                ui.label("");
-                if ui.button("Save").clicked() {
-                    self.settings.svt_variant_override = if text.trim().is_empty() {
+                // Offer every variant published by the encoder repo (filled
+                // by 'Check for updates'), plus keep a manual value visible.
+                let mut options = vec![String::new()];
+                options.extend(self.variants.iter().cloned());
+                if !current.is_empty() && !options.contains(&current) {
+                    options.push(current.clone());
+                }
+                let mut selection = current.clone();
+                egui::ComboBox::from_id_salt("cpu_variant")
+                    .selected_text(if current.is_empty() {
+                        "(auto: x86-64-v3)".to_string()
+                    } else {
+                        current.clone()
+                    })
+                    .show_ui(ui, |ui| {
+                        for option in &options {
+                            let label = if option.is_empty() {
+                                "(auto: x86-64-v3)".to_string()
+                            } else {
+                                option.clone()
+                            };
+                            ui.selectable_value(&mut selection, option.clone(), label);
+                        }
+                    });
+                if selection != current {
+                    self.settings.svt_variant_override = if selection.is_empty() {
                         None
                     } else {
-                        Some(text.trim().to_string())
+                        Some(selection)
                     };
                     match self
                         .settings
                         .save(&essencoder_tools::paths::settings_path())
                     {
-                        Ok(()) => self.push_log("settings saved"),
+                        Ok(()) => self.push_log(
+                            "CPU variant changed - click 'Check for updates' to fetch it",
+                        ),
                         Err(err) => self.push_log(format!("ERROR saving settings: {err}")),
                     }
+                    // Pending plans may point at another variant's archive.
                     self.plans.clear();
                 }
             });

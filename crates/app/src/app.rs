@@ -12,6 +12,7 @@ use essencoder_tools::update::UpdatePlan;
 /// Messages from background workers (network + installs).
 pub enum WorkerEvent {
     Plans(Vec<UpdatePlan>),
+    Variants(Vec<String>),
     Progress { bytes: u64 },
     Installed(Box<InstallReport>),
     Error { context: String, error: String },
@@ -29,6 +30,8 @@ pub struct EssenCoderApp {
     statuses: Vec<ToolStatus>,
     settings: AppSettings,
     plans: Vec<UpdatePlan>,
+    /// CPU variants published by the encoder repo (for the picker).
+    variants: Vec<String>,
     busy: Option<String>,
     progress_bytes: u64,
     log: Vec<String>,
@@ -60,6 +63,7 @@ impl Default for EssenCoderApp {
             statuses,
             settings,
             plans: Vec::new(),
+            variants: Vec::new(),
             busy: None,
             progress_bytes: 0,
             log: Vec::new(),
@@ -125,6 +129,18 @@ impl EssenCoderApp {
                 }
             }
             tx.send(WorkerEvent::Plans(plans)).ok();
+            // Also list the CPU variants published for the encoder, so the
+            // Tools tab can offer them as a dropdown.
+            if let Some((_, svt)) = manifest.tools.iter().find(|(id, _)| *id == "svt-av1") {
+                match essencoder_tools::update::list_variants(&svt.repo, &svt.asset_glob) {
+                    Ok(variants) => tx.send(WorkerEvent::Variants(variants)).ok(),
+                    Err(err) => tx
+                        .send(WorkerEvent::Info(format!(
+                            "could not list CPU variants: {err:#}"
+                        )))
+                        .ok(),
+                };
+            }
             ctx.request_repaint();
         });
     }
@@ -179,6 +195,10 @@ impl EssenCoderApp {
                 }
                 WorkerEvent::Progress { bytes } => {
                     self.progress_bytes = bytes;
+                }
+                WorkerEvent::Variants(variants) => {
+                    self.push_log(format!("CPU variants available: {}", variants.join(", ")));
+                    self.variants = variants;
                 }
                 WorkerEvent::Installed(report) => {
                     self.push_log(format!(

@@ -100,6 +100,45 @@ fn contains_ci(haystack: &str, needle: &str) -> bool {
     !n.is_empty() && h.contains(&n)
 }
 
+/// Extract the CPU-variant token from a release asset name:
+/// `Windows_x86-64_ffms2_icelake-server+znver5.tar.xz` -> `icelake-server+znver5`.
+pub fn variant_token(asset_name: &str) -> Option<String> {
+    let tail = asset_name.rsplit('_').next()?;
+    let stem = tail
+        .trim_end_matches(".tar.xz")
+        .trim_end_matches(".tar.gz")
+        .trim_end_matches(".zip");
+    if stem == tail || stem.is_empty() || stem.contains(' ') {
+        None
+    } else {
+        Some(stem.to_string())
+    }
+}
+
+/// List the CPU variants offered by the newest release with matching
+/// assets (deduplicated, in release order). Used by the variant picker.
+pub fn list_variants(repo: &str, asset_glob: &str) -> Result<Vec<String>> {
+    let releases = gh::list_releases(repo)?;
+    for release in releases.iter().filter(|r| !r.prerelease) {
+        let mut out: Vec<String> = Vec::new();
+        for asset in release
+            .assets
+            .iter()
+            .filter(|a| essencoder_core::version::matches_glob(asset_glob, &a.name))
+        {
+            if let Some(v) = variant_token(&asset.name) {
+                if !out.contains(&v) {
+                    out.push(v);
+                }
+            }
+        }
+        if !out.is_empty() {
+            return Ok(out);
+        }
+    }
+    anyhow::bail!("no release asset matches \"{asset_glob}\"")
+}
+
 /// Checks every tool against GitHub and returns the applicable plans.
 pub fn plan_updates(
     manifest: &ToolManifest,
@@ -241,6 +280,24 @@ mod tests {
         let mut t = tool();
         t.asset_glob = "nothing-matches-*.zip".to_string();
         assert!(select_asset(&t, &releases(), None).is_none());
+    }
+
+    #[test]
+    fn variant_token_from_real_asset_names() {
+        assert_eq!(
+            variant_token("Windows_x86-64_ffms2_icelake-server+znver5.tar.xz").as_deref(),
+            Some("icelake-server+znver5")
+        );
+        assert_eq!(
+            variant_token("Windows_x86-64_ffms2_x86-64-v3+znver2.tar.xz").as_deref(),
+            Some("x86-64-v3+znver2")
+        );
+        assert_eq!(
+            variant_token("Windows_x86-64_ffms2_znver2.tar.xz").as_deref(),
+            Some("znver2")
+        );
+        // No variant suffix.
+        assert_eq!(variant_token("Windows_x86-64_ffms2"), None);
     }
 
     #[test]
