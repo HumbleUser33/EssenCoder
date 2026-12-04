@@ -1,0 +1,17 @@
+[package]
+name = "essencoder"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "EssenCoder"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+crossbeam-channel.workspace = true
+eframe = "0.38"
+essencoder-core.workspace = true
+essencoder-runner.workspace = true
+essencoder-tools.workspace = true

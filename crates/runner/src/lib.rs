@@ -1,0 +1,178 @@
+//! Child-process plumbing for EssenCoder.
+//!
+//! Rules: every child runs without a console window, its stderr/stdout are
+//! always drained (never inherited by mistake), and on Windows every child
+//! is assigned to a kill-on-close Job Object so nothing survives the app.
+
+use std::io;
+use std::process::{Command, Output};
+
+/// Create a Job Object whose children are killed when its last handle
+/// closes. Keep the returned guard alive for as long as the app runs.
+#[cfg(windows)]
+pub fn spawn_guard() -> JobGuard {
+    JobGuard::create()
+}
+
+/// No-op guard on other platforms (the app targets Windows only, this
+/// keeps the code portable for CI).
+#[cfg(not(windows))]
+pub fn spawn_guard() -> JobGuard {
+    JobGuard
+}
+
+/// Run a command to completion with CREATE_NO_WINDOW, capturing stdout.
+/// Stderr is drained but discarded (useful for `--version` probes).
+pub fn run_capture(cmd: &mut Command) -> io::Result<Output> {
+    configure(cmd);
+    // `output()` reads both pipes on helper threads, so no deadlock.
+    cmd.output()
+}
+
+/// Run a command to completion with CREATE_NO_WINDOW (stdout/stderr
+/// inherited-null), returning only its exit status.
+pub fn run_status(cmd: &mut Command) -> io::Result<std::process::ExitStatus> {
+    configure(cmd);
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+}
+
+#[cfg(windows)]
+fn configure(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    /// CREATE_NO_WINDOW
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(windows))]
+fn configure(_cmd: &mut Command) {}
+
+/// Assigns a freshly spawned child to the job (Windows).
+#[cfg(windows)]
+pub fn assign_child(child: &std::process::Child) {
+    if let Some(job) = JOB.get() {
+        // SAFETY: `job` is a valid handle created once by the guard;
+        // `child` is alive and its handle is valid while assigned.
+        unsafe {
+            let handle = windows::Win32::Foundation::HANDLE(child.as_raw_handle());
+            let _ = windows::Win32::System::JobObjects::AssignProcessToJobObject(job.0, handle);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn assign_child(_child: &std::process::Child) {}
+
+#[cfg(windows)]
+use std::os::windows::io::AsRawHandle;
+
+/// Win32 handles are process-wide; using them from other threads is safe.
+#[cfg(windows)]
+struct JobHandle(windows::Win32::Foundation::HANDLE);
+#[cfg(windows)]
+unsafe impl Send for JobHandle {}
+#[cfg(windows)]
+unsafe impl Sync for JobHandle {}
+
+#[cfg(windows)]
+static JOB: std::sync::OnceLock<JobHandle> = std::sync::OnceLock::new();
+
+/// Guard keeping the kill-on-close job alive. Dropping it (at app exit)
+/// terminates every child that was assigned.
+pub struct JobGuard;
+
+#[cfg(windows)]
+impl JobGuard {
+    fn create() -> Self {
+        use windows::Win32::System::JobObjects::{
+            CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+
+        // SAFETY: CreateJobObjectW with no security attributes is safe to
+        // call; we check the returned handle.
+        let job = unsafe { CreateJobObjectW(None, None) };
+        match job {
+            Ok(handle) if !handle.is_invalid() => {
+                let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                // SAFETY: handle is valid, info is a correctly sized struct
+                // for the chosen information class.
+                let configured = unsafe {
+                    SetInformationJobObject(
+                        handle,
+                        JobObjectExtendedLimitInformation,
+                        &info as *const _ as *const core::ffi::c_void,
+                        std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                    )
+                };
+                if configured.is_ok() {
+                    // The process owns the job: keep the handle in a global
+                    // so assign_child() can use it from any thread.
+                    let _ = JOB.set(JobHandle(handle));
+                } else {
+                    // Failed to configure: close and run without job.
+                    unsafe {
+                        let _ = windows::Win32::Foundation::CloseHandle(handle);
+                    }
+                }
+            }
+            _ => {}
+        }
+        JobGuard
+    }
+}
+
+#[cfg(not(windows))]
+impl JobGuard {
+    fn create() -> Self {
+        JobGuard
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_stdout_of_simple_command() {
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "echo runner-test"]);
+        let out = run_capture(&mut cmd).unwrap();
+        assert!(out.status.success());
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("runner-test"), "got: {text:?}");
+    }
+
+    #[test]
+    fn exit_code_is_visible() {
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "exit", "3"]);
+        let out = run_capture(&mut cmd).unwrap();
+        assert_eq!(out.status.code(), Some(3));
+    }
+
+    #[test]
+    fn missing_binary_fails_with_io_error() {
+        let mut cmd = Command::new("definitely-not-a-real-binary-xyz");
+        let err = run_capture(&mut cmd);
+        assert!(err.is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn guard_can_be_created_and_assigned() {
+        let _guard = spawn_guard();
+        let mut child = Command::new("cmd")
+            .args(["/C", "echo hi"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        assign_child(&child);
+        let _ = child.wait();
+    }
+}

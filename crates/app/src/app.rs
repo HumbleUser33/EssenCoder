@@ -1,0 +1,234 @@
+//! Application state, worker-thread plumbing and the tab bar.
+
+mod tools_tab;
+
+use crossbeam_channel::{unbounded, Receiver, Sender};
+use eframe::egui;
+use essencoder_core::{AppSettings, ToolManifest};
+use essencoder_tools::discover::ToolStatus;
+use essencoder_tools::install::InstallReport;
+use essencoder_tools::update::UpdatePlan;
+
+/// Messages from background workers (network + installs).
+pub enum WorkerEvent {
+    Plans(Vec<UpdatePlan>),
+    Progress { bytes: u64 },
+    Installed(Box<InstallReport>),
+    Error { context: String, error: String },
+    Info(String),
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Tab {
+    Tools,
+}
+
+pub struct EssenCoderApp {
+    manifest: ToolManifest,
+    manifest_error: Option<String>,
+    statuses: Vec<ToolStatus>,
+    settings: AppSettings,
+    plans: Vec<UpdatePlan>,
+    busy: Option<String>,
+    progress_bytes: u64,
+    log: Vec<String>,
+    tab: Tab,
+    rx: Receiver<WorkerEvent>,
+    tx: Sender<WorkerEvent>,
+}
+
+impl Default for EssenCoderApp {
+    fn default() -> Self {
+        let (tx, rx) = unbounded();
+        let (manifest, manifest_error) =
+            match ToolManifest::load(&essencoder_tools::paths::manifest_path()) {
+                Ok(m) => (m, None),
+                Err(err) => (
+                    ToolManifest {
+                        schema_version: essencoder_core::MANIFEST_SCHEMA_VERSION,
+                        tools: Default::default(),
+                    },
+                    Some(err.to_string()),
+                ),
+            };
+        let statuses =
+            essencoder_tools::discover_tools(&manifest, &essencoder_tools::paths::tools_dir());
+        let settings = AppSettings::load_or_default(&essencoder_tools::paths::settings_path());
+        Self {
+            manifest,
+            manifest_error,
+            statuses,
+            settings,
+            plans: Vec::new(),
+            busy: None,
+            progress_bytes: 0,
+            log: Vec::new(),
+            tab: Tab::Tools,
+            rx,
+            tx,
+        }
+    }
+}
+
+impl EssenCoderApp {
+    fn push_log(&mut self, line: impl Into<String>) {
+        let stamp = essencoder_tools::install::now_utc_ish();
+        self.log.push(format!("[{stamp}] {}", line.into()));
+        let overflow = self.log.len().saturating_sub(200);
+        if overflow > 0 {
+            self.log.drain(..overflow);
+        }
+    }
+
+    fn rescan(&mut self) {
+        self.plans.clear();
+        self.statuses =
+            essencoder_tools::discover_tools(&self.manifest, &essencoder_tools::paths::tools_dir());
+        self.push_log("scanned tools/ folder");
+    }
+
+    /// Ask GitHub for every tool (one worker thread, sequential requests:
+    /// polite to the API, 5 requests).
+    fn check_updates(&mut self, ctx: &egui::Context) {
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        let manifest = self.manifest.clone();
+        let statuses = self.statuses.clone();
+        let settings = self.settings.clone();
+        let tools_root = essencoder_tools::paths::tools_dir();
+        self.push_log("checking for updates...");
+        std::thread::spawn(move || {
+            let results =
+                essencoder_tools::plan_updates(&manifest, &tools_root, &statuses, &settings);
+            let mut plans = Vec::new();
+            for result in results {
+                match result {
+                    Ok(plan) => plans.push(plan),
+                    Err(err) => {
+                        let text = err.to_string();
+                        if text.contains("already up to date") {
+                            tx.send(WorkerEvent::Info(text)).ok();
+                        } else {
+                            tx.send(WorkerEvent::Error {
+                                context: "update check".to_string(),
+                                error: text,
+                            })
+                            .ok();
+                        }
+                    }
+                }
+            }
+            tx.send(WorkerEvent::Plans(plans)).ok();
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_install(&mut self, ctx: &egui::Context, plan: UpdatePlan) {
+        if self.busy.is_some() {
+            return;
+        }
+        self.busy = Some(plan.tool_id.clone());
+        self.progress_bytes = 0;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        let tools_root = essencoder_tools::paths::tools_dir();
+        let data_dir = essencoder_tools::paths::data_dir();
+        self.push_log(format!(
+            "downloading {} ({} MB)...",
+            plan.asset_name,
+            plan.size / 1_000_000
+        ));
+        std::thread::spawn(move || {
+            let mut on_progress = |bytes: u64| {
+                tx.send(WorkerEvent::Progress { bytes }).ok();
+                ctx.request_repaint();
+            };
+            let result = essencoder_tools::install::install_release(
+                &plan,
+                &tools_root,
+                &data_dir,
+                &mut on_progress,
+            );
+            match result {
+                Ok(report) => tx.send(WorkerEvent::Installed(Box::new(report))).ok(),
+                Err(err) => tx
+                    .send(WorkerEvent::Error {
+                        context: format!("install {}", plan.tool_id),
+                        error: format!("{err:#}"),
+                    })
+                    .ok(),
+            }
+        });
+    }
+
+    fn drain_events(&mut self, ctx: &egui::Context) {
+        let mut repaint = false;
+        while let Ok(event) = self.rx.try_recv() {
+            repaint = true;
+            match event {
+                WorkerEvent::Plans(plans) => {
+                    let count = plans.len();
+                    self.plans = plans;
+                    self.push_log(format!("update check finished: {count} tool(s) available"));
+                }
+                WorkerEvent::Progress { bytes } => {
+                    self.progress_bytes = bytes;
+                }
+                WorkerEvent::Installed(report) => {
+                    self.push_log(format!(
+                        "installed {} {} -> {}",
+                        report.tool_id,
+                        report.tag,
+                        report.install_dir.display()
+                    ));
+                    self.push_log(format!("sha256 {}", report.sha256));
+                    self.busy = None;
+                    self.plans.retain(|p| p.tool_id != report.tool_id);
+                    self.rescan();
+                }
+                WorkerEvent::Error { context, error } => {
+                    self.push_log(format!("ERROR [{context}]: {error}"));
+                    self.busy = None;
+                }
+                WorkerEvent::Info(text) => self.push_log(text),
+            }
+        }
+        if repaint {
+            ctx.request_repaint();
+        }
+    }
+}
+
+impl eframe::App for EssenCoderApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.drain_events(ctx);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        egui::Panel::top("tabs").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.tab, Tab::Tools, "Tools");
+                ui.add_enabled_ui(false, |ui| {
+                    let _ = ui.selectable_label(false, "Encode (Phase 1)");
+                    let _ = ui.selectable_label(false, "Filters (Phase 2)");
+                });
+            });
+        });
+        egui::Panel::bottom("status").show(ui, |ui| {
+            let ready = self
+                .statuses
+                .iter()
+                .filter(|s| !s.optional && s.installed)
+                .count();
+            let required = self.statuses.iter().filter(|s| !s.optional).count();
+            ui.label(format!(
+                "{ready}/{required} required tools ready    |    {}",
+                essencoder_tools::paths::tools_dir().display()
+            ));
+        });
+        egui::CentralPanel::default().show(ui, |ui| match self.tab {
+            Tab::Tools => self.tools_tab(ui, &ctx),
+        });
+    }
+}

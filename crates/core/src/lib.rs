@@ -1,0 +1,13 @@
+//! Pure data model and file formats for EssenCoder.
+//!
+//! Everything here is offline and unit-testable: no processes, no network.
+
+pub mod manifest;
+pub mod settings;
+pub mod version;
+
+pub use manifest::{ToolInfo, ToolManifest};
+pub use settings::AppSettings;
+
+/// Current schema version of `tools/manifest.json`.
+pub const MANIFEST_SCHEMA_VERSION: u32 = 1;

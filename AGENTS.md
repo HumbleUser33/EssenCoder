@@ -1,0 +1,41 @@
+# Project: portable AV1 encoder front end (Rust, Windows)
+
+## Goal
+
+A light, fast, portable Windows application in Rust with a simple GUI that:
+
+1. Encodes video with **SVT-AV1-Essential** (latest, currently v4.0.1-Essential) - https://github.com/nekotrix/SVT-AV1-Essential
+2. Is a **simplified StaxRip**: wraps console tools, supports filters through VapourSynth, job queue - https://github.com/staxrip/staxrip
+3. Integrates the **Auto-Boost-Essential** per-scene CRF algorithm - https://github.com/nekotrix/auto-boost-algorithm (portable reference: https://github.com/LastBreeze/Auto-Boost-Essential-portable)
+4. Supports the encoder's built-in grain tools (`--photon-noise`, `--photon-noise-chroma`, `--film-grain`, `--adaptive-film-grain`).
+
+"All in Rust" means: the application and orchestration are Rust. Third-party tools (SvtAv1EncApp, ffmpeg, mkvmerge, VapourSynth + plugins) are bundled in a `tools/` folder and driven as child processes. Do not rewrite the encoder.
+
+## Rules for the agent
+
+- The user is not a developer by training and works with an AI agent ("vibe coding"). Explain decisions in French, briefly. Write code, comments and commit messages in English.
+- Never invent encoder flags, VapourSynth plugin names or crate APIs. Check `SvtAv1EncApp.exe --full-help`, the repos above (gh_grep / WebFetch) and Context7 ("use context7") first. If something cannot be verified, say so and add a TODO instead of guessing.
+- Work in small phases. After each phase: `cargo fmt`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, then a short summary and what the user should test by hand.
+- Ask before adding a dependency heavier than a few hundred KB, and before changing the GUI framework.
+- Keep logic in pure, tested functions (command-line builders, zone maths, .vpy generation). Keep I/O at the edges.
+- Portable only: paths relative to the executable, no registry, no PATH changes.
+- Respect licenses: the LastBreeze portable package is GPL-3.0. Check the license of any code before copying it; prefer re-implementing from the documented algorithm.
+- Context7 is for Rust crates and libraries (eframe, tokio, serde, windows, ...). For SvtAv1EncApp options the source of truth is `--full-help` of the bundled binary plus the Essential repo's Docs/Parameters.md, not Context7.
+
+## Skills available (load with `@name` or let the model call them)
+
+`svt-av1-essential`, `av1-film-grain`, `auto-boost-essential`, `staxrip-lite-design`, `vapoursynth-pipeline`, `rust-windows-portable-app`.
+
+## Roadmap
+
+0. Cargo workspace, CI-less local checks, empty egui window, tools-check screen (finds and versions SvtAv1EncApp, ffmpeg, mkvmerge).
+1. Single-file encode with SVT-AV1-Essential: presets (`--speed`, `--quality`), progress bar, cancel, log.
+2. Job model (JSON, `schema_version`), queue screen, MKV mux with audio and subtitles.
+3. VapourSynth filters: `.vpy` generation, vspipe to encoder piping, filter profiles.
+4. Auto-Boost pipeline: fast pass, metrics (external tools), zone generation in Rust, final pass, resume.
+5. Grain UI (photon noise / film grain) based on findings from real test encodes.
+6. Portable packaging script and release zip.
+
+## Environment
+
+Windows 11, PowerShell. Local model via OpenCode. Rust stable (MSVC). Node 22.13+ is only needed for the Context7 setup CLI.
