@@ -3,8 +3,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod headless;
 
 use eframe::egui;
+use std::path::Path;
 
 fn main() -> eframe::Result {
     // Keep children (encoder, tar, ...) killed if this process dies.
@@ -18,6 +20,22 @@ fn main() -> eframe::Result {
         &essencoder_tools::paths::manifest_path(),
     ) {
         return Err(eframe::Error::AppCreation(err.into()));
+    }
+
+    // `--headless <jobs.json> [--cancel-after <secs>]`: run one queued job
+    // with no window (tests, batches). See headless.rs.
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(pos) = args.iter().position(|arg| arg == "--headless") {
+        let Some(path) = args.get(pos + 1) else {
+            eprintln!("usage: EssenCoder --headless <jobs.json> [--cancel-after <secs>]");
+            std::process::exit(2);
+        };
+        let cancel_after = args
+            .iter()
+            .position(|arg| arg == "--cancel-after")
+            .and_then(|p| args.get(p + 1))
+            .and_then(|v| v.parse::<u64>().ok());
+        std::process::exit(headless::run(Path::new(path), cancel_after));
     }
 
     let options = eframe::NativeOptions {

@@ -73,8 +73,9 @@ pub struct EncodeDoneReport {
 }
 
 /// Everything the shared encode worker needs. The Encode tab builds one for
-/// direct and test encodes, the Queue tab builds one per queued job.
-pub(super) struct EncodeRun {
+/// direct and test encodes, the Queue tab builds one per queued job, the
+/// `--headless` CLI mode one from a `jobs.json` file.
+pub(crate) struct EncodeRun {
     pub encoder: PathBuf,
     pub source: PathBuf,
     pub output: PathBuf,
@@ -1523,193 +1524,203 @@ impl EssenCoderApp {
     /// throttled progress events and a final EncodeDone report. Shared by
     /// the Encode tab (direct + test) and the Queue tab.
     pub(super) fn spawn_encode_worker(&mut self, ctx: &egui::Context, run: EncodeRun) {
-        let tx = self.tx.clone();
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let EncodeRun {
-                encoder,
-                source,
-                output,
-                settings,
-                sample,
-                dims,
-                frame_count,
-                video_info,
-                ffprobe,
-                dovi_tool,
-                hdr10plus_tool,
+        spawn_worker(run, self.tx.clone(), ctx.clone());
+    }
+}
+
+/// Encode pipeline on a background thread, shared by the GUI tabs and the
+/// `--headless` CLI mode: probe when needed, filter pipeline (.vpy + vspipe),
+/// dynamic HDR extraction, encoder, mux. Every step is reported as a
+/// `WorkerEvent`, the run honours `EncodeRun::cancel`, and it always ends
+/// with an `EncodeDone` report.
+pub(crate) fn spawn_worker(
+    run: EncodeRun,
+    tx: crossbeam_channel::Sender<WorkerEvent>,
+    ctx: egui::Context,
+) {
+    std::thread::spawn(move || {
+        let EncodeRun {
+            encoder,
+            source,
+            output,
+            settings,
+            sample,
+            dims,
+            frame_count,
+            video_info,
+            ffprobe,
+            dovi_tool,
+            hdr10plus_tool,
+            job_id,
+            cancel,
+            pids: pid_slot,
+        } = run;
+        let started = Instant::now();
+        let log = Arc::new(JobLog::open(started));
+        log.line("=== encode started ===");
+        log.line(&format!("source: {}", source.display()));
+        log.line(&format!("output: {}", output.display()));
+        log.line(&format!("encoder: {}", encoder.display()));
+        if let Some(id) = job_id {
+            log.line(&format!("queue job #{id}"));
+        }
+        let log_send = log.clone();
+        let send = |event: WorkerEvent| {
+            if let WorkerEvent::EncodeLine(msg) = &event {
+                log_send.line(msg);
+            }
+            tx.send(event).ok();
+            ctx.request_repaint();
+        };
+        if let Some(p) = &log.path {
+            send(WorkerEvent::EncodeLine(format!(
+                "logging to {}",
+                p.display()
+            )));
+        }
+        let fail = |why: String, output: &Path| {
+            log.line(&format!("FAILED: {why}"));
+            send(WorkerEvent::EncodeDone(Box::new(EncodeDoneReport {
+                cancelled: false,
+                ok: false,
+                why,
+                output: output.to_path_buf(),
+                size_bytes: 0,
+                secs: 0,
                 job_id,
-                cancel,
-                pids: pid_slot,
-            } = run;
-            let started = Instant::now();
-            let log = Arc::new(JobLog::open(started));
-            log.line("=== encode started ===");
-            log.line(&format!("source: {}", source.display()));
-            log.line(&format!("output: {}", output.display()));
-            log.line(&format!("encoder: {}", encoder.display()));
-            if let Some(id) = job_id {
-                log.line(&format!("queue job #{id}"));
-            }
-            let log_send = log.clone();
-            let send = |event: WorkerEvent| {
-                if let WorkerEvent::EncodeLine(msg) = &event {
-                    log_send.line(msg);
-                }
-                tx.send(event).ok();
-                ctx.request_repaint();
-            };
-            if let Some(p) = &log.path {
-                send(WorkerEvent::EncodeLine(format!(
-                    "logging to {}",
-                    p.display()
-                )));
-            }
-            let fail = |why: String, output: &Path| {
-                log.line(&format!("FAILED: {why}"));
-                send(WorkerEvent::EncodeDone(Box::new(EncodeDoneReport {
-                    cancelled: false,
-                    ok: false,
-                    why,
-                    output: output.to_path_buf(),
-                    size_bytes: 0,
-                    secs: 0,
-                    job_id,
-                    log_path: log.path.clone().unwrap_or_default(),
-                })));
-            };
+                log_path: log.path.clone().unwrap_or_default(),
+            })));
+        };
 
-            // Queued jobs carry no cached probe: fetch the dimensions
-            // (needed by the filters), the frame count (progress total),
-            // the color metadata (flags for the y4m pipe) and the HDR
-            // profile (dynamic layer extraction).
-            let mut dims = dims;
-            let mut frame_count = frame_count;
-            let mut video = video_info;
-            let need_probe = dims.is_none() || frame_count.is_none() || video.is_none();
-            if need_probe {
-                if let Some(ffprobe) = &ffprobe {
-                    match probe_ffprobe(ffprobe, &source) {
-                        Ok(info) => {
-                            if dims.is_none() && info.width > 0 && info.height > 0 {
-                                dims = Some((info.width, info.height));
-                            }
-                            if frame_count.is_none() {
-                                frame_count = info.frame_count;
-                            }
-                            if video.is_none() {
-                                video = Some(info);
-                            }
+        // Queued jobs carry no cached probe: fetch the dimensions
+        // (needed by the filters), the frame count (progress total),
+        // the color metadata (flags for the y4m pipe) and the HDR
+        // profile (dynamic layer extraction).
+        let mut dims = dims;
+        let mut frame_count = frame_count;
+        let mut video = video_info;
+        let need_probe = dims.is_none() || frame_count.is_none() || video.is_none();
+        if need_probe {
+            if let Some(ffprobe) = &ffprobe {
+                match probe_ffprobe(ffprobe, &source) {
+                    Ok(info) => {
+                        if dims.is_none() && info.width > 0 && info.height > 0 {
+                            dims = Some((info.width, info.height));
                         }
-                        Err(err) => send(WorkerEvent::EncodeLine(format!(
-                            "probing the source failed: {err}"
-                        ))),
+                        if frame_count.is_none() {
+                            frame_count = info.frame_count;
+                        }
+                        if video.is_none() {
+                            video = Some(info);
+                        }
                     }
+                    Err(err) => send(WorkerEvent::EncodeLine(format!(
+                        "probing the source failed: {err}"
+                    ))),
                 }
             }
+        }
 
-            // Filters: generate the .vpy and feed the encoder from vspipe's y4m.
-            let mut pipeline: Option<(PathBuf, PathBuf)> = None;
-            let encode_input = if settings.filters.active() {
-                let Some((vspipe_exe, vs_root)) = vapoursynth_paths() else {
-                    fail(
-                        "VapourSynth is not set up - run scripts\\install-vapoursynth.ps1"
-                            .to_string(),
-                        &output,
-                    );
-                    return;
-                };
-                let Some((w, h)) = dims else {
-                    fail(
-                        "could not determine the source dimensions (needed by the filters)"
-                            .to_string(),
-                        &output,
-                    );
-                    return;
-                };
-                let vpy_path = vpy_path_for(&output);
-                let script = render_vpy(&source, &settings.filters, w, h);
-                if let Err(err) = std::fs::write(&vpy_path, &script) {
-                    fail(format!("writing {}: {err}", vpy_path.display()), &output);
-                    return;
-                }
-                for note in refresh_vapoursynth_plugins(&vs_root) {
-                    send(WorkerEvent::EncodeLine(note));
-                }
-                pipeline = Some((vspipe_exe, vpy_path));
-                PathBuf::from("-")
-            } else {
-                source.clone()
+        // Filters: generate the .vpy and feed the encoder from vspipe's y4m.
+        let mut pipeline: Option<(PathBuf, PathBuf)> = None;
+        let encode_input = if settings.filters.active() {
+            let Some((vspipe_exe, vs_root)) = vapoursynth_paths() else {
+                fail(
+                    "VapourSynth is not set up - run scripts\\install-vapoursynth.ps1".to_string(),
+                    &output,
+                );
+                return;
             };
+            let Some((w, h)) = dims else {
+                fail(
+                    "could not determine the source dimensions (needed by the filters)".to_string(),
+                    &output,
+                );
+                return;
+            };
+            let vpy_path = vpy_path_for(&output);
+            let script = render_vpy(&source, &settings.filters, w, h);
+            if let Err(err) = std::fs::write(&vpy_path, &script) {
+                fail(format!("writing {}: {err}", vpy_path.display()), &output);
+                return;
+            }
+            for note in refresh_vapoursynth_plugins(&vs_root) {
+                send(WorkerEvent::EncodeLine(note));
+            }
+            pipeline = Some((vspipe_exe, vpy_path));
+            PathBuf::from("-")
+        } else {
+            source.clone()
+        };
 
-            // The y4m pipe carries no color metadata: pass what the probe
-            // found as explicit encoder flags (direct input needs none).
-            let color = if pipeline.is_some() {
-                video.as_ref().map(essencoder_core::encode::color_meta)
-            } else {
-                None
-            };
-            if let Some(c) = color.filter(|c| !c.is_empty()) {
-                let shown = c.build_args().join(" ");
-                send(WorkerEvent::EncodeLine(format!(
-                    "color flags for the pipe: {shown}"
-                )));
+        // The y4m pipe carries no color metadata: pass what the probe
+        // found as explicit encoder flags (direct input needs none).
+        let color = if pipeline.is_some() {
+            video.as_ref().map(essencoder_core::encode::color_meta)
+        } else {
+            None
+        };
+        if let Some(c) = color.filter(|c| !c.is_empty()) {
+            let shown = c.build_args().join(" ");
+            send(WorkerEvent::EncodeLine(format!(
+                "color flags for the pipe: {shown}"
+            )));
+        }
+        // Same reasoning for the HDR10 static metadata (mediainfo would
+        // otherwise show the output without HDR mastering/display info).
+        let hdr = if pipeline.is_some() {
+            video.as_ref().map(essencoder_core::encode::hdr_meta)
+        } else {
+            None
+        };
+        if let Some(h) = hdr.as_ref().filter(|h| !h.is_empty()) {
+            let shown = h.build_args().join(" ");
+            send(WorkerEvent::EncodeLine(format!(
+                "HDR flags for the pipe: {shown}"
+            )));
+        }
+        // MKV container: the encoder writes a temporary WebM; ffmpeg then
+        // copy-muxes it (plus the source's audio/subtitle tracks) into the
+        // final .mkv. Direct WebM output needs no second step.
+        let mux_target = (settings.container == Container::Mkv).then(|| output.clone());
+        let encode_out = mux_target
+            .as_ref()
+            .map(|final_out| mux_temp_path(final_out))
+            .unwrap_or_else(|| output.clone());
+        if mux_target.is_some() {
+            // An interrupted earlier run may have left this file behind.
+            let _ = std::fs::remove_file(&encode_out);
+        }
+        // Dynamic HDR layers: extract the per-frame metadata from the
+        // HEVC source (dovi_tool / hdr10plus_tool, a few seconds) and
+        // let the encoder re-embed it. The layers are independent and a
+        // hybrid DV P8 source gets both injected in the same encode (the
+        // encoder takes the two flags together, verified). A missing tool
+        // or a failed extraction only drops that layer, never the encode.
+        let mut dyn_hdr = essencoder_core::encode::DynamicHdr::default();
+        let mut dyn_temps: Vec<PathBuf> = Vec::new();
+        let hdr_info = video.as_ref().map(|v| v.hdr.clone()).unwrap_or_default();
+        let plan = essencoder_core::encode::dynamic_hdr_plan(&hdr_info, sample.is_some());
+        if plan.extract_rpu {
+            let out = dyn_meta_temp_path(&encode_out, "dvtemp.rpu");
+            let a = essencoder_core::encode::dovi_extract_args(&source, &out);
+            if let Some(p) = extract_dyn_hdr_layer(
+                dovi_tool.as_ref(),
+                &a,
+                &out,
+                "dovi_tool",
+                "the DV layer",
+                "Dolby Vision source but dovi_tool is not installed: encoding without the DV layer",
+                &send,
+            ) {
+                dyn_hdr.rpu = Some(p.clone());
+                dyn_temps.push(p);
             }
-            // Same reasoning for the HDR10 static metadata (mediainfo would
-            // otherwise show the output without HDR mastering/display info).
-            let hdr = if pipeline.is_some() {
-                video.as_ref().map(essencoder_core::encode::hdr_meta)
-            } else {
-                None
-            };
-            if let Some(h) = hdr.as_ref().filter(|h| !h.is_empty()) {
-                let shown = h.build_args().join(" ");
-                send(WorkerEvent::EncodeLine(format!(
-                    "HDR flags for the pipe: {shown}"
-                )));
-            }
-            // MKV container: the encoder writes a temporary WebM; ffmpeg then
-            // copy-muxes it (plus the source's audio/subtitle tracks) into the
-            // final .mkv. Direct WebM output needs no second step.
-            let mux_target = (settings.container == Container::Mkv).then(|| output.clone());
-            let encode_out = mux_target
-                .as_ref()
-                .map(|final_out| mux_temp_path(final_out))
-                .unwrap_or_else(|| output.clone());
-            if mux_target.is_some() {
-                // An interrupted earlier run may have left this file behind.
-                let _ = std::fs::remove_file(&encode_out);
-            }
-            // Dynamic HDR layers: extract the per-frame metadata from the
-            // HEVC source (dovi_tool / hdr10plus_tool, a few seconds) and
-            // let the encoder re-embed it. The layers are independent and a
-            // hybrid DV P8 source gets both injected in the same encode (the
-            // encoder takes the two flags together, verified). A missing tool
-            // or a failed extraction only drops that layer, never the encode.
-            let mut dyn_hdr = essencoder_core::encode::DynamicHdr::default();
-            let mut dyn_temps: Vec<PathBuf> = Vec::new();
-            let hdr_info = video.as_ref().map(|v| v.hdr.clone()).unwrap_or_default();
-            let plan = essencoder_core::encode::dynamic_hdr_plan(&hdr_info, sample.is_some());
-            if plan.extract_rpu {
-                let out = dyn_meta_temp_path(&encode_out, "dvtemp.rpu");
-                let a = essencoder_core::encode::dovi_extract_args(&source, &out);
-                if let Some(p) = extract_dyn_hdr_layer(
-                    dovi_tool.as_ref(),
-                    &a,
-                    &out,
-                    "dovi_tool",
-                    "the DV layer",
-                    "Dolby Vision source but dovi_tool is not installed: encoding without the DV layer",
-                    &send,
-                ) {
-                    dyn_hdr.rpu = Some(p.clone());
-                    dyn_temps.push(p);
-                }
-            }
-            if plan.extract_hdr10plus {
-                let out = dyn_meta_temp_path(&encode_out, "hdr10plus-temp.json");
-                let a = essencoder_core::encode::hdr10plus_extract_args(&source, &out);
-                if let Some(p) = extract_dyn_hdr_layer(
+        }
+        if plan.extract_hdr10plus {
+            let out = dyn_meta_temp_path(&encode_out, "hdr10plus-temp.json");
+            let a = essencoder_core::encode::hdr10plus_extract_args(&source, &out);
+            if let Some(p) = extract_dyn_hdr_layer(
                     hdr10plus_tool.as_ref(),
                     &a,
                     &out,
@@ -1721,354 +1732,361 @@ impl EssenCoderApp {
                     dyn_hdr.hdr10plus_json = Some(p.clone());
                     dyn_temps.push(p);
                 }
+        }
+        if sample.is_some()
+            && (hdr_info.dovi_profile.is_some() || hdr_info.dovi_rpu_present || hdr_info.hdr10_plus)
+        {
+            send(WorkerEvent::EncodeLine(
+                "test encode: the dynamic HDR layer is skipped (--skip would misalign it)"
+                    .to_string(),
+            ));
+        }
+        // Any early failure from here on must not leave the extracted
+        // metadata files behind.
+        let clean_dyn_temps = || {
+            for p in &dyn_temps {
+                let _ = std::fs::remove_file(p);
             }
-            if sample.is_some()
-                && (hdr_info.dovi_profile.is_some()
-                    || hdr_info.dovi_rpu_present
-                    || hdr_info.hdr10_plus)
-            {
-                send(WorkerEvent::EncodeLine(
-                    "test encode: the dynamic HDR layer is skipped (--skip would misalign it)"
-                        .to_string(),
-                ));
-            }
-            let args = build_encode_args(
-                &settings,
-                &encode_input,
-                &encode_out,
-                sample,
-                color.filter(|c| !c.is_empty()).as_ref(),
-                hdr.filter(|h| !h.is_empty()).as_ref(),
-                (!dyn_hdr.is_empty()).then_some(&dyn_hdr),
-            );
+        };
+        let args = build_encode_args(
+            &settings,
+            &encode_input,
+            &encode_out,
+            sample,
+            color.filter(|c| !c.is_empty()).as_ref(),
+            hdr.filter(|h| !h.is_empty()).as_ref(),
+            (!dyn_hdr.is_empty()).then_some(&dyn_hdr),
+        );
 
-            // Progress fallback: the encoder reports no total for piped
-            // input, so estimate from the probed frame count.
-            if let Some(fc) = frame_count {
-                let hint = match sample {
-                    Some(s) => {
-                        let skip = (s.start_seconds * s.fps).round() as u64;
-                        let frames = ((s.duration_seconds * s.fps).round() as u64).max(1);
-                        fc.saturating_sub(skip).min(frames)
-                    }
-                    None => fc,
-                };
-                send(WorkerEvent::EncodeTotalHint(hint));
-                log.line(&format!("progress total hint: {hint} frames (probed {fc})"));
-            }
+        // Progress fallback: the encoder reports no total for piped
+        // input, so estimate from the probed frame count.
+        if let Some(fc) = frame_count {
+            let hint = match sample {
+                Some(s) => {
+                    let skip = (s.start_seconds * s.fps).round() as u64;
+                    let frames = ((s.duration_seconds * s.fps).round() as u64).max(1);
+                    fc.saturating_sub(skip).min(frames)
+                }
+                None => fc,
+            };
+            send(WorkerEvent::EncodeTotalHint(hint));
+            log.line(&format!("progress total hint: {hint} frames (probed {fc})"));
+        }
 
-            if let Some((_, vpy)) = &pipeline {
-                send(WorkerEvent::EncodeLine(format!(
-                    "vspipe -c y4m {} -",
-                    vpy.display()
-                )));
-            }
-            send(WorkerEvent::EncodeLine(args.join(" ")));
+        if let Some((_, vpy)) = &pipeline {
+            send(WorkerEvent::EncodeLine(format!(
+                "vspipe -c y4m {} -",
+                vpy.display()
+            )));
+        }
+        send(WorkerEvent::EncodeLine(args.join(" ")));
 
-            // Start vspipe first when the filter pipeline is active.
-            let mut vspipe: Option<essencoder_runner::StreamedChild> = None;
-            let mut encoder_stdin: Option<std::process::ChildStdout> = None;
-            if let Some((vspipe_exe, vpy)) = &pipeline {
-                // Preflight: let vspipe evaluate the script once with --info.
-                // A bad source (locked by an encode still running, a stale or
-                // corrupt .lwi index) then fails here with a readable message
-                // instead of a broken stream reaching the encoder.
-                send(WorkerEvent::EncodeLine(
-                    "checking filter pipeline (vspipe --info, first run builds the source index)...".to_string(),
-                ));
-                let mut info_cmd = Command::new(vspipe_exe);
-                info_cmd.args(["--info"]);
-                info_cmd.arg(vpy);
-                let mut path_env = OsString::from(vapoursynth_root());
-                path_env.push(";");
-                path_env.push(std::env::var_os("PATH").unwrap_or_default());
-                info_cmd.env("PATH", path_env);
-                match info_cmd.output() {
-                    Ok(out) if out.status.success() => {
-                        // Log the clip geometry vspipe actually sees: a
-                        // mismatch with the ffprobe hint explains odd
-                        // progress totals later on.
-                        let info = String::from_utf8_lossy(&out.stdout);
-                        for key in ["Frames:", "Width:", "Height:", "FPS:"] {
-                            if let Some(line) =
-                                info.lines().find(|l| l.trim_start().starts_with(key))
-                            {
-                                log.line(&format!("vspipe --info: {}", line.trim()));
-                            }
+        // Start vspipe first when the filter pipeline is active.
+        let mut vspipe: Option<essencoder_runner::StreamedChild> = None;
+        let mut encoder_stdin: Option<std::process::ChildStdout> = None;
+        if let Some((vspipe_exe, vpy)) = &pipeline {
+            // Preflight: let vspipe evaluate the script once with --info.
+            // A bad source (locked by an encode still running, a stale or
+            // corrupt .lwi index) then fails here with a readable message
+            // instead of a broken stream reaching the encoder.
+            send(WorkerEvent::EncodeLine(
+                "checking filter pipeline (vspipe --info, first run builds the source index)..."
+                    .to_string(),
+            ));
+            let mut info_cmd = Command::new(vspipe_exe);
+            info_cmd.args(["--info"]);
+            info_cmd.arg(vpy);
+            let mut path_env = OsString::from(vapoursynth_root());
+            path_env.push(";");
+            path_env.push(std::env::var_os("PATH").unwrap_or_default());
+            info_cmd.env("PATH", path_env);
+            match info_cmd.output() {
+                Ok(out) if out.status.success() => {
+                    // Log the clip geometry vspipe actually sees: a
+                    // mismatch with the ffprobe hint explains odd
+                    // progress totals later on.
+                    let info = String::from_utf8_lossy(&out.stdout);
+                    for key in ["Frames:", "Width:", "Height:", "FPS:"] {
+                        if let Some(line) = info.lines().find(|l| l.trim_start().starts_with(key)) {
+                            log.line(&format!("vspipe --info: {}", line.trim()));
                         }
                     }
-                    Ok(out) => {
-                        let err = String::from_utf8_lossy(&out.stderr);
-                        let detail = err
-                            .lines()
-                            .map(str::trim)
-                            .filter(|l| {
-                                !l.is_empty()
-                                    && !l.starts_with("Creating lwi index file")
-                                    && !l.starts_with("VapourSynth version")
-                            })
-                            .take(6)
-                            .collect::<Vec<_>>()
-                            .join(" | ");
-                        let mut why =
-                            format!("VapourSynth could not read the filtered source: {detail}");
-                        if err.contains("failed to construct index") {
-                            why.push_str(
-                                " - hint: delete the .lwi file next to the source, make sure no \
+                }
+                Ok(out) => {
+                    let err = String::from_utf8_lossy(&out.stderr);
+                    let detail = err
+                        .lines()
+                        .map(str::trim)
+                        .filter(|l| {
+                            !l.is_empty()
+                                && !l.starts_with("Creating lwi index file")
+                                && !l.starts_with("VapourSynth version")
+                        })
+                        .take(6)
+                        .collect::<Vec<_>>()
+                        .join(" | ");
+                    let mut why =
+                        format!("VapourSynth could not read the filtered source: {detail}");
+                    if err.contains("failed to construct index") {
+                        why.push_str(
+                            " - hint: delete the .lwi file next to the source, make sure no \
                                  other encode is still writing that file, then try again",
-                            );
-                        }
-                        fail(why, &output);
-                        return;
+                        );
                     }
-                    Err(err) => {
-                        fail(format!("could not run vspipe --info: {err}"), &output);
-                        return;
-                    }
-                }
-                let mut vs_cmd = Command::new(vspipe_exe);
-                vs_cmd.args(["-c", "y4m"]);
-                vs_cmd.arg(vpy);
-                vs_cmd.arg("-");
-                // vspipe needs python312.dll from the VapourSynth root.
-                let mut path_env = OsString::from(vapoursynth_root());
-                path_env.push(";");
-                path_env.push(std::env::var_os("PATH").unwrap_or_default());
-                vs_cmd.env("PATH", path_env);
-                match essencoder_runner::StreamedChild::spawn(&mut vs_cmd) {
-                    Ok(mut vp) => {
-                        pid_slot.lock().unwrap().push(vp.pid());
-                        if let Some(err) = vp.take_stderr() {
-                            let tx2 = tx.clone();
-                            let ctx2 = ctx.clone();
-                            let log2 = log.clone();
-                            std::thread::spawn(move || {
-                                essencoder_core::lineio::for_each_line(err, |line| {
-                                    let trimmed = line.trim();
-                                    if !trimmed.is_empty() {
-                                        log2.line(&format!("vspipe: {trimmed}"));
-                                        tx2.send(WorkerEvent::EncodeLine(format!(
-                                            "vspipe: {trimmed}"
-                                        )))
-                                        .ok();
-                                        ctx2.request_repaint();
-                                    }
-                                });
-                            });
-                        }
-                        encoder_stdin = vp.take_stdout();
-                        vspipe = Some(vp);
-                    }
-                    Err(err) => {
-                        fail(format!("could not start vspipe: {err}"), &output);
-                        return;
-                    }
-                }
-            }
-
-            let mut child = match essencoder_runner::StreamedChild::spawn_with_stdin(
-                Command::new(&encoder).args(&args),
-                encoder_stdin,
-            ) {
-                Ok(child) => child,
-                Err(err) => {
-                    if let Some(mut vp) = vspipe {
-                        let _ = vp.kill();
-                        let _ = vp.wait();
-                    }
-                    fail(format!("could not start the encoder: {err}"), &output);
+                    clean_dyn_temps();
+                    fail(why, &output);
                     return;
                 }
-            };
-            pid_slot.lock().unwrap().push(child.pid());
-
-            // Drain stdout into the void (the bitstream goes to the file).
-            if let Some(stdout) = child.take_stdout() {
-                std::thread::spawn(move || {
-                    let mut sink = Vec::new();
-                    let _ = stdout.take(64 * 1024 * 1024).read_to_end(&mut sink);
-                });
+                Err(err) => {
+                    clean_dyn_temps();
+                    fail(format!("could not run vspipe --info: {err}"), &output);
+                    return;
+                }
             }
-            let Some(stderr) = child.take_stderr() else {
-                let _ = child.kill();
-                let _ = child.wait();
+            let mut vs_cmd = Command::new(vspipe_exe);
+            vs_cmd.args(["-c", "y4m"]);
+            vs_cmd.arg(vpy);
+            vs_cmd.arg("-");
+            // vspipe needs python312.dll from the VapourSynth root.
+            let mut path_env = OsString::from(vapoursynth_root());
+            path_env.push(";");
+            path_env.push(std::env::var_os("PATH").unwrap_or_default());
+            vs_cmd.env("PATH", path_env);
+            match essencoder_runner::StreamedChild::spawn(&mut vs_cmd) {
+                Ok(mut vp) => {
+                    pid_slot.lock().unwrap().push(vp.pid());
+                    if let Some(err) = vp.take_stderr() {
+                        let tx2 = tx.clone();
+                        let ctx2 = ctx.clone();
+                        let log2 = log.clone();
+                        std::thread::spawn(move || {
+                            essencoder_core::lineio::for_each_line(err, |line| {
+                                let trimmed = line.trim();
+                                if !trimmed.is_empty() {
+                                    log2.line(&format!("vspipe: {trimmed}"));
+                                    tx2.send(WorkerEvent::EncodeLine(format!("vspipe: {trimmed}")))
+                                        .ok();
+                                    ctx2.request_repaint();
+                                }
+                            });
+                        });
+                    }
+                    encoder_stdin = vp.take_stdout();
+                    vspipe = Some(vp);
+                }
+                Err(err) => {
+                    fail(format!("could not start vspipe: {err}"), &output);
+                    return;
+                }
+            }
+        }
+
+        let mut child = match essencoder_runner::StreamedChild::spawn_with_stdin(
+            Command::new(&encoder).args(&args),
+            encoder_stdin,
+        ) {
+            Ok(child) => child,
+            Err(err) => {
                 if let Some(mut vp) = vspipe {
                     let _ = vp.kill();
                     let _ = vp.wait();
                 }
-                fail("encoder has no stderr?".to_string(), &output);
+                clean_dyn_temps();
+                fail(format!("could not start the encoder: {err}"), &output);
                 return;
-            };
-            // The parser sees every status line, but the UI only gets an
-            // update about once every two seconds to keep redraws cheap.
-            let mut last_emit = Instant::now();
-            // Progress lines go to the log file too, throttled so a two-hour
-            // encode does not write hundreds of thousands of them.
-            let mut last_log = Instant::now();
-            essencoder_core::lineio::for_each_line(stderr, |line| {
-                if let Some(progress) = parse_progress_line(line) {
-                    if last_log.elapsed().as_secs_f64() >= 30.0 {
-                        log.line(&format!("progress: {}", line.trim()));
-                        last_log = Instant::now();
-                    }
-                    if last_emit.elapsed().as_secs_f64() >= 2.0 {
-                        send(WorkerEvent::EncodeProgress(progress));
-                        last_emit = Instant::now();
-                    }
-                } else {
-                    let trimmed = line.trim();
-                    if !trimmed.is_empty() {
-                        log.line(&format!("encoder: {trimmed}"));
-                    }
-                    // Status-line artifacts (bare "Encoding" fragments between
-                    // updates): never worth showing in the log panel.
-                    if !trimmed.is_empty() && !trimmed.starts_with("Encoding") {
-                        send(WorkerEvent::EncodeLine(trimmed.to_string()));
-                    }
-                }
+            }
+        };
+        pid_slot.lock().unwrap().push(child.pid());
+
+        // Drain stdout into the void (the bitstream goes to the file).
+        if let Some(stdout) = child.take_stdout() {
+            std::thread::spawn(move || {
+                let mut sink = Vec::new();
+                let _ = stdout.take(64 * 1024 * 1024).read_to_end(&mut sink);
             });
-            let status = child.wait();
-            let cancelled = cancel.load(Ordering::Relaxed);
-            log.line(&format!(
-                "encoder exited: {status:?} (cancel requested: {cancelled})"
-            ));
-            // vspipe is usually done; kill it if it lingers on a full pipe
-            // (e.g. the encoder stopped early on --frames).
+        }
+        let Some(stderr) = child.take_stderr() else {
+            let _ = child.kill();
+            let _ = child.wait();
             if let Some(mut vp) = vspipe {
                 let _ = vp.kill();
                 let _ = vp.wait();
             }
-            // The processes are gone once they exited.
-            pid_slot.lock().unwrap().clear();
-            let (mut ok, mut why) = match status {
-                Ok(status) if status.success() => (true, String::new()),
-                Ok(status) => {
-                    let mut why = format!("encoder exited with {status}");
-                    if pipeline.is_some() {
-                        why.push_str(
-                            " - if the log above has vspipe: errors, the filter pipeline failed",
-                        );
-                    }
-                    (false, why)
+            fail("encoder has no stderr?".to_string(), &output);
+            return;
+        };
+        // The parser sees every status line, but the UI only gets an
+        // update about once every two seconds to keep redraws cheap.
+        let mut last_emit = Instant::now();
+        // Progress lines go to the log file too, throttled so a two-hour
+        // encode does not write hundreds of thousands of them.
+        let mut last_log = Instant::now();
+        essencoder_core::lineio::for_each_line(stderr, |line| {
+            if let Some(progress) = parse_progress_line(line) {
+                if last_log.elapsed().as_secs_f64() >= 30.0 {
+                    log.line(&format!("progress: {}", line.trim()));
+                    last_log = Instant::now();
                 }
-                Err(err) => (false, format!("waiting for the encoder: {err}")),
-            };
-            // Second step for the MKV container: copy-mux the temporary WebM
-            // together with the source's audio/subtitle streams (nothing is
-            // re-encoded: -c copy). TrueHD, DTS/DTS-HD, E-AC-3 and PGS are
-            // invalid in WebM but fine in Matroska.
-            if let Some(final_out) = &mux_target {
-                if ok && !cancel.load(Ordering::Relaxed) {
-                    let ffmpeg = ffprobe
-                        .as_ref()
-                        .map(|p| p.with_file_name("ffmpeg.exe"))
-                        .or_else(|| {
-                            Some(
-                                essencoder_tools::paths::tools_dir()
-                                    .join("ffmpeg")
-                                    .join("bin")
-                                    .join("ffmpeg.exe"),
-                            )
-                        })
-                        .filter(|p| p.is_file());
-                    match ffmpeg {
-                        None => {
-                            ok = false;
-                            why = "ffmpeg not found for the MKV mux step - set it up on the Tools tab".to_string();
-                        }
-                        Some(exe) => {
-                            let mux_args = build_mux_args(&encode_out, &source, final_out);
-                            send(WorkerEvent::EncodeLine(format!(
-                                "muxing audio/subtitle tracks... ffmpeg {}",
-                                mux_args.join(" ")
-                            )));
-                            match essencoder_runner::StreamedChild::spawn(
-                                Command::new(&exe).args(&mux_args),
-                            ) {
-                                Ok(mut mc) => {
-                                    pid_slot.lock().unwrap().push(mc.pid());
-                                    if let Some(stdout) = mc.take_stdout() {
-                                        std::thread::spawn(move || {
-                                            let mut sink = Vec::new();
-                                            let _ = stdout.take(1024 * 1024).read_to_end(&mut sink);
+                if last_emit.elapsed().as_secs_f64() >= 2.0 {
+                    send(WorkerEvent::EncodeProgress(progress));
+                    last_emit = Instant::now();
+                }
+            } else {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    log.line(&format!("encoder: {trimmed}"));
+                }
+                // Status-line artifacts (bare "Encoding" fragments between
+                // updates): never worth showing in the log panel.
+                if !trimmed.is_empty() && !trimmed.starts_with("Encoding") {
+                    send(WorkerEvent::EncodeLine(trimmed.to_string()));
+                }
+            }
+        });
+        let status = child.wait();
+        let cancelled = cancel.load(Ordering::Relaxed);
+        log.line(&format!(
+            "encoder exited: {status:?} (cancel requested: {cancelled})"
+        ));
+        // vspipe is usually done; kill it if it lingers on a full pipe
+        // (e.g. the encoder stopped early on --frames).
+        if let Some(mut vp) = vspipe {
+            let _ = vp.kill();
+            let _ = vp.wait();
+        }
+        // The processes are gone once they exited.
+        pid_slot.lock().unwrap().clear();
+        let (mut ok, mut why) = match status {
+            Ok(status) if status.success() => (true, String::new()),
+            Ok(status) => {
+                let mut why = format!("encoder exited with {status}");
+                if pipeline.is_some() {
+                    why.push_str(
+                        " - if the log above has vspipe: errors, the filter pipeline failed",
+                    );
+                }
+                (false, why)
+            }
+            Err(err) => (false, format!("waiting for the encoder: {err}")),
+        };
+        // Second step for the MKV container: copy-mux the temporary WebM
+        // together with the source's audio/subtitle streams (nothing is
+        // re-encoded: -c copy). TrueHD, DTS/DTS-HD, E-AC-3 and PGS are
+        // invalid in WebM but fine in Matroska.
+        if let Some(final_out) = &mux_target {
+            if ok && !cancel.load(Ordering::Relaxed) {
+                let ffmpeg = ffprobe
+                    .as_ref()
+                    .map(|p| p.with_file_name("ffmpeg.exe"))
+                    .or_else(|| {
+                        Some(
+                            essencoder_tools::paths::tools_dir()
+                                .join("ffmpeg")
+                                .join("bin")
+                                .join("ffmpeg.exe"),
+                        )
+                    })
+                    .filter(|p| p.is_file());
+                match ffmpeg {
+                    None => {
+                        ok = false;
+                        why = "ffmpeg not found for the MKV mux step - set it up on the Tools tab"
+                            .to_string();
+                    }
+                    Some(exe) => {
+                        let mux_args = build_mux_args(&encode_out, &source, final_out);
+                        send(WorkerEvent::EncodeLine(format!(
+                            "muxing audio/subtitle tracks... ffmpeg {}",
+                            mux_args.join(" ")
+                        )));
+                        match essencoder_runner::StreamedChild::spawn(
+                            Command::new(&exe).args(&mux_args),
+                        ) {
+                            Ok(mut mc) => {
+                                pid_slot.lock().unwrap().push(mc.pid());
+                                if let Some(stdout) = mc.take_stdout() {
+                                    std::thread::spawn(move || {
+                                        let mut sink = Vec::new();
+                                        let _ = stdout.take(1024 * 1024).read_to_end(&mut sink);
+                                    });
+                                }
+                                if let Some(merr) = mc.take_stderr() {
+                                    let logm = log.clone();
+                                    let txm = tx.clone();
+                                    let ctxm = ctx.clone();
+                                    std::thread::spawn(move || {
+                                        essencoder_core::lineio::for_each_line(merr, |line| {
+                                            let trimmed = line.trim();
+                                            if !trimmed.is_empty() {
+                                                logm.line(&format!("ffmpeg: {trimmed}"));
+                                                txm.send(WorkerEvent::EncodeLine(format!(
+                                                    "ffmpeg: {trimmed}"
+                                                )))
+                                                .ok();
+                                                ctxm.request_repaint();
+                                            }
                                         });
+                                    });
+                                }
+                                let mstatus = mc.wait();
+                                pid_slot.lock().unwrap().clear();
+                                log.line(&format!("mux exited: {mstatus:?}"));
+                                match mstatus {
+                                    Ok(s) if s.success() => {
+                                        let _ = std::fs::remove_file(&encode_out);
                                     }
-                                    if let Some(merr) = mc.take_stderr() {
-                                        let logm = log.clone();
-                                        let txm = tx.clone();
-                                        let ctxm = ctx.clone();
-                                        std::thread::spawn(move || {
-                                            essencoder_core::lineio::for_each_line(merr, |line| {
-                                                let trimmed = line.trim();
-                                                if !trimmed.is_empty() {
-                                                    logm.line(&format!("ffmpeg: {trimmed}"));
-                                                    txm.send(WorkerEvent::EncodeLine(format!(
-                                                        "ffmpeg: {trimmed}"
-                                                    )))
-                                                    .ok();
-                                                    ctxm.request_repaint();
-                                                }
-                                            });
-                                        });
+                                    Ok(s) => {
+                                        ok = false;
+                                        why = format!("mux failed: ffmpeg exited with {s}");
                                     }
-                                    let mstatus = mc.wait();
-                                    pid_slot.lock().unwrap().clear();
-                                    log.line(&format!("mux exited: {mstatus:?}"));
-                                    match mstatus {
-                                        Ok(s) if s.success() => {
-                                            let _ = std::fs::remove_file(&encode_out);
-                                        }
-                                        Ok(s) => {
-                                            ok = false;
-                                            why = format!("mux failed: ffmpeg exited with {s}");
-                                        }
-                                        Err(err) => {
-                                            ok = false;
-                                            why = format!("mux failed: {err}");
-                                        }
+                                    Err(err) => {
+                                        ok = false;
+                                        why = format!("mux failed: {err}");
                                     }
                                 }
-                                Err(err) => {
-                                    ok = false;
-                                    why = format!("could not start ffmpeg for the mux: {err}");
-                                }
+                            }
+                            Err(err) => {
+                                ok = false;
+                                why = format!("could not start ffmpeg for the mux: {err}");
                             }
                         }
                     }
-                } else {
-                    // Failed or cancelled: the temporary WebM is never
-                    // muxed, so drop it (a cancelled encoder still exits
-                    // with an error code, hence no `ok` check here).
-                    let _ = std::fs::remove_file(&encode_out);
                 }
+            } else {
+                // Failed or cancelled: the temporary WebM is never
+                // muxed, so drop it (a cancelled encoder still exits
+                // with an error code, hence no `ok` check here).
+                let _ = std::fs::remove_file(&encode_out);
             }
-            let cancelled = cancelled || cancel.load(Ordering::Relaxed);
-            // The extracted dynamic-HDR files are done with (the encoder
-            // read them during the encode).
-            for p in &dyn_temps {
-                let _ = std::fs::remove_file(p);
-            }
-            let size_bytes = std::fs::metadata(&output).map(|m| m.len()).unwrap_or(0);
-            log.line(&format!(
-                "FINAL ok={ok} size={size_bytes} bytes secs={}",
-                started.elapsed().as_secs()
-            ));
-            if !why.is_empty() {
-                log.line(&format!("FINAL reason: {why}"));
-            }
-            send(WorkerEvent::EncodeDone(Box::new(EncodeDoneReport {
-                cancelled,
-                ok,
-                why,
-                size_bytes,
-                secs: started.elapsed().as_secs(),
-                job_id,
-                log_path: log.path.clone().unwrap_or_default(),
-                output,
-            })));
-        });
-    }
+        }
+        let cancelled = cancelled || cancel.load(Ordering::Relaxed);
+        // The extracted dynamic-HDR files are done with (the encoder
+        // read them during the encode).
+        for p in &dyn_temps {
+            let _ = std::fs::remove_file(p);
+        }
+        let size_bytes = std::fs::metadata(&output).map(|m| m.len()).unwrap_or(0);
+        log.line(&format!(
+            "FINAL ok={ok} size={size_bytes} bytes secs={}",
+            started.elapsed().as_secs()
+        ));
+        if !why.is_empty() {
+            log.line(&format!("FINAL reason: {why}"));
+        }
+        send(WorkerEvent::EncodeDone(Box::new(EncodeDoneReport {
+            cancelled,
+            ok,
+            why,
+            size_bytes,
+            secs: started.elapsed().as_secs(),
+            job_id,
+            log_path: log.path.clone().unwrap_or_default(),
+            output,
+        })));
+    });
+}
 
+impl EssenCoderApp {
     fn cancel_encode(&mut self) {
         if !self.encode.running {
             return;

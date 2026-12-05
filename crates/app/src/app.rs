@@ -13,6 +13,7 @@ use essencoder_tools::update::UpdatePlan;
 
 pub use encode_tab::EncodeDoneReport;
 use encode_tab::EncodeState;
+pub(crate) use encode_tab::{spawn_worker, EncodeRun};
 use essencoder_core::probe::VideoInfo;
 use essencoder_core::progress::EncodeProgress;
 use queue_tab::QueueState;
