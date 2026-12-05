@@ -391,6 +391,7 @@ impl EssenCoderApp {
                 sample: None,
                 dims: None,
                 frame_count: None,
+                video_info: None,
                 ffprobe,
                 job_id: Some(id),
                 cancel: self.queue.cancel.clone(),

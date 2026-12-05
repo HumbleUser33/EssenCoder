@@ -182,6 +182,121 @@ pub struct SampleRange {
     pub fps: f64,
 }
 
+/// Color signalling written into the AV1 bitstream: ITU-T H.273 codes,
+/// exactly as listed by `--color-help` of the bundled binary.
+///
+/// Needed because VapourSynth's y4m pipe carries *no* color metadata (the
+/// header only has pixel format, size, fps): without these flags a filtered
+/// encode comes out tagged "unspecified", i.e. HDR content that players
+/// will show washed out. With a direct (non-piped) source the encoder reads
+/// the metadata from the container itself, so the flags are not passed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ColorMeta {
+    pub primaries: Option<u8>,
+    pub transfer: Option<u8>,
+    pub matrix: Option<u8>,
+    /// 0 = studio/tv (the encoder default), 1 = full/pc.
+    pub range: Option<u8>,
+}
+
+impl ColorMeta {
+    pub fn is_empty(&self) -> bool {
+        self.primaries.is_none()
+            && self.transfer.is_none()
+            && self.matrix.is_none()
+            && self.range.is_none()
+    }
+
+    pub fn build_args(&self) -> Vec<String> {
+        let mut args = Vec::new();
+        if let Some(v) = self.primaries {
+            args.extend(["--color-primaries".into(), v.to_string()]);
+        }
+        if let Some(v) = self.transfer {
+            args.extend(["--transfer-characteristics".into(), v.to_string()]);
+        }
+        if let Some(v) = self.matrix {
+            args.extend(["--matrix-coefficients".into(), v.to_string()]);
+        }
+        if let Some(v) = self.range {
+            args.extend(["--color-range".into(), v.to_string()]);
+        }
+        args
+    }
+}
+
+/// ffprobe color names -> H.273 codes (table cross-checked against
+/// `--color-help` output, dumped from the bundled v4.3.1-fast).
+fn h273(name: Option<&str>, table: &[(&str, u8)]) -> Option<u8> {
+    let name = name?;
+    table.iter().find(|(n, _)| *n == name).map(|(_, c)| *c)
+}
+
+const H273_PRIMARIES: &[(&str, u8)] = &[
+    ("bt709", 1),
+    ("bt470m", 4),
+    ("bt470bg", 5),
+    ("smpte170m", 6),
+    ("bt601", 6),
+    ("smpte240m", 7),
+    ("film", 8),
+    ("bt2020", 9),
+    ("smpte428", 10),
+    ("smpte428_1", 10),
+    ("smpte431", 11),
+    ("smpte432", 12),
+    ("ebu3213", 22),
+];
+
+const H273_TRANSFER: &[(&str, u8)] = &[
+    ("bt709", 1),
+    ("bt470m", 4),
+    ("bt470bg", 5),
+    ("gamma22", 5),
+    ("smpte170m", 6),
+    ("gamma28", 6),
+    ("bt601", 6),
+    ("linear", 8),
+    ("iec61966-2-4", 11),
+    ("bt1361", 12),
+    ("srgb", 13),
+    ("iec61966-2-1", 14),
+    ("smpte2084", 16),
+    ("arib-std-b67", 18),
+];
+
+const H273_MATRIX: &[(&str, u8)] = &[
+    ("gbr", 0),
+    ("bt709", 1),
+    ("fcc", 4),
+    ("bt470bg", 5),
+    ("smpte170m", 6),
+    ("bt601", 6),
+    ("smpte240m", 7),
+    ("ycgco", 8),
+    ("bt2020nc", 9),
+    ("bt2020c", 10),
+    ("smpte2085", 11),
+    ("chroma-derived-nc", 12),
+    ("chroma-derived-c", 13),
+    ("ictcp", 14),
+];
+
+/// Maps probed ffprobe color names to the encoder flags. Unknown or missing
+/// names stay None (the encoder then writes "unspecified", as today).
+pub fn color_meta(info: &crate::probe::VideoInfo) -> ColorMeta {
+    ColorMeta {
+        primaries: h273(info.color_primaries.as_deref(), H273_PRIMARIES),
+        transfer: h273(info.color_transfer.as_deref(), H273_TRANSFER),
+        matrix: h273(info.color_matrix.as_deref(), H273_MATRIX),
+        range: match info.color_range.as_deref() {
+            Some("pc") | Some("full") => Some(1),
+            Some("tv") | Some("limited") | Some("partial") => Some(0),
+            _ => None,
+        },
+    }
+}
+
 /// Formats a quarter-step value with the shortest representation:
 /// 32.0 -> "32", 32.25 -> "32.25", 32.5 -> "32.5".
 pub fn format_quarter(value: f64) -> String {
@@ -212,11 +327,14 @@ pub fn zones_to_arg(zones: &[Zone]) -> Option<String> {
 /// Builds the full SvtAv1EncApp argument vector (excluding argv[0]).
 ///
 /// `sample` is set for a test encode (`--skip`/`--frames`).
+/// `color` is only passed for piped (y4m) input, where the stream itself
+/// carries no color metadata.
 pub fn build_encode_args(
     settings: &EncodeSettings,
     input: &std::path::Path,
     output: &std::path::Path,
     sample: Option<SampleRange>,
+    color: Option<&ColorMeta>,
 ) -> Vec<String> {
     let mut args = vec![
         "-i".to_string(),
@@ -229,6 +347,9 @@ pub fn build_encode_args(
         "--hide-banner".to_string(),
         "1".to_string(),
     ];
+    if let Some(color) = color {
+        args.extend(color.build_args());
+    }
     match settings.rate_control {
         RateControl::Crf => {
             args.extend(["--rc".into(), "0".into()]);
@@ -301,6 +422,7 @@ mod tests {
             std::path::Path::new("in.mkv"),
             std::path::Path::new("out.webm"),
             None,
+            None,
         );
         assert_eq!(args[0], "-i");
         assert_eq!(args[1], "in.mkv");
@@ -324,6 +446,7 @@ mod tests {
             &s,
             std::path::Path::new("in.mkv"),
             std::path::Path::new("out.webm"),
+            None,
             None,
         )
         .join(" ");
@@ -356,6 +479,7 @@ mod tests {
             std::path::Path::new("in.mkv"),
             std::path::Path::new("out.webm"),
             None,
+            None,
         )
         .join(" ");
         assert!(joined.contains("--crf 33.25"), "{joined}");
@@ -376,6 +500,7 @@ mod tests {
             std::path::Path::new("in.mkv"),
             std::path::Path::new("out.webm"),
             None,
+            None,
         )
         .join(" ");
         assert!(joined.contains("--film-grain 12"), "{joined}");
@@ -390,6 +515,7 @@ mod tests {
             &s2,
             std::path::Path::new("in.mkv"),
             std::path::Path::new("out.webm"),
+            None,
             None,
         )
         .join(" ");
@@ -410,10 +536,79 @@ mod tests {
             std::path::Path::new("in.mkv"),
             std::path::Path::new("test.webm"),
             Some(sample),
+            None,
         )
         .join(" ");
         // 12 * 23.976 = 287.7 -> 288 ; 10 * 23.976 = 239.76 -> 240
         assert!(joined.contains("--skip 288"), "{joined}");
         assert!(joined.contains("--frames 240"), "{joined}");
+    }
+
+    #[test]
+    fn color_meta_maps_hdr_probe() {
+        // ffprobe names of Sample.mkv (DV P7.6 / HDR10 base layer).
+        let info = crate::probe::VideoInfo {
+            color_primaries: Some("bt2020".into()),
+            color_transfer: Some("smpte2084".into()),
+            color_matrix: Some("bt2020nc".into()),
+            color_range: Some("tv".into()),
+            ..Default::default()
+        };
+        let meta = color_meta(&info);
+        assert_eq!(
+            meta.build_args(),
+            vec![
+                "--color-primaries",
+                "9",
+                "--transfer-characteristics",
+                "16",
+                "--matrix-coefficients",
+                "9",
+                "--color-range",
+                "0"
+            ]
+        );
+    }
+
+    #[test]
+    fn color_meta_sdr_and_unknown() {
+        let info = crate::probe::VideoInfo {
+            color_primaries: Some("bt709".into()),
+            color_transfer: Some("bt709".into()),
+            color_matrix: Some("bt709".into()),
+            color_range: None,
+            ..Default::default()
+        };
+        let meta = color_meta(&info);
+        assert_eq!(meta.primaries, Some(1));
+        assert_eq!(meta.transfer, Some(1));
+        assert_eq!(meta.matrix, Some(1));
+        assert_eq!(meta.range, None);
+
+        let empty = color_meta(&crate::probe::VideoInfo::default());
+        assert!(empty.is_empty());
+        assert!(empty.build_args().is_empty());
+    }
+
+    #[test]
+    fn color_flags_reach_the_command_line() {
+        let meta = ColorMeta {
+            primaries: Some(9),
+            transfer: Some(16),
+            matrix: Some(9),
+            range: Some(0),
+        };
+        let joined = build_encode_args(
+            &settings(),
+            std::path::Path::new("-"),
+            std::path::Path::new("out.webm"),
+            None,
+            Some(&meta),
+        )
+        .join(" ");
+        assert!(joined.contains("--color-primaries 9"), "{joined}");
+        assert!(joined.contains("--transfer-characteristics 16"), "{joined}");
+        assert!(joined.contains("--matrix-coefficients 9"), "{joined}");
+        assert!(joined.contains("--color-range 0"), "{joined}");
     }
 }

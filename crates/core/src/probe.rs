@@ -25,6 +25,14 @@ pub struct VideoInfo {
     pub bit_rate_kbps: Option<u64>,
     /// e.g. "bt2020nc / smpte2084 / bt2020 / tv".
     pub color: String,
+    /// ffprobe stream names, kept structured for the encoder color flags
+    /// (piped y4m input carries no color metadata at all).
+    pub color_primaries: Option<String>,
+    pub color_transfer: Option<String>,
+    /// ffprobe's `color_space` field (the matrix coefficients).
+    pub color_matrix: Option<String>,
+    /// "tv" or "pc".
+    pub color_range: Option<String>,
     pub hdr: HdrInfo,
     pub audio_streams: usize,
 }
@@ -220,9 +228,19 @@ pub fn parse_ffprobe_json(text: &str) -> Result<VideoInfo> {
         frame_count,
         bit_rate_kbps,
         color,
+        color_primaries: non_empty(video.color_primaries.clone()),
+        color_transfer: non_empty(video.color_transfer.clone()),
+        color_matrix: non_empty(video.color_space.clone()),
+        color_range: non_empty(video.color_range.clone()),
         hdr,
         audio_streams,
     })
+}
+
+/// ffprobe sometimes emits "unknown"/"unspecified" or empty strings for
+/// missing color metadata: normalize all of that to None.
+fn non_empty(value: Option<String>) -> Option<String> {
+    value.filter(|v| !v.is_empty() && v != "unknown" && v != "unspecified" && v != "reserved")
 }
 
 /// `yuv420p10le` -> 10, `yuv420p` -> 8.

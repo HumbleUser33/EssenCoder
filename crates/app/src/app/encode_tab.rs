@@ -40,6 +40,8 @@ pub(super) struct EncodeRun {
     /// Cached probe values; `None` makes the worker run ffprobe itself.
     pub dims: Option<(u32, u32)>,
     pub frame_count: Option<u64>,
+    /// Full cached probe (color flags for piped input).
+    pub video_info: Option<essencoder_core::probe::VideoInfo>,
     pub ffprobe: Option<PathBuf>,
     pub job_id: Option<u64>,
     /// Cancel plumbing shared with the worker.
@@ -594,11 +596,20 @@ impl EssenCoderApp {
                     } else {
                         source.display().to_string()
                     };
+                    let preview_color = if filters {
+                        self.encode
+                            .info
+                            .as_ref()
+                            .map(essencoder_core::encode::color_meta)
+                    } else {
+                        None
+                    };
                     let preview = build_encode_args(
                         &self.encode.settings,
                         Path::new(&input),
                         Path::new(&self.encode.output),
                         None,
+                        preview_color.as_ref(),
                     )
                     .join(" ");
                     let preview = if filters {
@@ -1246,6 +1257,7 @@ impl EssenCoderApp {
                 .filter(|i| i.width > 0 && i.height > 0)
                 .map(|i| (i.width, i.height)),
             frame_count: self.encode.info.as_ref().and_then(|i| i.frame_count),
+            video_info: self.encode.info.clone(),
             ffprobe: essencoder_tools::binary_path(
                 &self.manifest,
                 &essencoder_tools::paths::tools_dir(),
@@ -1275,6 +1287,7 @@ impl EssenCoderApp {
                 sample,
                 dims,
                 frame_count,
+                video_info,
                 ffprobe,
                 job_id,
                 cancel,
@@ -1298,10 +1311,15 @@ impl EssenCoderApp {
             };
 
             // Queued jobs carry no cached probe: fetch the dimensions
-            // (needed by the filters) and the frame count (progress total).
+            // (needed by the filters), the frame count (progress total) and
+            // the color metadata (flags for the y4m pipe).
             let mut dims = dims;
             let mut frame_count = frame_count;
-            if dims.is_none() || frame_count.is_none() {
+            let mut video = video_info;
+            let need_probe = dims.is_none()
+                || frame_count.is_none()
+                || (settings.filters.active() && video.is_none());
+            if need_probe {
                 if let Some(ffprobe) = &ffprobe {
                     match probe_ffprobe(ffprobe, &source) {
                         Ok(info) => {
@@ -1310,6 +1328,9 @@ impl EssenCoderApp {
                             }
                             if frame_count.is_none() {
                                 frame_count = info.frame_count;
+                            }
+                            if video.is_none() {
+                                video = Some(info);
                             }
                         }
                         Err(err) => send(WorkerEvent::EncodeLine(format!(
@@ -1353,7 +1374,26 @@ impl EssenCoderApp {
                 source.clone()
             };
 
-            let args = build_encode_args(&settings, &encode_input, &output, sample);
+            // The y4m pipe carries no color metadata: pass what the probe
+            // found as explicit encoder flags (direct input needs none).
+            let color = if pipeline.is_some() {
+                video.as_ref().map(essencoder_core::encode::color_meta)
+            } else {
+                None
+            };
+            if let Some(c) = color.filter(|c| !c.is_empty()) {
+                let shown = c.build_args().join(" ");
+                send(WorkerEvent::EncodeLine(format!(
+                    "color flags for the pipe: {shown}"
+                )));
+            }
+            let args = build_encode_args(
+                &settings,
+                &encode_input,
+                &output,
+                sample,
+                color.filter(|c| !c.is_empty()).as_ref(),
+            );
 
             // Progress fallback: the encoder reports no total for piped
             // input, so estimate from the probed frame count.
