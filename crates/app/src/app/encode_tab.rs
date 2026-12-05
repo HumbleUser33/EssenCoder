@@ -51,6 +51,9 @@ pub struct EncodeState {
     pub cancel: Arc<AtomicBool>,
     /// Pids of all running child processes (encoder + vspipe).
     pub pids: Arc<Mutex<Vec<u32>>>,
+    /// Output file already exists: Some(test) while the confirmation dialog
+    /// is open.
+    pub confirm_overwrite: Option<bool>,
 }
 
 impl EncodeState {
@@ -604,16 +607,57 @@ impl EssenCoderApp {
             self.open_video_dialog(ctx);
         }
         if want_encode {
-            self.start_encode(ctx, false);
+            self.start_encode(ctx, false, false);
         }
         if want_test {
-            self.start_encode(ctx, true);
+            self.start_encode(ctx, true, false);
         }
         if want_cancel {
             self.cancel_encode();
         }
         if want_filters {
             self.tab = super::Tab::Filters;
+        }
+
+        // ---- overwrite confirmation ------------------------------------------
+        if let Some(test) = self.encode.confirm_overwrite {
+            let out = if test {
+                test_output_for(&self.encode.output)
+            } else {
+                self.encode.output.trim().to_string()
+            };
+            let mut overwrite = None;
+            egui::Window::new("File already exists")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label(format!("{out}\nalready exists. Overwrite it?"));
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(egui::Button::new(
+                                egui::RichText::new("Overwrite")
+                                    .color(egui::Color32::from_rgb(235, 120, 100)),
+                            ))
+                            .clicked()
+                        {
+                            overwrite = Some(true);
+                        }
+                        if ui.button("Cancel (pick another name)").clicked() {
+                            overwrite = Some(false);
+                        }
+                    });
+                });
+            match overwrite {
+                Some(true) => {
+                    self.encode.confirm_overwrite = None;
+                    self.start_encode(ctx, test, true);
+                }
+                Some(false) => {
+                    self.encode.confirm_overwrite = None;
+                }
+                None => {}
+            }
         }
     }
 
@@ -1074,7 +1118,7 @@ impl EssenCoderApp {
         });
     }
 
-    fn start_encode(&mut self, ctx: &egui::Context, test: bool) {
+    fn start_encode(&mut self, ctx: &egui::Context, test: bool, allow_overwrite: bool) {
         if self.encode.running {
             return;
         }
@@ -1091,6 +1135,11 @@ impl EssenCoderApp {
             return;
         }
         let output = PathBuf::from(output);
+        if !allow_overwrite && output.exists() {
+            // Never clobber an existing file without asking first.
+            self.encode.confirm_overwrite = Some(test);
+            return;
+        }
         let Some(encoder) = essencoder_tools::binary_path(
             &self.manifest,
             &essencoder_tools::paths::tools_dir(),
@@ -1340,9 +1389,15 @@ impl EssenCoderApp {
                 fail("encoder has no stderr?".to_string(), &output);
                 return;
             };
+            // The parser sees every status line, but the UI only gets an
+            // update about once every two seconds to keep redraws cheap.
+            let mut last_emit = Instant::now();
             essencoder_core::lineio::for_each_line(stderr, |line| {
                 if let Some(progress) = parse_progress_line(line) {
-                    send(WorkerEvent::EncodeProgress(progress));
+                    if last_emit.elapsed().as_secs_f64() >= 2.0 {
+                        send(WorkerEvent::EncodeProgress(progress));
+                        last_emit = Instant::now();
+                    }
                 } else {
                     let trimmed = line.trim();
                     // Status-line artifacts (bare "Encoding" fragments between
