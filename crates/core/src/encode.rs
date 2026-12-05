@@ -155,6 +155,14 @@ impl GrainSettings {
                     ]);
                 }
                 if let Some(seed) = self.fgs_seed {
+                    // Encoder accepts 1-65535, or -1 for its
+                    // anti-repetition seed sequence; anything else is
+                    // clamped into the valid range.
+                    let seed = if seed == -1 {
+                        -1
+                    } else {
+                        seed.clamp(1, 65_535)
+                    };
                     args.extend(["--fgs-seed".into(), seed.to_string()]);
                 }
             }
@@ -754,6 +762,52 @@ mod tests {
         assert!(joined2.contains("--photon-noise 3200"), "{joined2}");
         assert!(joined2.contains("--photon-noise-chroma 1"), "{joined2}");
         assert!(!joined2.contains("--film-grain"), "{joined2}");
+    }
+
+    #[test]
+    fn fgs_seed_accepts_minus_one_and_clamps_others() {
+        // -1 is the encoder's anti-repetition sequence; other values are
+        // forced into the documented 1-65535 range.
+        let mut s = settings();
+        s.grain.mode = GrainMode::Auto;
+        s.grain.fgs_seed = Some(-1);
+        let anti = build_encode_args(
+            &s,
+            std::path::Path::new("in.mkv"),
+            std::path::Path::new("out.webm"),
+            None,
+            None,
+            None,
+            None,
+        )
+        .join(" ");
+        assert!(anti.contains("--fgs-seed -1"), "{anti}");
+
+        s.grain.fgs_seed = Some(0);
+        let lo = build_encode_args(
+            &s,
+            std::path::Path::new("in.mkv"),
+            std::path::Path::new("out.webm"),
+            None,
+            None,
+            None,
+            None,
+        )
+        .join(" ");
+        assert!(lo.contains("--fgs-seed 1"), "{lo}");
+
+        s.grain.fgs_seed = Some(99_999);
+        let hi = build_encode_args(
+            &s,
+            std::path::Path::new("in.mkv"),
+            std::path::Path::new("out.webm"),
+            None,
+            None,
+            None,
+            None,
+        )
+        .join(" ");
+        assert!(hi.contains("--fgs-seed 65535"), "{hi}");
     }
 
     #[test]

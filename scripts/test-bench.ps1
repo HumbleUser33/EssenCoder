@@ -129,8 +129,9 @@ if (-not $SkipGui) {
 # 2. Headless encodes (same pipeline as the GUI).
 # ---------------------------------------------------------------------------
 $jobRuns = @(
-    @{ file = 'bench-sample2.job.json'; dv = $true; hdr10plus = $true },
-    @{ file = 'bench-sample.job.json'; dv = $true; hdr10plus = $false }
+    @{ file = 'bench-sample2.job.json'; dv = $true; hdr10plus = $true; grain = '--film-grain 8'; width = '1280' },
+    @{ file = 'bench-sample.job.json'; dv = $true; hdr10plus = $false; grain = '--film-grain 8'; width = '1280' },
+    @{ file = 'bench-photon.job.json'; dv = $true; hdr10plus = $false; photon = 3200; width = '640' }
 )
 if (-not $SkipEncodes) {
     foreach ($jr in $jobRuns) {
@@ -159,6 +160,20 @@ if (-not $SkipEncodes) {
         Check (($enc -join "`n") -match 'muxing audio/subtitle') "$name mux step logged"
         Check (($enc -join "`n") -match 'FINAL ok=true') "$name FINAL ok=true"
 
+        # Grain flags as configured (Manual jobs) and mode exclusivity.
+        if ($jr.grain) {
+            Check (($enc -join "`n") -match [regex]::Escape($jr.grain)) "$name encoder got '$($jr.grain)'"
+            Check (($enc -join "`n") -notmatch '--photon-noise') "$name no photon flags in a film-grain job"
+        }
+        if ($jr.photon) {
+            Check (($enc -join "`n") -match "--photon-noise $($jr.photon)") "$name encoder got photon-noise ISO"
+            Check (($enc -join "`n") -match '--photon-noise-chroma 1') "$name encoder got photon chroma"
+            Check (($enc -join "`n") -notmatch '--film-grain') "$name no film-grain flags in a photon job"
+            # The encoder would warn and use BT.709 if the app failed to
+            # pass the probed transfer characteristics through the pipe.
+            Check (($enc -join "`n") -notmatch 'defaulting to BT\.709') "$name photon got the real transfer characteristics"
+        }
+
         # Output file + video streams.
         $okSize = (Test-Path $out) -and ((Get-Item $out).Length -gt 50000)
         Check $okSize "$name output exists and is plausible" "size=$((Get-Item $out -ErrorAction SilentlyContinue).Length) B"
@@ -166,7 +181,7 @@ if (-not $SkipEncodes) {
             $vcodec = & $ffprobe -v error -select_streams v:0 -show_entries stream=codec_name,width,height -of csv=p=0 $out 2>&1
             Note "video stream: $vcodec"
             Check (($vcodec -join '') -match 'av1') "$name video codec is AV1"
-            Check (($vcodec -join '') -match '1280') "$name resized to 1280 width" "stream=$vcodec"
+            Check (($vcodec -join '') -match $jr.width) "$name resized to $($jr.width) width" "stream=$vcodec"
             $acodec = & $ffprobe -v error -select_streams a:0 -show_entries stream=codec_name -of csv=p=0 $out 2>&1
             $srcAcodec = & $ffprobe -v error -select_streams a:0 -show_entries stream=codec_name -of csv=p=0 $jobJson.jobs[0].source 2>&1
             if ([string]$srcAcodec) {

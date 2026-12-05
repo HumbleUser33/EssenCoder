@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "jobs": [
+    {
+      "id": 904,
+      "source": "C:\\Users\\Bruno\\Desktop\\EssenCoder\\Test-samples\\Sample.mkv",
+      "output": "C:\\Users\\Bruno\\Desktop\\EssenCoder\\Test-samples\\bench\\Sample.photon.bench.mkv",
+      "settings": {
+        "speed": "Fast",
+        "container": "Mkv",
+        "rate_control": "Crf",
+        "crf": 30.0,
+        "target_bitrate": 0,
+        "max_bitrate": null,
+        "two_pass": false,
+        "zones": [],
+        "grain": {
+          "mode": "Photon",
+          "manual_level": 8,
+          "denoise": false,
+          "adaptive": false,
+          "fgs_multiplier": 1.0,
+          "fgs_seed": null,
+          "photon_iso": 3200,
+          "photon_chroma": true
+        },
+        "filters": {
+          "denoise": {
+            "enabled": false,
+            "sigma": 1.5,
+            "beta": 1.0,
+            "bt": 5
+          },
+          "resize": {
+            "enabled": true,
+            "width": 640,
+            "height": 360,
+            "kernel": "Spline36",
+            "keep_aspect": true
+          },
+          "order": "DenoiseFirst"
+        }
+      },
+      "state": {
+        "state": "queued"
+      }
+    }
+  ]
+}

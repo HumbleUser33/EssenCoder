@@ -16,12 +16,17 @@ What it checks, in order:
    window appears and stays up, takes a screenshot (`gui.png`) and closes
    the app.
 2. **Headless encodes** - runs `EssenCoder.exe --headless <job.json>` on
-   the two bench jobs (Sample2.mkv = DV P8 + HDR10+, Sample.mkv = DV
-   P7.6) with a resize to 1280 wide so they finish in a few minutes. The
-   canonical job files live in `scripts\bench\` and are copied to the
-   working folder `Test-samples\bench\` on each run. For each result it
-   verifies:
+   three bench jobs (Sample2.mkv = DV P8 + HDR10+ with Manual grain 8,
+   Sample.mkv = DV P7.6 with Manual grain 8, and a small Sample.mkv run
+   with Photon noise ISO 3200 + chroma) resized so they finish in a few
+   minutes. The canonical job files live in `scripts\bench\` and are
+   copied to the working folder `Test-samples\bench\` on each run. For
+   each result it verifies:
    - the DV (and HDR10+) extraction and the mux step appear in the log;
+   - the encoder got the configured grain flags, a film-grain job never
+     shows photon flags (and vice versa), and the photon job never shows
+     the encoder's "defaulting to BT.709" warning (proves the transfer
+     characteristics were passed through the pipe);
    - the output is AV1 at the requested size, with the audio copied;
    - every frame carries Dolby Vision RPU, HDR10+ (SMPTE2094-40 where the
      source has it) and mastering display side data (ffprobe); content
