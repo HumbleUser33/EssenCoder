@@ -1,6 +1,7 @@
 //! Application state, worker-thread plumbing and the tab bar.
 
 mod encode_tab;
+mod queue_tab;
 mod tools_tab;
 
 use crossbeam_channel::{unbounded, Receiver, Sender};
@@ -14,18 +15,26 @@ pub use encode_tab::EncodeDoneReport;
 use encode_tab::EncodeState;
 use essencoder_core::probe::VideoInfo;
 use essencoder_core::progress::EncodeProgress;
+use queue_tab::QueueState;
 
 /// Messages from background workers (network + installs + encoding).
 pub enum WorkerEvent {
     Plans(Vec<UpdatePlan>),
     Variants(Vec<String>),
-    Progress { bytes: u64 },
+    Progress {
+        bytes: u64,
+    },
     Installed(Box<InstallReport>),
-    Error { context: String, error: String },
+    Error {
+        context: String,
+        error: String,
+    },
     Info(String),
     Probe(Result<Box<VideoInfo>, String>),
     EncodeLine(String),
     EncodeProgress(EncodeProgress),
+    /// Frame-count fallback for the progress bar (piped input).
+    EncodeTotalHint(u64),
     EncodeDone(Box<EncodeDoneReport>),
 }
 
@@ -34,6 +43,7 @@ enum Tab {
     Tools,
     Encode,
     Filters,
+    Queue,
 }
 
 pub struct EssenCoderApp {
@@ -49,6 +59,7 @@ pub struct EssenCoderApp {
     log: Vec<String>,
     tab: Tab,
     encode: EncodeState,
+    queue: QueueState,
     rx: Receiver<WorkerEvent>,
     tx: Sender<WorkerEvent>,
 }
@@ -71,6 +82,7 @@ impl Default for EssenCoderApp {
             essencoder_tools::discover_tools(&manifest, &essencoder_tools::paths::tools_dir());
         let settings = AppSettings::load_or_default(&essencoder_tools::paths::settings_path());
         let encode = EncodeState::new(settings.encode.clone());
+        let queue = QueueState::load();
         Self {
             manifest,
             manifest_error,
@@ -83,6 +95,7 @@ impl Default for EssenCoderApp {
             log: Vec::new(),
             tab: Tab::Tools,
             encode,
+            queue,
             rx,
             tx,
         }
@@ -237,7 +250,13 @@ impl EssenCoderApp {
                 WorkerEvent::EncodeProgress(progress) => {
                     self.encode.progress = Some(progress);
                 }
-                WorkerEvent::EncodeDone(report) => self.handle_encode_done(*report),
+                WorkerEvent::EncodeTotalHint(total) => {
+                    self.encode.total_hint = Some(total);
+                }
+                WorkerEvent::EncodeDone(report) => match report.job_id {
+                    Some(_) => self.handle_queue_done(*report, ctx),
+                    None => self.handle_encode_done(*report),
+                },
             }
         }
         if repaint {
@@ -258,9 +277,7 @@ impl eframe::App for EssenCoderApp {
                 ui.selectable_value(&mut self.tab, Tab::Tools, "Tools");
                 ui.selectable_value(&mut self.tab, Tab::Encode, "Encode");
                 ui.selectable_value(&mut self.tab, Tab::Filters, "Filters");
-                ui.add_enabled_ui(false, |ui| {
-                    let _ = ui.selectable_label(false, "Filters (Phase 2)");
-                });
+                ui.selectable_value(&mut self.tab, Tab::Queue, "Queue");
             });
         });
         egui::Panel::bottom("status").show(ui, |ui| {
@@ -279,6 +296,7 @@ impl eframe::App for EssenCoderApp {
             Tab::Tools => self.tools_tab(ui, &ctx),
             Tab::Encode => self.encode_tab(ui, &ctx),
             Tab::Filters => self.filters_tab(ui),
+            Tab::Queue => self.queue_tab(ui, &ctx),
         });
     }
 }

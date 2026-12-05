@@ -25,6 +25,26 @@ pub struct EncodeDoneReport {
     pub output: PathBuf,
     pub size_bytes: u64,
     pub secs: u64,
+    /// Queue job this run belongs to (`None` for a one-off Encode-tab run).
+    pub job_id: Option<u64>,
+}
+
+/// Everything the shared encode worker needs. The Encode tab builds one for
+/// direct and test encodes, the Queue tab builds one per queued job.
+pub(super) struct EncodeRun {
+    pub encoder: PathBuf,
+    pub source: PathBuf,
+    pub output: PathBuf,
+    pub settings: essencoder_core::encode::EncodeSettings,
+    pub sample: Option<SampleRange>,
+    /// Cached probe values; `None` makes the worker run ffprobe itself.
+    pub dims: Option<(u32, u32)>,
+    pub frame_count: Option<u64>,
+    pub ffprobe: Option<PathBuf>,
+    pub job_id: Option<u64>,
+    /// Cancel plumbing shared with the worker.
+    pub cancel: Arc<AtomicBool>,
+    pub pids: Arc<Mutex<Vec<u32>>>,
 }
 
 /// Screen state for the Encode tab.
@@ -150,7 +170,26 @@ fn refresh_vapoursynth_plugins(vs_root: &Path) -> Vec<String> {
     notes
 }
 
-fn fmt_secs(total: f64) -> String {
+/// Run ffprobe and parse its JSON summary. Shared by the source card and
+/// by the encode worker (which probes queued jobs on its own thread).
+fn probe_ffprobe(ffprobe: &Path, source: &Path) -> Result<VideoInfo, String> {
+    essencoder_runner::run_capture(Command::new(ffprobe).args([
+        "-v",
+        "error",
+        "-print_format",
+        "json",
+        "-show_streams",
+        "-show_format",
+        source.to_string_lossy().as_ref(),
+    ]))
+    .map_err(|err| format!("running ffprobe: {err}"))
+    .and_then(|out| String::from_utf8(out.stdout).map_err(|err| format!("ffprobe output: {err}")))
+    .and_then(|text| {
+        essencoder_core::probe::parse_ffprobe_json(&text).map_err(|err| format!("{err:#}"))
+    })
+}
+
+pub(super) fn fmt_secs(total: f64) -> String {
     if !total.is_finite() || total <= 0.0 {
         return "-".to_string();
     }
@@ -1093,22 +1132,7 @@ impl EssenCoderApp {
         let path = path.to_path_buf();
         self.push_log("probing source...");
         std::thread::spawn(move || {
-            let result = essencoder_runner::run_capture(Command::new(&ffprobe).args([
-                "-v",
-                "error",
-                "-print_format",
-                "json",
-                "-show_streams",
-                "-show_format",
-                path.to_string_lossy().as_ref(),
-            ]))
-            .map_err(|err| format!("running ffprobe: {err}"))
-            .and_then(|out| {
-                String::from_utf8(out.stdout).map_err(|err| format!("ffprobe output: {err}"))
-            })
-            .and_then(|text| {
-                essencoder_core::probe::parse_ffprobe_json(&text).map_err(|err| format!("{err:#}"))
-            });
+            let result = probe_ffprobe(&ffprobe, &path);
             let event = match result {
                 Ok(info) => WorkerEvent::Probe(Ok(Box::new(info))),
                 Err(error) => WorkerEvent::Probe(Err(error)),
@@ -1120,6 +1144,10 @@ impl EssenCoderApp {
 
     fn start_encode(&mut self, ctx: &egui::Context, test: bool, allow_overwrite: bool) {
         if self.encode.running {
+            return;
+        }
+        if self.queue.running_id.is_some() {
+            self.push_log("the queue is running an encode - cancel it on the Queue tab first");
             return;
         }
         let Some(source) = self.encode.source.clone() else {
@@ -1150,40 +1178,6 @@ impl EssenCoderApp {
             return;
         };
 
-        // Filters: generate the .vpy and feed the encoder from vspipe's y4m.
-        let use_filters = self.encode.settings.filters.active();
-        let mut pipeline: Option<(PathBuf, PathBuf)> = None;
-        let encode_input = if use_filters {
-            let Some((vspipe, vs_root)) = vapoursynth_paths() else {
-                self.push_log(
-                    "ERROR: VapourSynth is not set up - run scripts\\install-vapoursynth.ps1",
-                );
-                return;
-            };
-            let (w, h) = match self.encode.info.as_ref() {
-                Some(i) if i.width > 0 && i.height > 0 => (i.width, i.height),
-                _ => {
-                    self.push_log(
-                        "ERROR: open a video first (dimensions are needed by the filters)",
-                    );
-                    return;
-                }
-            };
-            let vpy_path = vpy_path_for(&output);
-            let script = render_vpy(&source, &self.encode.settings.filters, w, h);
-            if let Err(err) = std::fs::write(&vpy_path, &script) {
-                self.push_log(format!("ERROR writing {}: {err}", vpy_path.display()));
-                return;
-            }
-            for note in refresh_vapoursynth_plugins(&vs_root) {
-                self.push_log(note);
-            }
-            pipeline = Some((vspipe, vpy_path));
-            Path::new("-")
-        } else {
-            &source
-        };
-
         // Persist the settings for the next run.
         self.settings.encode = self.encode.settings.clone();
         if let Err(err) = self
@@ -1209,35 +1203,13 @@ impl EssenCoderApp {
         } else {
             None
         };
-        let args = build_encode_args(&self.encode.settings, encode_input, &output, sample);
-
-        // Progress fallback: the encoder reports no total for piped input,
-        // so estimate from the probed frame count.
-        self.encode.total_hint = self
-            .encode
-            .info
-            .as_ref()
-            .and_then(|i| i.frame_count)
-            .map(|fc| match sample {
-                Some(s) => {
-                    let skip = (s.start_seconds * s.fps).round() as u64;
-                    let frames = ((s.duration_seconds * s.fps).round() as u64).max(1);
-                    fc.saturating_sub(skip).min(frames)
-                }
-                None => fc,
-            });
 
         self.encode.running = true;
         self.encode.progress = None;
+        self.encode.total_hint = None;
         self.encode.done_msg = None;
         self.encode.started_at = Some(Instant::now());
         self.encode.encoder_log.clear();
-        if let Some((_, vpy)) = &pipeline {
-            self.encode
-                .encoder_log
-                .push(format!("vspipe -c y4m {} -", vpy.display()));
-        }
-        self.encode.encoder_log.push(args.join(" "));
         self.encode.cancel = Arc::new(AtomicBool::new(false));
         self.encode.pids = Arc::new(Mutex::new(Vec::new()));
 
@@ -1245,14 +1217,60 @@ impl EssenCoderApp {
             "{} started: {}{}",
             if test { "test encode" } else { "encode" },
             output.display(),
-            if use_filters { " (with filters)" } else { "" }
+            if self.encode.settings.filters.active() {
+                " (with filters)"
+            } else {
+                ""
+            }
         ));
 
+        let run = EncodeRun {
+            encoder,
+            source,
+            output,
+            settings: self.encode.settings.clone(),
+            sample,
+            dims: self
+                .encode
+                .info
+                .as_ref()
+                .filter(|i| i.width > 0 && i.height > 0)
+                .map(|i| (i.width, i.height)),
+            frame_count: self.encode.info.as_ref().and_then(|i| i.frame_count),
+            ffprobe: essencoder_tools::binary_path(
+                &self.manifest,
+                &essencoder_tools::paths::tools_dir(),
+                "ffmpeg",
+                "bin/ffprobe.exe",
+            ),
+            job_id: None,
+            cancel: self.encode.cancel.clone(),
+            pids: self.encode.pids.clone(),
+        };
+        self.spawn_encode_worker(ctx, run);
+    }
+
+    /// Run one encode on a background thread: optional ffprobe, optional
+    /// vspipe filter pipeline (with the `--info` preflight), the encoder,
+    /// throttled progress events and a final EncodeDone report. Shared by
+    /// the Encode tab (direct + test) and the Queue tab.
+    pub(super) fn spawn_encode_worker(&mut self, ctx: &egui::Context, run: EncodeRun) {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
-        let cancel = self.encode.cancel.clone();
-        let pid_slot = self.encode.pids.clone();
         std::thread::spawn(move || {
+            let EncodeRun {
+                encoder,
+                source,
+                output,
+                settings,
+                sample,
+                dims,
+                frame_count,
+                ffprobe,
+                job_id,
+                cancel,
+                pids: pid_slot,
+            } = run;
             let started = Instant::now();
             let send = |event: WorkerEvent| {
                 tx.send(event).ok();
@@ -1266,8 +1284,89 @@ impl EssenCoderApp {
                     output: output.to_path_buf(),
                     size_bytes: 0,
                     secs: 0,
+                    job_id,
                 })));
             };
+
+            // Queued jobs carry no cached probe: fetch the dimensions
+            // (needed by the filters) and the frame count (progress total).
+            let mut dims = dims;
+            let mut frame_count = frame_count;
+            if dims.is_none() || frame_count.is_none() {
+                if let Some(ffprobe) = &ffprobe {
+                    match probe_ffprobe(ffprobe, &source) {
+                        Ok(info) => {
+                            if dims.is_none() && info.width > 0 && info.height > 0 {
+                                dims = Some((info.width, info.height));
+                            }
+                            if frame_count.is_none() {
+                                frame_count = info.frame_count;
+                            }
+                        }
+                        Err(err) => send(WorkerEvent::EncodeLine(format!(
+                            "probing the source failed: {err}"
+                        ))),
+                    }
+                }
+            }
+
+            // Filters: generate the .vpy and feed the encoder from vspipe's y4m.
+            let mut pipeline: Option<(PathBuf, PathBuf)> = None;
+            let encode_input = if settings.filters.active() {
+                let Some((vspipe_exe, vs_root)) = vapoursynth_paths() else {
+                    fail(
+                        "VapourSynth is not set up - run scripts\\install-vapoursynth.ps1"
+                            .to_string(),
+                        &output,
+                    );
+                    return;
+                };
+                let Some((w, h)) = dims else {
+                    fail(
+                        "could not determine the source dimensions (needed by the filters)"
+                            .to_string(),
+                        &output,
+                    );
+                    return;
+                };
+                let vpy_path = vpy_path_for(&output);
+                let script = render_vpy(&source, &settings.filters, w, h);
+                if let Err(err) = std::fs::write(&vpy_path, &script) {
+                    fail(format!("writing {}: {err}", vpy_path.display()), &output);
+                    return;
+                }
+                for note in refresh_vapoursynth_plugins(&vs_root) {
+                    send(WorkerEvent::EncodeLine(note));
+                }
+                pipeline = Some((vspipe_exe, vpy_path));
+                PathBuf::from("-")
+            } else {
+                source.clone()
+            };
+
+            let args = build_encode_args(&settings, &encode_input, &output, sample);
+
+            // Progress fallback: the encoder reports no total for piped
+            // input, so estimate from the probed frame count.
+            if let Some(fc) = frame_count {
+                let hint = match sample {
+                    Some(s) => {
+                        let skip = (s.start_seconds * s.fps).round() as u64;
+                        let frames = ((s.duration_seconds * s.fps).round() as u64).max(1);
+                        fc.saturating_sub(skip).min(frames)
+                    }
+                    None => fc,
+                };
+                send(WorkerEvent::EncodeTotalHint(hint));
+            }
+
+            if let Some((_, vpy)) = &pipeline {
+                send(WorkerEvent::EncodeLine(format!(
+                    "vspipe -c y4m {} -",
+                    vpy.display()
+                )));
+            }
+            send(WorkerEvent::EncodeLine(args.join(" ")));
 
             // Start vspipe first when the filter pipeline is active.
             let mut vspipe: Option<essencoder_runner::StreamedChild> = None;
@@ -1438,6 +1537,7 @@ impl EssenCoderApp {
                 output,
                 size_bytes,
                 secs: started.elapsed().as_secs(),
+                job_id,
             })));
         });
     }
@@ -1486,6 +1586,7 @@ impl EssenCoderApp {
             output,
             size_bytes,
             secs,
+            job_id: _,
         } = report;
         self.encode.running = false;
         self.encode.done_msg = Some(if cancelled {
