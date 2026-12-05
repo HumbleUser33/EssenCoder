@@ -323,10 +323,20 @@ pub fn dynamic_hdr_plan(hdr: &crate::probe::HdrInfo, test_encode: bool) -> Optio
     if test_encode {
         return None;
     }
-    if matches!(hdr.dovi_profile, Some(5) | Some(7)) {
-        Some(DynamicHdrKind::DoviRpu)
-    } else if hdr.hdr10_plus {
+    // A DOVI configuration record with profile 5/7 is the definitive DV
+    // signal. Otherwise HDR10+ wins: it also covers DV P8.x hybrids
+    // (doovi_tool reports P8 as profile 8 - no RPU needed there, the
+    // dynamic layer usable in AV1 is the HDR10+ one). A raw RPU seen in
+    // the frames with neither signal (MKV without DOVI record) still
+    // earns an extraction attempt.
+    match hdr.dovi_profile {
+        Some(5) | Some(7) => return Some(DynamicHdrKind::DoviRpu),
+        _ => {}
+    }
+    if hdr.hdr10_plus {
         Some(DynamicHdrKind::Hdr10PlusJson)
+    } else if hdr.dovi_rpu_present {
+        Some(DynamicHdrKind::DoviRpu)
     } else {
         None
     }

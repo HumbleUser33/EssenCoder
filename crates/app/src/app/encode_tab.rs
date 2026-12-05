@@ -293,14 +293,19 @@ fn probe_ffprobe(ffprobe: &Path, source: &Path) -> Result<VideoInfo, String> {
             "json",
             source.to_string_lossy().as_ref(),
         ])) {
-            let (mastering, light) = essencoder_core::probe::parse_first_frame_side_data(
+            let frame = essencoder_core::probe::parse_first_frame_side_data(
                 &String::from_utf8_lossy(&out.stdout),
             );
-            info.hdr.mastering = mastering;
-            if let Some((max_cll, max_fall)) = light {
+            info.hdr.mastering = frame.mastering;
+            if let Some((max_cll, max_fall)) = frame.light {
                 info.hdr.max_cll = max_cll;
                 info.hdr.max_fall = max_fall;
             }
+            // HDR10+ / Dolby Vision RPU SEI also only show up per frame
+            // (MKVs without a DOVI configuration record are invisible to
+            // the stream-level probe above).
+            info.hdr.hdr10_plus |= frame.hdr10_plus;
+            info.hdr.dovi_rpu_present = frame.dovi_rpu_present;
         }
     }
     Ok(info)
