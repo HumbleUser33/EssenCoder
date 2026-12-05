@@ -1097,7 +1097,16 @@ impl EssenCoderApp {
                     p.fps, p.kbps, p.size_mb
                 ))
             }
-            None => egui::ProgressBar::new(frac).text("starting encoder..."),
+            None => {
+                let elapsed = self
+                    .encode
+                    .started_at
+                    .map(|t| t.elapsed().as_secs())
+                    .unwrap_or(0);
+                egui::ProgressBar::new(frac).text(format!(
+                    "encoder starting - waiting for the first frame ({elapsed}s)"
+                ))
+            }
         };
         ui.add(bar);
     }

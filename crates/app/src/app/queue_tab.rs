@@ -81,6 +81,10 @@ impl EssenCoderApp {
         let mut want_select: Option<u64> = None;
 
         let something_running = self.encode.running || self.queue.running_id.is_some();
+        if something_running {
+            // Keep the startup timer ticking between worker events.
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        }
 
         egui::ScrollArea::vertical()
             .id_salt("queue_scroll")
@@ -159,7 +163,8 @@ impl EssenCoderApp {
                             match &job.state {
                                 JobState::Queued => {
                                     ui.weak("queued");
-                                }                                JobState::Running => {
+                                }
+                                JobState::Running => {
                                     // Live progress of the worker (shared with
                                     // the Encode tab: only one encode runs).
                                     let total = self
@@ -178,17 +183,37 @@ impl EssenCoderApp {
                                     };
                                     let text = match self.encode.progress {
                                         Some(p) if total > 0 => format!(
-                                            "{done} / {total} frames    {:.1} fps    ETA {}",
+                                            "{done} / {total} frames    {:.1} fps    {:.0} kb/s    ETA {}",
                                             p.fps,
+                                            p.kbps,
                                             super::encode_tab::fmt_secs(
                                                 (total - done.min(total)) as f64
                                                     / p.fps.max(0.01)
                                             )
                                         ),
                                         Some(_) => format!("{done} frames..."),
-                                        None => "starting encoder...".to_string(),
+                                        None => {
+                                            // Long silence here is normal with
+                                            // filters: the source decode, the
+                                            // resize and the encoder lookahead
+                                            // must all fill before frame 1.
+                                            let elapsed = self
+                                                .encode
+                                                .started_at
+                                                .map(|t| t.elapsed().as_secs())
+                                                .unwrap_or(0);
+                                            format!(
+                                                "encoder starting - waiting for the first frame ({elapsed}s)"
+                                            )
+                                        }
                                     };
                                     ui.add(egui::ProgressBar::new(frac).text(text));
+                                    // Show the latest encoder output so the
+                                    // startup phase is not a black hole.
+                                    if let Some(line) = self.encode.encoder_log.iter().last() {
+                                        let short: String = line.chars().take(100).collect();
+                                        ui.monospace(egui::RichText::new(short).weak());
+                                    }
                                 }
                                 JobState::Done { size_bytes, secs } => {
                                     ui.colored_label(
@@ -353,6 +378,7 @@ impl EssenCoderApp {
             // current encode, whoever started it.
             self.encode.progress = None;
             self.encode.total_hint = None;
+            self.encode.started_at = Some(std::time::Instant::now());
             self.encode.encoder_log.clear();
             self.push_log(format!("job #{id} started: {}", output.display()));
             self.persist_queue();

@@ -7,6 +7,10 @@
 //! Encoding:   30/30 Frames @ 21.39 fps | 3284.38 kb/s | Size: 0.51 MB [0.51 MB] | Time: 0:00:01 [-0:00:00]
 //! ```
 //!
+//! With a piped input of unknown length (vspipe, no `--frames`) the encoder
+//! omits the total: `Encoding:  452 Frames @ 7.80 fps | ...` - parsed with
+//! `frames_total = 0`.
+//!
 //! The parser is deliberately forgiving: a format change should degrade to
 //! "no progress" instead of breaking the encode.
 use serde::{Deserialize, Serialize};
@@ -51,13 +55,19 @@ pub fn parse_progress_line(line: &str) -> Option<EncodeProgress> {
     })
 }
 
-/// Extracts the "30/30" preceding "Frames".
+/// Extracts the "30/30" preceding "Frames". With a frame-count-less input
+/// (vspipe's y4m pipe, no `--frames`) the encoder prints only "452 Frames" -
+/// that parses with `frames_total = 0`, and the UI falls back to the total
+/// hinted by the vspipe `--info` preflight.
 fn parse_fraction(line: &str) -> Option<(u64, u64)> {
     let idx = line.find("Frames")?;
     let before = line[..idx].trim_end();
     let token = before.split_whitespace().next_back()?;
-    let (done, total) = token.split_once('/')?;
-    Some((done.parse().ok()?, total.parse().ok()?))
+    if let Some((done, total)) = token.split_once('/') {
+        Some((done.parse().ok()?, total.parse().ok()?))
+    } else {
+        Some((token.parse().ok()?, 0))
+    }
 }
 
 /// Extracts the number immediately before `unit` ("fps", "kb/s").
@@ -97,6 +107,20 @@ mod tests {
         assert!(parse_progress_line("Svt[info]: SVT [version]: xxx").is_none());
         assert!(parse_progress_line("").is_none());
         assert!(parse_progress_line("Encoding: garbage").is_none());
+        assert!(parse_progress_line("Encoding: NaN Frames @ 1 fps").is_none());
+    }
+
+    #[test]
+    fn parses_pipe_line_without_total() {
+        // Piped y4m input with unknown length: no "done/total", just "452".
+        let line =
+            "Encoding:  452 Frames @ 7.80 fps | 4559.92 kb/s | Size: 14.91 MB | Time: 0:00:58";
+        let p = parse_progress_line(line).unwrap();
+        assert_eq!(p.frames_done, 452);
+        assert_eq!(p.frames_total, 0);
+        assert_eq!(p.fps, 7.80);
+        assert_eq!(p.kbps, 4559.92);
+        assert_eq!(p.size_mb, 14.91);
     }
 
     #[test]
