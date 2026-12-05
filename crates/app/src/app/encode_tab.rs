@@ -2032,8 +2032,10 @@ impl EssenCoderApp {
                             }
                         }
                     }
-                } else if ok {
-                    // Cancelled right after the encode: drop the temp file too.
+                } else {
+                    // Failed or cancelled: the temporary WebM is never
+                    // muxed, so drop it (a cancelled encoder still exits
+                    // with an error code, hence no `ok` check here).
                     let _ = std::fs::remove_file(&encode_out);
                 }
             }
