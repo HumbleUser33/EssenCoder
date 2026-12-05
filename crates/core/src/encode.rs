@@ -306,39 +306,36 @@ impl HdrMeta {
     }
 }
 
-/// Which dynamic HDR layer to extract from the HEVC source before the
-/// encode. Dolby Vision wins over HDR10+ (a P7.6 source carries its
-/// dynamic layer in the RPU). Profiles 5 and 7 need the RPU re-embedded
-/// to keep the DV layer; profile 8's base layer is already a complete
-/// HDR10 image, so nothing is re-embedded there. Test encodes pass
-/// `--skip`, which would misalign the per-frame metadata list, so they
-/// run without the dynamic layer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DynamicHdrKind {
-    DoviRpu,
-    Hdr10PlusJson,
+/// Which dynamic HDR layers to extract from the HEVC source before the
+/// encode. The layers are independent and can coexist (a DV P8.x hybrid
+/// carries an RPU *and* HDR10+): the encoder accepts both flags at once.
+/// Test encodes pass `--skip`, which would misalign the per-frame
+/// metadata lists, so they run without the dynamic layers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DynamicHdrPlan {
+    /// Extract the Dolby Vision RPU (`dovi_tool`, any profile).
+    pub extract_rpu: bool,
+    /// Extract the HDR10+ JSON (`hdr10plus_tool`).
+    pub extract_hdr10plus: bool,
 }
 
-pub fn dynamic_hdr_plan(hdr: &crate::probe::HdrInfo, test_encode: bool) -> Option<DynamicHdrKind> {
+impl DynamicHdrPlan {
+    pub fn is_none(&self) -> bool {
+        !self.extract_rpu && !self.extract_hdr10plus
+    }
+}
+
+pub fn dynamic_hdr_plan(hdr: &crate::probe::HdrInfo, test_encode: bool) -> DynamicHdrPlan {
     if test_encode {
-        return None;
+        return DynamicHdrPlan::default();
     }
-    // A DOVI configuration record with profile 5/7 is the definitive DV
-    // signal. Otherwise HDR10+ wins: it also covers DV P8.x hybrids
-    // (doovi_tool reports P8 as profile 8 - no RPU needed there, the
-    // dynamic layer usable in AV1 is the HDR10+ one). A raw RPU seen in
-    // the frames with neither signal (MKV without DOVI record) still
-    // earns an extraction attempt.
-    match hdr.dovi_profile {
-        Some(5) | Some(7) => return Some(DynamicHdrKind::DoviRpu),
-        _ => {}
-    }
-    if hdr.hdr10_plus {
-        Some(DynamicHdrKind::Hdr10PlusJson)
-    } else if hdr.dovi_rpu_present {
-        Some(DynamicHdrKind::DoviRpu)
-    } else {
-        None
+    // DV RPU re-embedding for every profile, not just 5/7: P8 sources
+    // are the common case and their files play back as DV. A DOVI
+    // configuration record is not always present (mkvmerge remuxes), so
+    // raw RPU side data seen in the frames counts too.
+    DynamicHdrPlan {
+        extract_rpu: hdr.dovi_profile.is_some() || hdr.dovi_rpu_present,
+        extract_hdr10plus: hdr.hdr10_plus,
     }
 }
 
@@ -895,28 +892,50 @@ mod tests {
     }
 
     #[test]
-    fn dynamic_hdr_plan_selects_the_layer() {
+    fn dynamic_hdr_plan_selects_the_layers() {
         use crate::probe::HdrInfo;
         let dv7 = HdrInfo {
             dovi_profile: Some(7),
             ..Default::default()
         };
+        // DV P8 hybrid: RPU *and* HDR10+ are extracted (encoder takes both flags).
         let dv8 = HdrInfo {
             dovi_profile: Some(8),
+            hdr10_plus: true,
             ..Default::default()
         };
         let plus = HdrInfo {
             hdr10_plus: true,
             ..Default::default()
         };
-        assert_eq!(dynamic_hdr_plan(&dv7, false), Some(DynamicHdrKind::DoviRpu));
-        assert_eq!(dynamic_hdr_plan(&dv7, true), None); // test encode: no --skip/RPU alignment
-        assert_eq!(dynamic_hdr_plan(&dv8, false), None); // P8 base is complete HDR10
+        let rpu_only = HdrInfo {
+            dovi_rpu_present: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            dynamic_hdr_plan(&dv7, false),
+            DynamicHdrPlan {
+                extract_rpu: true,
+                extract_hdr10plus: false
+            }
+        );
+        assert!(dynamic_hdr_plan(&dv7, true).is_none()); // test encode: --skip misaligns the lists
+        assert_eq!(
+            dynamic_hdr_plan(&dv8, false),
+            DynamicHdrPlan {
+                extract_rpu: true,
+                extract_hdr10plus: true
+            }
+        );
         assert_eq!(
             dynamic_hdr_plan(&plus, false),
-            Some(DynamicHdrKind::Hdr10PlusJson)
+            DynamicHdrPlan {
+                extract_rpu: false,
+                extract_hdr10plus: true
+            }
         );
-        assert_eq!(dynamic_hdr_plan(&HdrInfo::default(), false), None);
+        assert!(dynamic_hdr_plan(&rpu_only, false).extract_rpu);
+        assert!(dynamic_hdr_plan(&HdrInfo::default(), false).is_none());
     }
 
     #[test]
