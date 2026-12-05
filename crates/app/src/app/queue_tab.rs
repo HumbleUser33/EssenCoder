@@ -182,16 +182,9 @@ impl EssenCoderApp {
                                         0.0
                                     };
                                     let text = match self.encode.progress {
-                                        Some(p) if total > 0 => format!(
-                                            "{done} / {total} frames    {:.1} fps    {:.0} kb/s    ETA {}",
-                                            p.fps,
-                                            p.kbps,
-                                            super::encode_tab::fmt_secs(
-                                                (total - done.min(total)) as f64
-                                                    / p.fps.max(0.01)
-                                            )
-                                        ),
-                                        Some(_) => format!("{done} frames..."),
+                                        Some(p) => {
+                                            super::encode_tab::progress_text(&p, total, done)
+                                        }
                                         None => {
                                             // Long silence here is normal with
                                             // filters: the source decode, the

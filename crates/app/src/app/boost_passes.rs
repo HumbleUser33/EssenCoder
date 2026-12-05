@@ -261,17 +261,22 @@ fn run_metrics(ctx: &BoostContext, vpy: &Path, props: &Path) -> Result<(), Strin
         let _ = child.wait();
         return Err("vspipe has no stderr?".to_string());
     };
+    // vspipe reports "Frame: n/total" on stderr (throttled) but no speed, so
+    // the rate is derived from the wall clock; that keeps the ETA honest.
+    let stage_start = Instant::now();
     let mut last_emit = Instant::now();
     essencoder_core::lineio::for_each_line(stderr, |line| {
         if let Some((done, total)) = parse_vspipe_progress(line) {
-            if last_emit.elapsed().as_secs_f64() >= 1.0 {
+            if last_emit.elapsed().as_secs_f64() >= 0.5 || done >= total {
+                let fps = done as f64 / stage_start.elapsed().as_secs_f64().max(0.05);
                 (ctx.send)(WorkerEvent::EncodeProgress(
                     essencoder_core::progress::EncodeProgress {
                         frames_done: done,
                         frames_total: total,
-                        fps: 0.0,
+                        fps,
                         kbps: 0.0,
                         size_mb: 0.0,
+                        is_analysis: true,
                     },
                 ));
                 last_emit = Instant::now();

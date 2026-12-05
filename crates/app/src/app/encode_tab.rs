@@ -371,6 +371,35 @@ pub(super) fn fmt_secs(total: f64) -> String {
     }
 }
 
+/// One-line progress text shared by the Encode and Queue tabs. Analysis
+/// stages (Auto-Boost metrics) have no output bitrate, and a speed of 0
+/// renders as "-" rather than a nonsense ETA.
+pub(super) fn progress_text(p: &EncodeProgress, total: u64, done: u64) -> String {
+    let total_text = if total > 0 {
+        total.to_string()
+    } else {
+        "?".to_string()
+    };
+    let eta = if p.fps > 0.0 && total > done {
+        fmt_secs((total - done) as f64 / p.fps)
+    } else if total != 0 && total <= done {
+        "0:00".to_string()
+    } else {
+        fmt_secs(-1.0)
+    };
+    if p.is_analysis {
+        format!(
+            "analyzing {done} / {total_text} frames    {:.1} fps    ETA {eta}",
+            p.fps
+        )
+    } else {
+        format!(
+            "{done} / {total_text} frames    {:.1} fps    {:.0} kb/s    {:.1} MB    ETA {eta}",
+            p.fps, p.kbps, p.size_mb
+        )
+    }
+}
+
 /// One-line summary of the active filters, shown in the Encode tab.
 fn describe_filters(f: &FilterSettings, src: Option<(u32, u32)>) -> String {
     let mut parts: Vec<String> = Vec::new();
@@ -1434,22 +1463,7 @@ impl EssenCoderApp {
             0.0
         };
         let bar = match self.encode.progress {
-            Some(p) => {
-                let eta = if p.fps > 0.0 && total > done {
-                    fmt_secs((total - done) as f64 / p.fps)
-                } else {
-                    "-".to_string()
-                };
-                let total_text = if total > 0 {
-                    total.to_string()
-                } else {
-                    "?".to_string()
-                };
-                egui::ProgressBar::new(frac).text(format!(
-                    "{done} / {total_text} frames    {:.1} fps    {:.0} kb/s    {:.1} MB    ETA {eta}",
-                    p.fps, p.kbps, p.size_mb
-                ))
-            }
+            Some(p) => egui::ProgressBar::new(frac).text(progress_text(&p, total, done)),
             None => {
                 let elapsed = self
                     .encode
@@ -2375,5 +2389,48 @@ mod tests {
         assert_eq!(fmt_secs(9.5), "0:09");
         assert_eq!(fmt_secs(83.0), "1:23");
         assert_eq!(fmt_secs(3723.0), "1h 02m");
+    }
+
+    #[test]
+    fn progress_text_analysis_has_no_bitrate() {
+        let p = EncodeProgress {
+            frames_done: 210,
+            frames_total: 1238,
+            fps: 42.5,
+            kbps: 0.0,
+            size_mb: 0.0,
+            is_analysis: true,
+        };
+        let t = progress_text(&p, 1238, 210);
+        assert!(t.starts_with("analyzing 210 / 1238 frames"), "{t}");
+        assert!(!t.contains("kb/s"), "{t}");
+        assert!(t.contains("ETA 0:24"), "{t}");
+    }
+
+    #[test]
+    fn progress_text_zero_speed_never_fakes_an_eta() {
+        let p = EncodeProgress {
+            frames_done: 210,
+            frames_total: 1238,
+            fps: 0.0,
+            kbps: 0.0,
+            size_mb: 0.0,
+            is_analysis: false,
+        };
+        assert!(progress_text(&p, 1238, 210).ends_with("ETA -"));
+    }
+
+    #[test]
+    fn progress_text_unknown_total_does_not_underflow() {
+        let p = EncodeProgress {
+            frames_done: 452,
+            frames_total: 0,
+            fps: 7.8,
+            kbps: 1200.0,
+            size_mb: 14.9,
+            is_analysis: false,
+        };
+        let t = progress_text(&p, 0, 452);
+        assert!(t.starts_with("452 / ? frames"), "{t}");
     }
 }

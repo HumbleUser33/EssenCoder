@@ -25,6 +25,10 @@ pub struct EncodeProgress {
     pub kbps: f64,
     /// Output size in megabytes.
     pub size_mb: f64,
+    /// True for analysis stages (Auto-Boost fast/metrics pass): no meaningful
+    /// bitrate, speed is computed from wall-clock time by the caller.
+    #[serde(default)]
+    pub is_analysis: bool,
 }
 
 /// Returns Some for a progress line, None for anything else.
@@ -52,6 +56,7 @@ pub fn parse_progress_line(line: &str) -> Option<EncodeProgress> {
         fps,
         kbps,
         size_mb,
+        is_analysis: false,
     })
 }
 
