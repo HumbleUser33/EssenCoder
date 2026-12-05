@@ -86,6 +86,10 @@ pub(super) struct EncodeRun {
     /// Full cached probe (color flags for piped input).
     pub video_info: Option<essencoder_core::probe::VideoInfo>,
     pub ffprobe: Option<PathBuf>,
+    /// Dynamic HDR extraction tools (`None` = DV/HDR10+ layer is skipped,
+    /// logged as a note).
+    pub dovi_tool: Option<PathBuf>,
+    pub hdr10plus_tool: Option<PathBuf>,
     pub job_id: Option<u64>,
     /// Cancel plumbing shared with the worker.
     pub cancel: Arc<AtomicBool>,
@@ -183,6 +187,16 @@ fn mux_temp_path(final_out: &Path) -> PathBuf {
 /// The generated `.vpy` goes next to the output file for debugging.
 fn vpy_path_for(output: &Path) -> PathBuf {
     output.with_extension("essencoder.vpy")
+}
+
+/// Temporary dynamic-HDR extraction file (DV RPU / HDR10+ JSON), next to
+/// the encoder output and deleted once the encode is through.
+fn dyn_meta_temp_path(encode_out: &Path, suffix: &str) -> PathBuf {
+    let stem = encode_out
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "output".to_string());
+    encode_out.with_file_name(format!("{stem}.{suffix}"))
 }
 
 /// VapourSynth install root (`tools/vapoursynth`, holds python312.dll).
@@ -775,6 +789,9 @@ impl EssenCoderApp {
                         None,
                         preview_color.as_ref(),
                         preview_hdr.as_ref(),
+                        // The dynamic layer (DV/HDR10+) is extracted at run
+                        // time in the worker; shown in its log, not here.
+                        None,
                     )
                     .join(" ");
                     if self.encode.settings.container == Container::Mkv {
@@ -1435,6 +1452,18 @@ impl EssenCoderApp {
                 "ffmpeg",
                 "bin/ffprobe.exe",
             ),
+            dovi_tool: essencoder_tools::binary_path(
+                &self.manifest,
+                &essencoder_tools::paths::tools_dir(),
+                "dovi_tool",
+                "",
+            ),
+            hdr10plus_tool: essencoder_tools::binary_path(
+                &self.manifest,
+                &essencoder_tools::paths::tools_dir(),
+                "hdr10plus_tool",
+                "",
+            ),
             job_id: None,
             cancel: self.encode.cancel.clone(),
             pids: self.encode.pids.clone(),
@@ -1460,6 +1489,8 @@ impl EssenCoderApp {
                 frame_count,
                 video_info,
                 ffprobe,
+                dovi_tool,
+                hdr10plus_tool,
                 job_id,
                 cancel,
                 pids: pid_slot,
@@ -1502,14 +1533,13 @@ impl EssenCoderApp {
             };
 
             // Queued jobs carry no cached probe: fetch the dimensions
-            // (needed by the filters), the frame count (progress total) and
-            // the color metadata (flags for the y4m pipe).
+            // (needed by the filters), the frame count (progress total),
+            // the color metadata (flags for the y4m pipe) and the HDR
+            // profile (dynamic layer extraction).
             let mut dims = dims;
             let mut frame_count = frame_count;
             let mut video = video_info;
-            let need_probe = dims.is_none()
-                || frame_count.is_none()
-                || (settings.filters.active() && video.is_none());
+            let need_probe = dims.is_none() || frame_count.is_none() || video.is_none();
             if need_probe {
                 if let Some(ffprobe) = &ffprobe {
                     match probe_ffprobe(ffprobe, &source) {
@@ -1603,6 +1633,97 @@ impl EssenCoderApp {
                 // An interrupted earlier run may have left this file behind.
                 let _ = std::fs::remove_file(&encode_out);
             }
+            // Dynamic HDR layer: extract the per-frame metadata from the
+            // HEVC source (dovi_tool / hdr10plus_tool, a few seconds) and
+            // let the encoder re-embed it. A missing tool or a failed
+            // extraction only drops the dynamic layer, never the encode.
+            let mut dyn_hdr = essencoder_core::encode::DynamicHdr::default();
+            let mut dyn_temps: Vec<PathBuf> = Vec::new();
+            match video
+                .as_ref()
+                .and_then(|v| essencoder_core::encode::dynamic_hdr_plan(&v.hdr, sample.is_some()))
+            {
+                Some(essencoder_core::encode::DynamicHdrKind::DoviRpu) => {
+                    match &dovi_tool {
+                        None => send(WorkerEvent::EncodeLine(
+                            "Dolby Vision source but dovi_tool is not installed: encoding without the DV layer"
+                                .to_string(),
+                        )),
+                        Some(exe) => {
+                            let out = dyn_meta_temp_path(&encode_out, "dvtemp.rpu");
+                            let a = essencoder_core::encode::dovi_extract_args(&source, &out);
+                            send(WorkerEvent::EncodeLine(format!(
+                                "extracting Dolby Vision RPU: dovi_tool {}",
+                                a.join(" ")
+                            )));
+                            match essencoder_runner::run_capture(
+                                std::process::Command::new(exe).args(&a),
+                            ) {
+                                Ok(o) if o.status.success() && out.is_file() => {
+                                    dyn_hdr.rpu = Some(out.clone());
+                                    dyn_temps.push(out);
+                                }
+                                Ok(o) => send(WorkerEvent::EncodeLine(format!(
+                                    "dovi_tool failed ({}): encoding without the DV layer",
+                                    String::from_utf8_lossy(&o.stderr)
+                                        .lines()
+                                        .next()
+                                        .unwrap_or("no output")
+                                ))),
+                                Err(err) => send(WorkerEvent::EncodeLine(format!(
+                                    "could not start dovi_tool ({err}): encoding without the DV layer"
+                                ))),
+                            }
+                        }
+                    }
+                }
+                Some(essencoder_core::encode::DynamicHdrKind::Hdr10PlusJson) => {
+                    match &hdr10plus_tool {
+                        None => send(WorkerEvent::EncodeLine(
+                            "HDR10+ source but hdr10plus_tool is not installed: encoding without the dynamic layer"
+                                .to_string(),
+                        )),
+                        Some(exe) => {
+                            let out = dyn_meta_temp_path(&encode_out, "hdr10plus-temp.json");
+                            let a = essencoder_core::encode::hdr10plus_extract_args(&source, &out);
+                            send(WorkerEvent::EncodeLine(format!(
+                                "extracting HDR10+ metadata: hdr10plus_tool {}",
+                                a.join(" ")
+                            )));
+                            match essencoder_runner::run_capture(
+                                std::process::Command::new(exe).args(&a),
+                            ) {
+                                Ok(o) if o.status.success() && out.is_file() => {
+                                    dyn_hdr.hdr10plus_json = Some(out.clone());
+                                    dyn_temps.push(out);
+                                }
+                                Ok(o) => send(WorkerEvent::EncodeLine(format!(
+                                    "hdr10plus_tool failed ({}): encoding without the dynamic layer",
+                                    String::from_utf8_lossy(&o.stderr)
+                                        .lines()
+                                        .next()
+                                        .unwrap_or("no output")
+                                ))),
+                                Err(err) => send(WorkerEvent::EncodeLine(format!(
+                                    "could not start hdr10plus_tool ({err}): encoding without the dynamic layer"
+                                ))),
+                            }
+                        }
+                    }
+                }
+                None => {
+                    if sample.is_some()
+                        && video.as_ref().is_some_and(|v| {
+                            v.hdr.dovi_profile.is_some() || v.hdr.hdr10_plus
+                        })
+                    {
+                        send(WorkerEvent::EncodeLine(
+                            "test encode: the dynamic HDR layer is skipped (--skip would misalign it)"
+                                .to_string(),
+                        ));
+                    }
+                }
+            }
             let args = build_encode_args(
                 &settings,
                 &encode_input,
@@ -1610,6 +1731,7 @@ impl EssenCoderApp {
                 sample,
                 color.filter(|c| !c.is_empty()).as_ref(),
                 hdr.filter(|h| !h.is_empty()).as_ref(),
+                (!dyn_hdr.is_empty()).then_some(&dyn_hdr),
             );
 
             // Progress fallback: the encoder reports no total for piped
@@ -1911,6 +2033,11 @@ impl EssenCoderApp {
                 }
             }
             let cancelled = cancelled || cancel.load(Ordering::Relaxed);
+            // The extracted dynamic-HDR files are done with (the encoder
+            // read them during the encode).
+            for p in &dyn_temps {
+                let _ = std::fs::remove_file(p);
+            }
             let size_bytes = std::fs::metadata(&output).map(|m| m.len()).unwrap_or(0);
             log.line(&format!(
                 "FINAL ok={ok} size={size_bytes} bytes secs={}",

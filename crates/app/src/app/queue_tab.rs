@@ -360,6 +360,18 @@ impl EssenCoderApp {
                 "ffmpeg",
                 "bin/ffprobe.exe",
             );
+            let dovi_tool = essencoder_tools::binary_path(
+                &self.manifest,
+                &essencoder_tools::paths::tools_dir(),
+                "dovi_tool",
+                "",
+            );
+            let hdr10plus_tool = essencoder_tools::binary_path(
+                &self.manifest,
+                &essencoder_tools::paths::tools_dir(),
+                "hdr10plus_tool",
+                "",
+            );
             let settings = self
                 .queue
                 .jobs
@@ -393,6 +405,8 @@ impl EssenCoderApp {
                 frame_count: None,
                 video_info: None,
                 ffprobe,
+                dovi_tool,
+                hdr10plus_tool,
                 job_id: Some(id),
                 cancel: self.queue.cancel.clone(),
                 pids: self.queue.pids.clone(),

@@ -306,6 +306,85 @@ impl HdrMeta {
     }
 }
 
+/// Which dynamic HDR layer to extract from the HEVC source before the
+/// encode. Dolby Vision wins over HDR10+ (a P7.6 source carries its
+/// dynamic layer in the RPU). Profiles 5 and 7 need the RPU re-embedded
+/// to keep the DV layer; profile 8's base layer is already a complete
+/// HDR10 image, so nothing is re-embedded there. Test encodes pass
+/// `--skip`, which would misalign the per-frame metadata list, so they
+/// run without the dynamic layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DynamicHdrKind {
+    DoviRpu,
+    Hdr10PlusJson,
+}
+
+pub fn dynamic_hdr_plan(hdr: &crate::probe::HdrInfo, test_encode: bool) -> Option<DynamicHdrKind> {
+    if test_encode {
+        return None;
+    }
+    if matches!(hdr.dovi_profile, Some(5) | Some(7)) {
+        Some(DynamicHdrKind::DoviRpu)
+    } else if hdr.hdr10_plus {
+        Some(DynamicHdrKind::Hdr10PlusJson)
+    } else {
+        None
+    }
+}
+
+/// The dynamic HDR files passed to the encoder: extracted from the source
+/// by `dovi_tool` / `hdr10plus_tool` right before the encode, deleted
+/// after it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DynamicHdr {
+    /// `dovi_tool extract-rpu` output (`--dolby-vision-rpu`).
+    pub rpu: Option<std::path::PathBuf>,
+    /// `hdr10plus_tool extract` output (`--hdr10plus-json`).
+    pub hdr10plus_json: Option<std::path::PathBuf>,
+}
+
+impl DynamicHdr {
+    pub fn is_empty(&self) -> bool {
+        self.rpu.is_none() && self.hdr10plus_json.is_none()
+    }
+
+    pub fn build_args(&self) -> Vec<String> {
+        let mut args = Vec::new();
+        if let Some(rpu) = &self.rpu {
+            args.extend(["--dolby-vision-rpu".to_string(), rpu.display().to_string()]);
+        }
+        if let Some(json) = &self.hdr10plus_json {
+            args.extend(["--hdr10plus-json".to_string(), json.display().to_string()]);
+        }
+        args
+    }
+}
+
+/// `dovi_tool` args extracting the Dolby Vision RPU from the source
+/// (verified against dovi_tool 2.3.4: reads Matroska directly and picks
+/// the video track itself).
+pub fn dovi_extract_args(source: &std::path::Path, out: &std::path::Path) -> Vec<String> {
+    vec![
+        "extract-rpu".to_string(),
+        "-i".to_string(),
+        source.display().to_string(),
+        "-o".to_string(),
+        out.display().to_string(),
+    ]
+}
+
+/// `hdr10plus_tool` args extracting the HDR10+ JSON from the source
+/// (verified against hdr10plus_tool 1.7.2).
+pub fn hdr10plus_extract_args(source: &std::path::Path, out: &std::path::Path) -> Vec<String> {
+    vec![
+        "extract".to_string(),
+        "-i".to_string(),
+        source.display().to_string(),
+        "-o".to_string(),
+        out.display().to_string(),
+    ]
+}
+
 /// Builds the HDR flags for a piped encode from the probed source.
 /// SDR sources (and HLG without display metadata) yield an empty meta.
 pub fn hdr_meta(info: &crate::probe::VideoInfo) -> HdrMeta {
@@ -430,6 +509,7 @@ pub fn build_encode_args(
     sample: Option<SampleRange>,
     color: Option<&ColorMeta>,
     hdr: Option<&HdrMeta>,
+    dyn_hdr: Option<&DynamicHdr>,
 ) -> Vec<String> {
     let mut args = vec![
         "-i".to_string(),
@@ -447,6 +527,9 @@ pub fn build_encode_args(
     }
     if let Some(hdr) = hdr {
         args.extend(hdr.build_args());
+    }
+    if let Some(dyn_hdr) = dyn_hdr {
+        args.extend(dyn_hdr.build_args());
     }
     match settings.rate_control {
         RateControl::Crf => {
@@ -556,6 +639,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         assert_eq!(args[0], "-i");
         assert_eq!(args[1], "in.mkv");
@@ -579,6 +663,7 @@ mod tests {
             &s,
             std::path::Path::new("in.mkv"),
             std::path::Path::new("out.webm"),
+            None,
             None,
             None,
             None,
@@ -615,6 +700,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .join(" ");
         assert!(joined.contains("--crf 33.25"), "{joined}");
@@ -637,6 +723,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .join(" ");
         assert!(joined.contains("--film-grain 12"), "{joined}");
@@ -651,6 +738,7 @@ mod tests {
             &s2,
             std::path::Path::new("in.mkv"),
             std::path::Path::new("out.webm"),
+            None,
             None,
             None,
             None,
@@ -673,6 +761,7 @@ mod tests {
             std::path::Path::new("in.mkv"),
             std::path::Path::new("test.webm"),
             Some(sample),
+            None,
             None,
             None,
         )
@@ -786,11 +875,72 @@ mod tests {
             None,
             Some(&meta),
             None,
+            None,
         )
         .join(" ");
         assert!(joined.contains("--color-primaries 9"), "{joined}");
         assert!(joined.contains("--transfer-characteristics 16"), "{joined}");
         assert!(joined.contains("--matrix-coefficients 9"), "{joined}");
         assert!(joined.contains("--color-range 0"), "{joined}");
+    }
+
+    #[test]
+    fn dynamic_hdr_plan_selects_the_layer() {
+        use crate::probe::HdrInfo;
+        let dv7 = HdrInfo {
+            dovi_profile: Some(7),
+            ..Default::default()
+        };
+        let dv8 = HdrInfo {
+            dovi_profile: Some(8),
+            ..Default::default()
+        };
+        let plus = HdrInfo {
+            hdr10_plus: true,
+            ..Default::default()
+        };
+        assert_eq!(dynamic_hdr_plan(&dv7, false), Some(DynamicHdrKind::DoviRpu));
+        assert_eq!(dynamic_hdr_plan(&dv7, true), None); // test encode: no --skip/RPU alignment
+        assert_eq!(dynamic_hdr_plan(&dv8, false), None); // P8 base is complete HDR10
+        assert_eq!(
+            dynamic_hdr_plan(&plus, false),
+            Some(DynamicHdrKind::Hdr10PlusJson)
+        );
+        assert_eq!(dynamic_hdr_plan(&HdrInfo::default(), false), None);
+    }
+
+    #[test]
+    fn dynamic_hdr_flags_reach_the_command_line() {
+        let dyn_hdr = DynamicHdr {
+            rpu: Some(std::path::PathBuf::from("out.dvtemp.rpu")),
+            hdr10plus_json: None,
+        };
+        let joined = build_encode_args(
+            &settings(),
+            std::path::Path::new("in.mkv"),
+            std::path::Path::new("out.webm"),
+            None,
+            None,
+            None,
+            Some(&dyn_hdr),
+        )
+        .join(" ");
+        assert!(
+            joined.contains("--dolby-vision-rpu out.dvtemp.rpu"),
+            "{joined}"
+        );
+        assert!(!joined.contains("--hdr10plus-json"), "{joined}");
+        assert!(DynamicHdr::default().is_empty());
+
+        let ex = dovi_extract_args(
+            std::path::Path::new("in.mkv"),
+            std::path::Path::new("tmp.rpu"),
+        );
+        assert_eq!(ex, ["extract-rpu", "-i", "in.mkv", "-o", "tmp.rpu"]);
+        let ex = hdr10plus_extract_args(
+            std::path::Path::new("in.mkv"),
+            std::path::Path::new("tmp.json"),
+        );
+        assert_eq!(ex, ["extract", "-i", "in.mkv", "-o", "tmp.json"]);
     }
 }
