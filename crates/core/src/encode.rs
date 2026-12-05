@@ -52,6 +52,34 @@ pub enum RateControl {
     Cbr,
 }
 
+/// Output container. The encoder writes WebM natively; MKV is produced by a
+/// second ffmpeg copy-mux of the WebM plus the source's audio/subtitle
+/// streams (no re-encode). AV1 is valid in both containers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Container {
+    #[default]
+    WebM,
+    Mkv,
+}
+
+impl Container {
+    pub const ALL: [Container; 2] = [Container::WebM, Container::Mkv];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Container::WebM => "webm",
+            Container::Mkv => "mkv",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Container::WebM => "WebM",
+            Container::Mkv => "MKV",
+        }
+    }
+}
+
 /// One quality zone: `--zones start,end,quality`. Produced by the
 /// Auto-Boost pipeline (Phase 4); the UI only displays them for now.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -157,6 +185,8 @@ impl GrainSettings {
 #[serde(default)]
 pub struct EncodeSettings {
     pub speed: Speed,
+    /// Final output container (WebM natively, MKV via ffmpeg copy-mux).
+    pub container: Container,
     pub rate_control: RateControl,
     /// CRF value, supports 0.25 steps (v4.3.x quarter-step CRF).
     pub crf: f64,
@@ -387,6 +417,39 @@ pub fn build_encode_args(
     args
 }
 
+/// Builds the ffmpeg copy-mux arguments that combine the freshly encoded
+/// WebM with the source's audio and subtitle streams into an MKV.
+///
+/// Everything is `-c copy` (the video is already AV1, audio/subs are taken
+/// as-is, nothing is re-encoded). The `?` suffix on the audio/subtitle maps
+/// keeps the command valid when the source has no such stream. `-y` is safe:
+/// overwrite is guarded before the encode starts.
+pub fn build_mux_args(
+    video: &std::path::Path,
+    source: &std::path::Path,
+    output: &std::path::Path,
+) -> Vec<String> {
+    vec![
+        "-hide_banner".to_string(),
+        "-loglevel".to_string(),
+        "error".to_string(),
+        "-y".to_string(),
+        "-i".to_string(),
+        video.display().to_string(),
+        "-i".to_string(),
+        source.display().to_string(),
+        "-map".to_string(),
+        "0:v:0".to_string(),
+        "-map".to_string(),
+        "1:a?".to_string(),
+        "-map".to_string(),
+        "1:s?".to_string(),
+        "-c".to_string(),
+        "copy".to_string(),
+        output.display().to_string(),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -394,6 +457,7 @@ mod tests {
     fn settings() -> EncodeSettings {
         EncodeSettings {
             speed: Speed::Fast,
+            container: Container::WebM,
             rate_control: RateControl::Crf,
             crf: 32.0,
             target_bitrate: 4000,

@@ -25,6 +25,7 @@ pub struct VideoInfo {
     pub bit_rate_kbps: Option<u64>,
     /// e.g. "bt2020nc / smpte2084 / bt2020 / tv".
     pub color: String,
+    pub subtitle_streams: usize,
     /// ffprobe stream names, kept structured for the encoder color flags
     /// (piped y4m input carries no color metadata at all).
     pub color_primaries: Option<String>,
@@ -138,6 +139,11 @@ pub fn parse_ffprobe_json(text: &str) -> Result<VideoInfo> {
         .iter()
         .filter(|s| s.codec_type.as_deref() == Some("audio"))
         .count();
+    let subtitle_streams = raw
+        .streams
+        .iter()
+        .filter(|s| s.codec_type.as_deref() == Some("subtitle"))
+        .count();
 
     let pix_fmt = video.pix_fmt.clone().unwrap_or_default();
     let frame_count = value_as_u64(&video.nb_frames).or_else(|| {
@@ -234,6 +240,7 @@ pub fn parse_ffprobe_json(text: &str) -> Result<VideoInfo> {
         color_range: non_empty(video.color_range.clone()),
         hdr,
         audio_streams,
+        subtitle_streams,
     })
 }
 

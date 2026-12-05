@@ -10,12 +10,53 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use eframe::egui;
-use essencoder_core::encode::{build_encode_args, GrainMode, RateControl, SampleRange, Speed};
+use essencoder_core::encode::{
+    build_encode_args, build_mux_args, Container, GrainMode, RateControl, SampleRange, Speed,
+};
 use essencoder_core::filters::{render_vpy, FilterOrder, FilterSettings, ResizeKernel};
 use essencoder_core::probe::VideoInfo;
 use essencoder_core::progress::{parse_progress_line, EncodeProgress};
 
 use super::{EssenCoderApp, WorkerEvent};
+
+/// Persistent per-encode log (`data/logs/encode-<epoch>.log`) so a failure
+/// that happens while nobody is watching the window can still be read after
+/// the fact. Flushed per line: survives a force-quit of the app. A missing
+/// log directory is never fatal - logging just silently stays off.
+struct JobLog {
+    writer: Mutex<Option<std::io::BufWriter<std::fs::File>>>,
+    path: Option<PathBuf>,
+    started: Instant,
+}
+
+impl JobLog {
+    fn open(started: Instant) -> Self {
+        let dir = essencoder_tools::paths::data_dir().join("logs");
+        let epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let path = dir.join(format!("encode-{epoch}.log"));
+        let writer = std::fs::create_dir_all(&dir)
+            .and_then(|_| std::fs::File::create(&path))
+            .ok()
+            .map(std::io::BufWriter::new);
+        let logged = writer.is_some();
+        Self {
+            writer: Mutex::new(writer),
+            path: logged.then_some(path),
+            started,
+        }
+    }
+
+    fn line(&self, msg: &str) {
+        use std::io::Write;
+        if let Some(w) = self.writer.lock().unwrap().as_mut() {
+            let _ = writeln!(w, "[{:>7.1}s] {msg}", self.started.elapsed().as_secs_f64());
+            let _ = w.flush();
+        }
+    }
+}
 
 /// Report sent by the encode worker when the encoder exits.
 pub struct EncodeDoneReport {
@@ -97,23 +138,42 @@ impl EncodeState {
     }
 }
 
-/// `Sample.mkv` -> `Sample.av1.webm` (same folder).
-fn default_output(source: &Path) -> String {
-    source.with_extension("av1.webm").display().to_string()
+/// `Sample.mkv` -> `Sample.av1.webm` / `Sample.av1.mkv` (same folder).
+fn default_output(source: &Path, container: Container) -> String {
+    source
+        .with_extension(format!("av1.{}", container.as_str()))
+        .display()
+        .to_string()
 }
 
-/// Output path for the test encode, derived from the user's output.
+/// Output path for the test encode, derived from the user's output
+/// (keeps the container extension of that output).
 fn test_output_for(output: &str) -> String {
     let path = Path::new(output);
     let stem = path
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "output".to_string());
+    let ext = match path.extension().and_then(|e| e.to_str()) {
+        Some("mkv") => "mkv",
+        _ => "webm",
+    };
     path.parent()
         .unwrap_or_else(|| Path::new("."))
-        .join(format!("{stem}-test.webm"))
+        .join(format!("{stem}-test.{ext}"))
         .display()
         .to_string()
+}
+
+/// Where the encoder writes for the MKV pipeline: a temporary WebM that
+/// ffmpeg copy-muxes (with the source's audio/subtitles) into the final
+/// `.mkv`, then deletes.
+fn mux_temp_path(final_out: &Path) -> PathBuf {
+    let stem = final_out
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "output".to_string());
+    final_out.with_file_name(format!("{stem}.mux-temp.webm"))
 }
 
 /// The generated `.vpy` goes next to the output file for debugging.
@@ -310,10 +370,16 @@ impl EssenCoderApp {
                                     .map(|kbps| format!("{:.1} Mb/s source", kbps as f64 / 1000.0))
                                     .unwrap_or_else(|| "bitrate ?".to_string()),
                             );
-                            ui.label(format!(
-                                "{} audio track(s) (ignored in v1)",
-                                info.audio_streams
-                            ));
+                            ui.label(match self.encode.settings.container {
+                                Container::Mkv => format!(
+                                    "{} audio + {} subtitle track(s) (copied into the MKV)",
+                                    info.audio_streams, info.subtitle_streams
+                                ),
+                                Container::WebM => format!(
+                                    "{} audio + {} subtitle track(s) (WebM output: video only)",
+                                    info.audio_streams, info.subtitle_streams
+                                ),
+                            });
                             ui.end_row();
                             ui.weak(&info.color);
                         });
@@ -337,6 +403,33 @@ impl EssenCoderApp {
                                     );
                                 }
                             });
+                        ui.end_row();
+
+                        ui.label("Container");
+                        let prev_container = self.encode.settings.container;
+                        egui::ComboBox::from_id_salt("container_combo")
+                            .selected_text(self.encode.settings.container.label())
+                            .show_ui(ui, |ui| {
+                                for c in Container::ALL {
+                                    ui.selectable_value(
+                                        &mut self.encode.settings.container,
+                                        c,
+                                        c.label(),
+                                    );
+                                }
+                            });
+                        if prev_container != self.encode.settings.container {
+                            // Keep the suggested output name in sync with the
+                            // container the user just picked.
+                            let ext = self.encode.settings.container.as_str();
+                            let p = Path::new(&self.encode.output);
+                            if matches!(
+                                p.extension().and_then(|e| e.to_str()),
+                                Some("webm") | Some("mkv")
+                            ) {
+                                self.encode.output = p.with_extension(ext).display().to_string();
+                            }
+                        }
                         ui.end_row();
 
                         ui.label("Rate control");
@@ -604,14 +697,26 @@ impl EssenCoderApp {
                     } else {
                         None
                     };
-                    let preview = build_encode_args(
+                    let preview_final = Path::new(&self.encode.output);
+                    let preview_out = if self.encode.settings.container == Container::Mkv {
+                        mux_temp_path(preview_final)
+                    } else {
+                        preview_final.to_path_buf()
+                    };
+                    let mut preview = build_encode_args(
                         &self.encode.settings,
                         Path::new(&input),
-                        Path::new(&self.encode.output),
+                        &preview_out,
                         None,
                         preview_color.as_ref(),
                     )
                     .join(" ");
+                    if self.encode.settings.container == Container::Mkv {
+                        preview.push_str("\nffmpeg ");
+                        preview.push_str(
+                            &build_mux_args(&preview_out, source, preview_final).join(" "),
+                        );
+                    }
                     let preview = if filters {
                         let vpy = vpy_path_for(Path::new(&self.encode.output));
                         format!(
@@ -1131,7 +1236,7 @@ impl EssenCoderApp {
         self.encode.info = None;
         self.encode.probe_error = None;
         self.encode.done_msg = None;
-        self.encode.output = default_output(&path);
+        self.encode.output = default_output(&path, self.encode.settings.container);
         self.push_log(format!("opened {}", path.display()));
         self.probe_source(ctx, &path);
     }
@@ -1294,11 +1399,30 @@ impl EssenCoderApp {
                 pids: pid_slot,
             } = run;
             let started = Instant::now();
+            let log = Arc::new(JobLog::open(started));
+            log.line("=== encode started ===");
+            log.line(&format!("source: {}", source.display()));
+            log.line(&format!("output: {}", output.display()));
+            log.line(&format!("encoder: {}", encoder.display()));
+            if let Some(id) = job_id {
+                log.line(&format!("queue job #{id}"));
+            }
+            let log_send = log.clone();
             let send = |event: WorkerEvent| {
+                if let WorkerEvent::EncodeLine(msg) = &event {
+                    log_send.line(msg);
+                }
                 tx.send(event).ok();
                 ctx.request_repaint();
             };
+            if let Some(p) = &log.path {
+                send(WorkerEvent::EncodeLine(format!(
+                    "logging to {}",
+                    p.display()
+                )));
+            }
             let fail = |why: String, output: &Path| {
+                log.line(&format!("FAILED: {why}"));
                 send(WorkerEvent::EncodeDone(Box::new(EncodeDoneReport {
                     cancelled: false,
                     ok: false,
@@ -1387,10 +1511,22 @@ impl EssenCoderApp {
                     "color flags for the pipe: {shown}"
                 )));
             }
+            // MKV container: the encoder writes a temporary WebM; ffmpeg then
+            // copy-muxes it (plus the source's audio/subtitle tracks) into the
+            // final .mkv. Direct WebM output needs no second step.
+            let mux_target = (settings.container == Container::Mkv).then(|| output.clone());
+            let encode_out = mux_target
+                .as_ref()
+                .map(|final_out| mux_temp_path(final_out))
+                .unwrap_or_else(|| output.clone());
+            if mux_target.is_some() {
+                // An interrupted earlier run may have left this file behind.
+                let _ = std::fs::remove_file(&encode_out);
+            }
             let args = build_encode_args(
                 &settings,
                 &encode_input,
-                &output,
+                &encode_out,
                 sample,
                 color.filter(|c| !c.is_empty()).as_ref(),
             );
@@ -1407,6 +1543,7 @@ impl EssenCoderApp {
                     None => fc,
                 };
                 send(WorkerEvent::EncodeTotalHint(hint));
+                log.line(&format!("progress total hint: {hint} frames (probed {fc})"));
             }
 
             if let Some((_, vpy)) = &pipeline {
@@ -1436,7 +1573,19 @@ impl EssenCoderApp {
                 path_env.push(std::env::var_os("PATH").unwrap_or_default());
                 info_cmd.env("PATH", path_env);
                 match info_cmd.output() {
-                    Ok(out) if out.status.success() => {}
+                    Ok(out) if out.status.success() => {
+                        // Log the clip geometry vspipe actually sees: a
+                        // mismatch with the ffprobe hint explains odd
+                        // progress totals later on.
+                        let info = String::from_utf8_lossy(&out.stdout);
+                        for key in ["Frames:", "Width:", "Height:", "FPS:"] {
+                            if let Some(line) =
+                                info.lines().find(|l| l.trim_start().starts_with(key))
+                            {
+                                log.line(&format!("vspipe --info: {}", line.trim()));
+                            }
+                        }
+                    }
                     Ok(out) => {
                         let err = String::from_utf8_lossy(&out.stderr);
                         let detail = err
@@ -1481,10 +1630,12 @@ impl EssenCoderApp {
                         if let Some(err) = vp.take_stderr() {
                             let tx2 = tx.clone();
                             let ctx2 = ctx.clone();
+                            let log2 = log.clone();
                             std::thread::spawn(move || {
                                 essencoder_core::lineio::for_each_line(err, |line| {
                                     let trimmed = line.trim();
                                     if !trimmed.is_empty() {
+                                        log2.line(&format!("vspipe: {trimmed}"));
                                         tx2.send(WorkerEvent::EncodeLine(format!(
                                             "vspipe: {trimmed}"
                                         )))
@@ -1540,14 +1691,24 @@ impl EssenCoderApp {
             // The parser sees every status line, but the UI only gets an
             // update about once every two seconds to keep redraws cheap.
             let mut last_emit = Instant::now();
+            // Progress lines go to the log file too, throttled so a two-hour
+            // encode does not write hundreds of thousands of them.
+            let mut last_log = Instant::now();
             essencoder_core::lineio::for_each_line(stderr, |line| {
                 if let Some(progress) = parse_progress_line(line) {
+                    if last_log.elapsed().as_secs_f64() >= 30.0 {
+                        log.line(&format!("progress: {}", line.trim()));
+                        last_log = Instant::now();
+                    }
                     if last_emit.elapsed().as_secs_f64() >= 2.0 {
                         send(WorkerEvent::EncodeProgress(progress));
                         last_emit = Instant::now();
                     }
                 } else {
                     let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        log.line(&format!("encoder: {trimmed}"));
+                    }
                     // Status-line artifacts (bare "Encoding" fragments between
                     // updates): never worth showing in the log panel.
                     if !trimmed.is_empty() && !trimmed.starts_with("Encoding") {
@@ -1557,6 +1718,9 @@ impl EssenCoderApp {
             });
             let status = child.wait();
             let cancelled = cancel.load(Ordering::Relaxed);
+            log.line(&format!(
+                "encoder exited: {status:?} (cancel requested: {cancelled})"
+            ));
             // vspipe is usually done; kill it if it lingers on a full pipe
             // (e.g. the encoder stopped early on --frames).
             if let Some(mut vp) = vspipe {
@@ -1565,7 +1729,7 @@ impl EssenCoderApp {
             }
             // The processes are gone once they exited.
             pid_slot.lock().unwrap().clear();
-            let (ok, why) = match status {
+            let (mut ok, mut why) = match status {
                 Ok(status) if status.success() => (true, String::new()),
                 Ok(status) => {
                     let mut why = format!("encoder exited with {status}");
@@ -1578,7 +1742,102 @@ impl EssenCoderApp {
                 }
                 Err(err) => (false, format!("waiting for the encoder: {err}")),
             };
+            // Second step for the MKV container: copy-mux the temporary WebM
+            // together with the source's audio/subtitle streams (nothing is
+            // re-encoded: -c copy). TrueHD, DTS/DTS-HD, E-AC-3 and PGS are
+            // invalid in WebM but fine in Matroska.
+            if let Some(final_out) = &mux_target {
+                if ok && !cancel.load(Ordering::Relaxed) {
+                    let ffmpeg = ffprobe
+                        .as_ref()
+                        .map(|p| p.with_file_name("ffmpeg.exe"))
+                        .or_else(|| {
+                            Some(
+                                essencoder_tools::paths::tools_dir()
+                                    .join("ffmpeg")
+                                    .join("bin")
+                                    .join("ffmpeg.exe"),
+                            )
+                        })
+                        .filter(|p| p.is_file());
+                    match ffmpeg {
+                        None => {
+                            ok = false;
+                            why = "ffmpeg not found for the MKV mux step - set it up on the Tools tab".to_string();
+                        }
+                        Some(exe) => {
+                            let mux_args = build_mux_args(&encode_out, &source, final_out);
+                            send(WorkerEvent::EncodeLine(format!(
+                                "muxing audio/subtitle tracks... ffmpeg {}",
+                                mux_args.join(" ")
+                            )));
+                            match essencoder_runner::StreamedChild::spawn(
+                                Command::new(&exe).args(&mux_args),
+                            ) {
+                                Ok(mut mc) => {
+                                    pid_slot.lock().unwrap().push(mc.pid());
+                                    if let Some(stdout) = mc.take_stdout() {
+                                        std::thread::spawn(move || {
+                                            let mut sink = Vec::new();
+                                            let _ = stdout.take(1024 * 1024).read_to_end(&mut sink);
+                                        });
+                                    }
+                                    if let Some(merr) = mc.take_stderr() {
+                                        let logm = log.clone();
+                                        let txm = tx.clone();
+                                        let ctxm = ctx.clone();
+                                        std::thread::spawn(move || {
+                                            essencoder_core::lineio::for_each_line(merr, |line| {
+                                                let trimmed = line.trim();
+                                                if !trimmed.is_empty() {
+                                                    logm.line(&format!("ffmpeg: {trimmed}"));
+                                                    txm.send(WorkerEvent::EncodeLine(format!(
+                                                        "ffmpeg: {trimmed}"
+                                                    )))
+                                                    .ok();
+                                                    ctxm.request_repaint();
+                                                }
+                                            });
+                                        });
+                                    }
+                                    let mstatus = mc.wait();
+                                    pid_slot.lock().unwrap().clear();
+                                    log.line(&format!("mux exited: {mstatus:?}"));
+                                    match mstatus {
+                                        Ok(s) if s.success() => {
+                                            let _ = std::fs::remove_file(&encode_out);
+                                        }
+                                        Ok(s) => {
+                                            ok = false;
+                                            why = format!("mux failed: ffmpeg exited with {s}");
+                                        }
+                                        Err(err) => {
+                                            ok = false;
+                                            why = format!("mux failed: {err}");
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    ok = false;
+                                    why = format!("could not start ffmpeg for the mux: {err}");
+                                }
+                            }
+                        }
+                    }
+                } else if ok {
+                    // Cancelled right after the encode: drop the temp file too.
+                    let _ = std::fs::remove_file(&encode_out);
+                }
+            }
+            let cancelled = cancelled || cancel.load(Ordering::Relaxed);
             let size_bytes = std::fs::metadata(&output).map(|m| m.len()).unwrap_or(0);
+            log.line(&format!(
+                "FINAL ok={ok} size={size_bytes} bytes secs={}",
+                started.elapsed().as_secs()
+            ));
+            if !why.is_empty() {
+                log.line(&format!("FINAL reason: {why}"));
+            }
             send(WorkerEvent::EncodeDone(Box::new(EncodeDoneReport {
                 cancelled,
                 ok,
@@ -1673,12 +1932,24 @@ mod tests {
     #[test]
     fn output_paths() {
         assert_eq!(
-            default_output(Path::new(r"C:\v\Sample.mkv")),
+            default_output(Path::new(r"C:\v\Sample.mkv"), Container::WebM),
             r"C:\v\Sample.av1.webm"
+        );
+        assert_eq!(
+            default_output(Path::new(r"C:\v\Sample.mkv"), Container::Mkv),
+            r"C:\v\Sample.av1.mkv"
         );
         assert_eq!(
             test_output_for(r"C:\v\Sample.av1.webm"),
             r"C:\v\Sample.av1-test.webm"
+        );
+        assert_eq!(
+            test_output_for(r"C:\v\Sample.av1.mkv"),
+            r"C:\v\Sample.av1-test.mkv"
+        );
+        assert_eq!(
+            mux_temp_path(Path::new(r"C:\v\Sample.av1.mkv")),
+            PathBuf::from(r"C:\v\Sample.av1.mux-temp.webm")
         );
     }
 
