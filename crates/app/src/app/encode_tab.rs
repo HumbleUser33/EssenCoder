@@ -634,23 +634,10 @@ impl EssenCoderApp {
                                     "photon noise (ISO)",
                                 );
                             });
-                        // Honest per-mode help, from the real test encodes
-                        // recorded in docs/film-grain-findings.md.
-                        let hint = match self.encode.settings.grain.mode {
-                            GrainMode::Off => "",
-                            GrainMode::Auto => {
-                                "Encoder measures the grain in the source and recreates it. Our tests: the effect is very subtle - use film grain for predictable results."
-                            }
-                            GrainMode::Manual => {
-                                "Adds synthesized film grain to the image. 2-10 looks natural, 20+ is heavy. Only one grain mode at a time: the encoder disables film grain when photon noise is set."
-                            }
-                            GrainMode::Photon => {
-                                "Synthetic sensor noise built from an ISO value: higher = more grain (800-6400 is a realistic range). Uses the source's transfer characteristics."
-                            }
-                        };
-                        if !hint.is_empty() {
-                            ui.label(egui::RichText::new(hint).weak().small());
-                        }
+                        // The per-mode hint and the Faster warning are drawn
+                        // after the grid (see below): long text inside a grid
+                        // cell stretches the label column and shoves all
+                        // controls aside.
                         ui.end_row();
 
                         match self.encode.settings.grain.mode {
@@ -693,17 +680,6 @@ impl EssenCoderApp {
                                 ui.label("Adaptive block size");
                                 ui.checkbox(&mut self.encode.settings.grain.adaptive, "");
                                 ui.end_row();
-                                // Measured with the bundled v4.3.1-fast: the
-                                // encoder itself warns that film grain at
-                                // speeds over preset 6 (our "Faster") is
-                                // debug-only and compute-heavy.
-                                if self.encode.settings.speed == Speed::Faster {
-                                    ui.colored_label(
-                                        egui::Color32::from_rgb(255, 190, 90),
-                                        "At speed 'Faster' the encoder warns film grain is compute-heavy and untested. Pick 'Fast' or slower.",
-                                    );
-                                    ui.end_row();
-                                }
                             }
                             GrainMode::Photon => {
                                 ui.label("ISO (higher = more grain)");
@@ -730,6 +706,46 @@ impl EssenCoderApp {
                             ui.end_row();
                         }
                     });
+
+                // Honest per-mode help, from the real test encodes recorded
+                // in docs/film-grain-findings.md. Outside the grid on purpose
+                // (a long label in a cell stretches the whole grid), with
+                // Wrap so the text adapts to the window width instead of
+                // being clipped or shifting the controls.
+                let grain_hint = match self.encode.settings.grain.mode {
+                    GrainMode::Off => "",
+                    GrainMode::Auto => {
+                        "Encoder measures the grain in the source and recreates it. Our tests: the effect is very subtle - use film grain for predictable results."
+                    }
+                    GrainMode::Manual => {
+                        "Adds synthesized film grain to the image. 2-10 looks natural, 20+ is heavy. Only one grain mode at a time: the encoder disables film grain when photon noise is set."
+                    }
+                    GrainMode::Photon => {
+                        "Synthetic sensor noise built from an ISO value: higher = more grain (800-6400 is a realistic range). Uses the source's transfer characteristics."
+                    }
+                };
+                if !grain_hint.is_empty() {
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(grain_hint).weak().small())
+                            .wrap_mode(egui::TextWrapMode::Wrap),
+                    );
+                }
+                // Measured with the bundled v4.3.1-fast: the encoder itself
+                // warns that film grain at speeds over preset 6 (our
+                // "Faster") is debug-only and compute-heavy.
+                if self.encode.settings.grain.mode == GrainMode::Manual
+                    && self.encode.settings.speed == Speed::Faster
+                {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(
+                                "At speed 'Faster' the encoder warns film grain is compute-heavy and untested. Pick 'Fast' or slower.",
+                            )
+                            .color(egui::Color32::from_rgb(255, 190, 90)),
+                        )
+                        .wrap_mode(egui::TextWrapMode::Wrap),
+                    );
+                }
 
                 // ---- filters summary (edited in the Filters tab) ---------------
                 ui.separator();
