@@ -2,6 +2,7 @@
 //!
 //! Everything here is offline and unit-testable: no processes, no network.
 
+pub mod boost;
 pub mod encode;
 pub mod filters;
 pub mod job;

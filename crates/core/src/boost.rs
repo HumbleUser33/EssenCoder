@@ -1,0 +1,521 @@
+//! Auto-Boost-Essential quality-consistency pipeline (pure logic).
+//!
+//! The maths follows the upstream script
+//! <https://github.com/nekotrix/auto-boost-algorithm> (MIT): encode a fast
+//! pass, read its keyframes as scene boundaries, score every frame against
+//! the source (XPSNR or SSIMULACRA2), then move each scene's CRF away from
+//! the base value proportionally to how much its 15th-percentile score
+//! deviates from the global average. This module is only the calculation:
+//! the app drives the actual child processes.
+//!
+//! Metric facts verified on the bundled tools (2026-12):
+//! - `vspipe -j props.json script.vpy --` writes one JSON object of frame
+//!   properties per frame; vs-zip exposes `XPSNR_Y/U/V` and `SSIMULACRA2`
+//!   (value `null` where the maths produced infinity).
+//! - `ffprobe -skip_frame nokey -show_entries frame=pts` lists the keyframe
+//!   frame numbers of the fast-pass IVF.
+
+use serde::{Deserialize, Serialize};
+
+use crate::encode::{format_quarter, Speed, Zone};
+
+/// Frames evaluated per metric sample (`clip[::N]`, upstream skips 2 of 3).
+pub const METRIC_SAMPLE_STEP: u64 = 3;
+
+/// Perceptual metric used to score the fast pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum BoostMetric {
+    /// vs-zip `XPSNR` (fast; the upstream default).
+    #[default]
+    Xpsnr,
+    /// vs-zip `SSIMULACRA2` (slower, finer on grainy content).
+    Ssimulacra2,
+}
+
+impl BoostMetric {
+    pub const ALL: [BoostMetric; 2] = [BoostMetric::Xpsnr, BoostMetric::Ssimulacra2];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BoostMetric::Xpsnr => "XPSNR",
+            BoostMetric::Ssimulacra2 => "SSIMULACRA2",
+        }
+    }
+}
+
+/// Auto-Boost options, persisted inside `EncodeSettings`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoBoostSettings {
+    pub enabled: bool,
+    /// Speed of the analysis pass. Upstream only accepts medium/fast/faster;
+    /// slower choices are clamped up.
+    pub fast_speed: Speed,
+    pub metric: BoostMetric,
+    /// Doubles the correction factor (stronger CRF swings).
+    pub aggressive: bool,
+    /// Allows CRF moves of +-10 instead of +-5.
+    pub unshackle: bool,
+}
+
+impl Default for AutoBoostSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            fast_speed: Speed::Faster,
+            metric: BoostMetric::Xpsnr,
+            aggressive: false,
+            unshackle: false,
+        }
+    }
+}
+
+impl AutoBoostSettings {
+    /// The analysis pass never runs slower than medium (upstream rule).
+    pub fn fast_speed_clamped(self) -> Speed {
+        match self.fast_speed {
+            Speed::Slower | Speed::Slow | Speed::Medium => Speed::Medium,
+            Speed::Fast => Speed::Fast,
+            Speed::Faster => Speed::Faster,
+        }
+    }
+}
+
+/// Combines the three XPSNR planes the way upstream does: convert to MSE
+/// (max value 255), weight `(4*Y + U + V) / 6`, back to dB.
+pub fn weighted_xpsnr(y: f64, u: f64, v: f64) -> f64 {
+    let max_sq = 255.0_f64 * 255.0;
+    let mse_y = max_sq / 10f64.powf(y / 10.0);
+    let mse_u = max_sq / 10f64.powf(u / 10.0);
+    let mse_v = max_sq / 10f64.powf(v / 10.0);
+    let weighted = (4.0 * mse_y + mse_u + mse_v) / 6.0;
+    10.0 * (max_sq / weighted).log10()
+}
+
+/// The 15th percentile used by upstream, i.e. Python
+/// `statistics.quantiles(sorted, n=100)[14]` with the default exclusive
+/// method: virtual 1-based position `15 * (len + 1) / 100`, linearly
+/// interpolated, and linearly extrapolated past the first/last point when
+/// the position falls outside the data (this happens for scenes under 7
+/// frames - verified against Python 3.12).
+pub fn exclusive_p15(sorted: &[f64]) -> f64 {
+    match sorted.len() {
+        0 => 0.0,
+        1 => sorted[0],
+        n => {
+            let pos = 15.0 * (n as f64 + 1.0) / 100.0;
+            let n = n as f64;
+            if pos <= 1.0 {
+                sorted[0] + (pos - 1.0) * (sorted[1] - sorted[0])
+            } else if pos >= n {
+                sorted[n as usize - 1]
+                    + (pos - n) * (sorted[n as usize - 1] - sorted[n as usize - 2])
+            } else {
+                let j = pos.floor() as usize; // 1-based slot -> indices j-1, j
+                let frac = pos - j as f64;
+                sorted[j - 1] + frac * (sorted[j] - sorted[j - 1])
+            }
+        }
+    }
+}
+
+/// Upstream aggregation of one scene (or all frames): negative scores are
+/// clamped to 0, then mean and 15th percentile are computed.
+/// Returns `(average, p15)`.
+pub fn aggregate(scores: &[f64]) -> (f64, f64) {
+    if scores.is_empty() {
+        return (0.0, 0.0);
+    }
+    let mut sorted: Vec<f64> = scores
+        .iter()
+        .map(|s| if *s < 0.0 { 0.0 } else { *s })
+        .collect();
+    let average = sorted.iter().sum::<f64>() / sorted.len() as f64;
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    (average, exclusive_p15(&sorted))
+}
+
+/// Final CRF of one scene, following the upstream formula:
+/// `adjustment = ceil((1 - scene_p15 / global_avg) * multiplier * 4) / 4`
+/// (multiplier 20, 40 when aggressive), `new_crf = base - adjustment`,
+/// adjustment clamped to +-5 (or +-10 when unshackled).
+pub fn zone_crf(
+    scene_p15: f64,
+    global_average: f64,
+    base_crf: f64,
+    aggressive: bool,
+    unshackle: bool,
+) -> f64 {
+    if global_average <= 0.0 {
+        return base_crf;
+    }
+    let multiplier = if aggressive { 40.0 } else { 20.0 };
+    let adjustment = ((1.0 - scene_p15 / global_average) * multiplier * 4.0).ceil() / 4.0;
+    let limit = if unshackle { 10.0 } else { 5.0 };
+    if adjustment < -limit {
+        base_crf + limit
+    } else if adjustment > limit {
+        base_crf - limit
+    } else {
+        base_crf - adjustment
+    }
+}
+
+/// Expands per-sample scores back to per-frame (`clip[::step]` was used):
+/// each sample covers `step` frames.
+pub fn samples_to_frames(samples: &[f64], step: u64) -> Vec<f64> {
+    let step = step.max(1) as usize;
+    let mut out = Vec::with_capacity(samples.len() * step);
+    for s in samples {
+        for _ in 0..step {
+            out.push(*s);
+        }
+    }
+    out
+}
+
+/// Generates the zones from the keyframe list and the per-frame scores.
+/// `keyframes` must be sorted and start at 0 (see `parse_keyframe_pts`).
+/// Scenes are half-open `[start, next_start)`; the last one ends at
+/// `nframes`, zone ends are inclusive like `--zones` expects.
+pub fn generate_zones(
+    keyframes: &[u64],
+    nframes: u64,
+    frame_scores: &[f64],
+    base_crf: f64,
+    aggressive: bool,
+    unshackle: bool,
+) -> Vec<Zone> {
+    if keyframes.is_empty() || frame_scores.is_empty() || nframes == 0 {
+        return Vec::new();
+    }
+    let last_frame = nframes as usize;
+    let (global_average, _) = aggregate(&frame_scores[..last_frame.min(frame_scores.len())]);
+    let mut zones = Vec::with_capacity(keyframes.len());
+    for (i, &start) in keyframes.iter().enumerate() {
+        if start >= nframes {
+            break;
+        }
+        let end = if i + 1 < keyframes.len() {
+            keyframes[i + 1].min(nframes).max(start + 1)
+        } else {
+            nframes
+        };
+        let slice = &frame_scores[start as usize..(end as usize).min(frame_scores.len())];
+        if slice.is_empty() {
+            continue;
+        }
+        let (_, p15) = aggregate(slice);
+        let quality = zone_crf(p15, global_average, base_crf, aggressive, unshackle);
+        zones.push(Zone {
+            start,
+            end: end - 1,
+            quality: (quality * 4.0).round() / 4.0,
+        });
+    }
+    zones
+}
+
+/// Parses `ffprobe -skip_frame nokey -show_entries frame=pts -of csv=p=0`
+/// output into frame indices: unique, sorted, always starting at 0.
+pub fn parse_keyframe_pts(text: &str) -> Vec<u64> {
+    let mut frames: Vec<u64> = Vec::new();
+    for line in text.lines() {
+        if let Some(n) = line
+            .trim()
+            .split(',')
+            .next()
+            .and_then(|w| w.trim().parse::<i64>().ok())
+        {
+            if n >= 0 {
+                let n = n as u64;
+                if frames.last() != Some(&n) {
+                    frames.push(n);
+                }
+            }
+        }
+    }
+    frames.sort_unstable();
+    frames.dedup();
+    if frames.first() != Some(&0) {
+        frames.insert(0, 0);
+    }
+    frames
+}
+
+/// Parses one stderr line of `vspipe -p` ("Frame: 12/168") for the metrics
+/// progress bar.
+pub fn parse_vspipe_progress(line: &str) -> Option<(u64, u64)> {
+    let rest = line.trim().strip_prefix("Frame:")?;
+    let (done, total) = rest.trim().split_once('/')?;
+    let done = done.trim().parse().ok()?;
+    let total = total.trim().parse().ok()?;
+    Some((done, total))
+}
+
+/// Extracts per-frame metric scores from the JSON written by `vspipe -j`.
+/// Infinity arrives as `null` and becomes 100.0, exactly like upstream maps
+/// an "inf" XPSNR property.
+pub fn scores_from_props_json(json_text: &str, metric: BoostMetric) -> Result<Vec<f64>, String> {
+    let frames: Vec<serde_json::Value> =
+        serde_json::from_str(json_text).map_err(|e| format!("metric json: {e}"))?;
+    let mut scores = Vec::with_capacity(frames.len());
+    for (i, frame) in frames.iter().enumerate() {
+        let number = |key: &str| -> Result<f64, String> {
+            match frame.get(key) {
+                Some(serde_json::Value::Number(n)) => n
+                    .as_f64()
+                    .ok_or_else(|| format!("frame {i}: {key} is not a float")),
+                Some(serde_json::Value::Null) => Ok(100.0),
+                _ => Err(format!("frame {i}: missing {key}")),
+            }
+        };
+        match metric {
+            BoostMetric::Xpsnr => {
+                let y = number("XPSNR_Y")?;
+                let u = number("XPSNR_U")?;
+                let v = number("XPSNR_V")?;
+                scores.push(weighted_xpsnr(y, u, v));
+            }
+            BoostMetric::Ssimulacra2 => scores.push(number("SSIMULACRA2")?),
+        }
+    }
+    Ok(scores)
+}
+
+/// What stages of the pipeline are complete, so an interrupted job can
+/// resume. Persisted as JSON next to the fast pass.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct BoostState {
+    /// Highest finished stage: 1 = fast pass, 2 = metrics, 3 = zones.
+    pub stage: u32,
+    /// Frames in the fast pass (metrics must line up).
+    pub nframes: u64,
+    /// Generated zones (stage 3+).
+    pub zones: Vec<Zone>,
+}
+
+impl BoostState {
+    pub fn to_json(&self) -> String {
+        serde_json::to_string_pretty(self).unwrap_or_default()
+    }
+
+    pub fn from_json(text: &str) -> Option<Self> {
+        serde_json::from_str(text).ok()
+    }
+}
+
+/// Human-readable zone summary for the log (e.g. CRF range).
+pub fn zones_summary(zones: &[Zone]) -> String {
+    let Some(first) = zones.first() else {
+        return "no zones".to_string();
+    };
+    let mut lo = first.quality;
+    let mut hi = first.quality;
+    for z in zones {
+        lo = lo.min(z.quality);
+        hi = hi.max(z.quality);
+    }
+    format!(
+        "{} zones, CRF {} to {}",
+        zones.len(),
+        format_quarter(lo),
+        format_quarter(hi)
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn zone_quality(zones: &[Zone]) -> Vec<f64> {
+        zones.iter().map(|z| z.quality).collect()
+    }
+
+    #[test]
+    fn p15_matches_python_statistics_quantiles() {
+        // Reference values computed with Python 3.12
+        // `statistics.quantiles(sorted, n=100)[14]`.
+        assert_eq!(exclusive_p15(&[]), 0.0);
+        assert_eq!(exclusive_p15(&[5.0]), 5.0);
+        approx(
+            exclusive_p15(&[1.0, 2.0, 3.0, 4.0]),
+            0.75,
+            "four points extrapolate below 1",
+        );
+        approx(
+            exclusive_p15(&[10.0, 20.0]),
+            4.5,
+            "extrapolation past first gap",
+        );
+        approx(
+            exclusive_p15(&(10..=29).step_by(2).map(|v| v as f64).collect::<Vec<f64>>()),
+            11.3,
+            "ten points",
+        );
+        let mut data = vec![
+            3.2, 8.1, 4.4, 9.9, 1.1, 7.7, 2.2, 6.6, 5.5, 0.0, 8.8, 3.3, 9.0, 2.5, 7.0, 4.0, 6.0,
+            1.5, 8.0, 5.0, 2.0, 9.5, 3.0, 6.5, 0.5, 7.5, 4.5, 8.5, 1.0, 5.8, 2.8, 9.2,
+        ];
+        data.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        approx(exclusive_p15(&data), 1.48, "32 points");
+    }
+
+    #[test]
+    fn aggregate_clamps_negative_scores() {
+        let (avg, p15) = aggregate(&[-5.0, -1.0, 0.0, 10.0]);
+        approx(avg, 2.5, "negatives count as zero");
+        assert!(p15 >= 0.0);
+    }
+
+    #[test]
+    fn weighted_xpsnr_matches_documented_formula() {
+        // Identical planes: weighting is neutral.
+        let w = weighted_xpsnr(30.0, 30.0, 30.0);
+        approx(w, 30.0, "equal planes");
+        // Hand computation: mse = 255^2/10^(s/10), weighted = (4Y+U+V)/6,
+        // back to dB. For (20, 10, 30): mse = 650.25 / 6502.5 / 65.025,
+        // weighted = 1528.0875, score = 10*log10(65025/1528.0875).
+        let w = weighted_xpsnr(20.0, 10.0, 30.0);
+        approx(w, 16.289321377282636, "formula");
+    }
+
+    #[test]
+    fn zone_crf_moves_and_clamps() {
+        // Scene scoring below average -> lower CRF (more bits).
+        let crf = zone_crf(20.0, 25.0, 30.0, false, false);
+        approx(crf, 26.0, "1 - 20/25 = 0.2 -> 4 quarters down");
+        // Better than average -> higher CRF (fewer bits). 33.75 instead of
+        // 34 because 1 - 30/25 is 0.19999... in IEEE-754, so ceil lands one
+        // quarter short: the upstream Python has the same float behaviour.
+        let crf = zone_crf(30.0, 25.0, 30.0, false, false);
+        approx(crf, 33.75, "0.2 above -> ~4 quarters up");
+        // Clamp at +-5 (normal) and +-10 (unshackled).
+        approx(zone_crf(0.0, 25.0, 30.0, false, false), 25.0, "clamped -5");
+        approx(zone_crf(50.0, 25.0, 30.0, false, false), 35.0, "clamped +5");
+        approx(
+            zone_crf(0.0, 25.0, 30.0, true, true),
+            20.0,
+            "aggressive unshackled -10",
+        );
+        // Adjustment is quantized to quarters: ceil(0.04 * 20 * 4) / 4 = 1.
+        approx(
+            zone_crf(24.0, 25.0, 30.0, false, false),
+            29.0,
+            "quarter quantization",
+        );
+    }
+
+    #[test]
+    fn generate_zones_slices_scenes() {
+        // 3 scenes: [0..100), [100..200), [200..250). Scene 2 scores much
+        // worse than the average -> gets a lower CRF.
+        let mut scores = vec![30.0; 250];
+        for s in &mut scores[100..200] {
+            *s = 10.0;
+        }
+        let zones = generate_zones(&[0, 100, 200], 250, &scores, 30.0, false, false);
+        assert_eq!(zones.len(), 3);
+        assert_eq!(zones[0].start, 0);
+        assert_eq!(zones[0].end, 99);
+        assert_eq!(zones[1].start, 100);
+        assert_eq!(
+            zones[2].end, 249,
+            "last zone is inclusive to the last frame"
+        );
+        assert!(zones[1].quality < 30.0, "hard scene gets more bits");
+        assert!(zones[0].quality > 30.0, "easy scene saves bits");
+        assert_eq!(zone_quality(&zones)[2], zone_quality(&zones)[0]);
+    }
+
+    #[test]
+    fn generate_zones_handles_edge_cases() {
+        assert!(generate_zones(&[], 100, &[1.0; 100], 30.0, false, false).is_empty());
+        assert!(generate_zones(&[0], 0, &[1.0], 30.0, false, false).is_empty());
+        // Keyframes past the frame count are ignored; a short score list is
+        // not indexed out of bounds.
+        let zones = generate_zones(&[0, 50, 400], 100, &[20.0; 60], 30.0, false, false);
+        assert_eq!(zones.len(), 2);
+        assert_eq!(zones[1].end, 99);
+    }
+
+    #[test]
+    fn keyframe_parsing_is_sane() {
+        assert_eq!(parse_keyframe_pts("0\n72\n120\n"), vec![0, 72, 120]);
+        // Missing leading 0 is repaired, junk and duplicates dropped.
+        assert_eq!(parse_keyframe_pts("72\n72\nabc\n120\n"), vec![0, 72, 120]);
+        assert_eq!(parse_keyframe_pts(""), vec![0]);
+    }
+
+    #[test]
+    fn vspipe_progress_lines_parse() {
+        assert_eq!(parse_vspipe_progress("Frame: 12/168"), Some((12, 168)));
+        assert_eq!(parse_vspipe_progress("  Frame: 3/3  "), Some((3, 3)));
+        assert_eq!(parse_vspipe_progress("Output 30 frames"), None);
+    }
+
+    #[test]
+    fn scores_from_props_maps_inf_to_100() {
+        let json = r#"[
+            {"XPSNR_Y": null, "XPSNR_U": null, "XPSNR_V": null},
+            {"XPSNR_Y": 30.0, "XPSNR_U": 30.0, "XPSNR_V": 30.0}
+        ]"#;
+        let scores = scores_from_props_json(json, BoostMetric::Xpsnr).unwrap();
+        approx(scores[0], 100.0, "null -> 100");
+        approx(scores[1], 30.0, "equal planes stay 30");
+
+        let json = r#"[{"SSIMULACRA2": 88.5}, {"SSIMULACRA2": null}]"#;
+        let scores = scores_from_props_json(json, BoostMetric::Ssimulacra2).unwrap();
+        approx(scores[0], 88.5, "plain score");
+        approx(scores[1], 100.0, "null -> 100");
+
+        assert!(scores_from_props_json(r#"[{"XPSNR_Y": 1.0}]"#, BoostMetric::Xpsnr).is_err());
+    }
+
+    #[test]
+    fn samples_expand_to_frames() {
+        assert_eq!(
+            samples_to_frames(&[1.0, 2.0], 3),
+            vec![1.0, 1.0, 1.0, 2.0, 2.0, 2.0]
+        );
+        assert_eq!(samples_to_frames(&[1.0], 0), vec![1.0]);
+    }
+
+    #[test]
+    fn state_round_trips() {
+        let state = BoostState {
+            stage: 3,
+            nframes: 491,
+            zones: vec![Zone {
+                start: 0,
+                end: 99,
+                quality: 28.25,
+            }],
+        };
+        assert_eq!(BoostState::from_json(&state.to_json()), Some(state));
+        assert_eq!(BoostState::from_json("not json"), None);
+    }
+
+    #[test]
+    fn fast_speed_is_clamped_to_medium_at_least() {
+        assert_eq!(
+            AutoBoostSettings::default().fast_speed_clamped(),
+            Speed::Faster
+        );
+        assert_eq!(
+            AutoBoostSettings {
+                fast_speed: Speed::Slower,
+                ..Default::default()
+            }
+            .fast_speed_clamped(),
+            Speed::Medium
+        );
+    }
+
+    fn approx(value: f64, expected: f64, msg: &str) {
+        assert!(
+            (value - expected).abs() < 1e-6,
+            "{msg}: {value} != {expected}"
+        );
+    }
+}

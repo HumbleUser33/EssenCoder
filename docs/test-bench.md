@@ -46,6 +46,30 @@ check); the script exit code is the number of failures. The bench outputs
 (`*.bench.mkv`, logs, screenshots) are throwaway - delete the folder
 contents freely.
 
+## Auto-Boost test
+
+`scripts/test-boost.ps1` checks the Auto-Boost-Essential pipeline on its
+own (it is quick - a couple of minutes - and does not touch the big
+samples):
+
+```powershell
+.\scripts\test-boost.ps1          # run, then delete the throwaway files
+.\scripts\test-boost.ps1 -Keep    # keep Test-samples\bench\boost-test\
+```
+
+It generates a tiny two-scene source (ffmpeg `lavfi`), then runs a headless
+job with `"boost": { "enabled": true, ... }` and checks each stage from the
+log: the fast pass runs, the vs-zip metric scores the frames, the CRF zones
+are generated, and the final pass receives `--zones`. It then deletes only
+the final output and re-runs to prove the analysis stages are **resumed**
+(fast pass and metrics are skipped, the zone stage runs directly). Finally
+it runs the same source with boost disabled and checks no `.abtemp` folder
+is created. Report: `Test-samples\bench\boost-report.md`.
+
+Auto-Boost needs VapourSynth **with the vs-zip plugin** -
+`scripts\install-vapoursynth.ps1` now installs it automatically
+(`plugins\vszip\`).
+
 ## Headless mode
 
 `EssenCoder.exe --headless <jobs.json>` runs the first queued job of a

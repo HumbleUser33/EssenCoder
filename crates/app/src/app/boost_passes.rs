@@ -1,0 +1,407 @@
+//! Auto-Boost pipeline stages for the encode worker: fast pass, metrics
+//! pass and zone generation, driving the actual child processes. All the
+//! maths lives in `essencoder_core::boost`; this file is the I/O edge.
+//!
+//! Stage files live in a `<output-stem>.abtemp` folder next to the output:
+//! `fastpass.ivf`, `metrics.vpy`, `props.json`, `boost-state.json`. An
+//! interrupted run keeps them, the next run of the same job resumes where
+//! it stopped (upstream `--resume` behaviour).
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use essencoder_core::boost::{
+    aggregate, generate_zones, parse_keyframe_pts, parse_vspipe_progress, samples_to_frames,
+    scores_from_props_json, zones_summary, BoostState, METRIC_SAMPLE_STEP,
+};
+use essencoder_core::encode::{build_encode_args, ColorMeta, EncodeSettings, HdrMeta, Zone};
+use essencoder_core::filters::render_boost_vpy;
+use essencoder_core::progress::parse_progress_line;
+
+use super::encode_tab::vapoursynth_paths;
+use super::WorkerEvent;
+
+/// The per-job Auto-Boost temp folder (kept next to the output so the whole
+/// set travels with the job and shows up where a user would look).
+pub fn temp_dir_for(output: &Path) -> PathBuf {
+    let stem = output
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "encode".to_string());
+    output
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(format!("{stem}.abtemp"))
+}
+
+/// The pieces the stages need; mirrors the encode worker's locals.
+pub struct BoostContext<'a> {
+    pub encoder: &'a Path,
+    pub ffprobe: Option<&'a Path>,
+    /// The encode `.vpy` when filters are active (the fast pass must score
+    /// exactly what the final pass will encode).
+    pub encode_vpy: Option<&'a Path>,
+    pub source: &'a Path,
+    pub output: &'a Path,
+    pub settings: &'a EncodeSettings,
+    pub dims: (u32, u32),
+    pub color: Option<&'a ColorMeta>,
+    pub hdr: Option<&'a HdrMeta>,
+    pub cancel: &'a AtomicBool,
+    pub pids: &'a Mutex<Vec<u32>>,
+    pub send: Arc<dyn Fn(WorkerEvent) + Send + Sync>,
+}
+
+fn probe(run: &mut Command, what: &str) -> Result<String, String> {
+    essencoder_runner::run_capture(run)
+        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+        .map_err(|err| format!("ffprobe {what}: {err}"))
+}
+
+fn probe_frame_count(ffprobe: &Path, ivf: &Path) -> Result<u64, String> {
+    let out = probe(
+        Command::new(ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=nb_frames",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(ivf),
+        "frame count",
+    )?;
+    out.trim()
+        .parse()
+        .map_err(|_| format!("ffprobe reported no frame count for {}", ivf.display()))
+}
+
+fn probe_keyframes(ffprobe: &Path, ivf: &Path) -> Result<Vec<u64>, String> {
+    let out = probe(
+        Command::new(ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-skip_frame",
+                "nokey",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "frame=pts",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(ivf),
+        "keyframe scan",
+    )?;
+    let frames = parse_keyframe_pts(&out);
+    if frames.is_empty() {
+        return Err("the fast pass has no keyframes?".to_string());
+    }
+    Ok(frames)
+}
+
+fn load_state(dir: &Path) -> BoostState {
+    std::fs::read_to_string(dir.join("boost-state.json"))
+        .ok()
+        .and_then(|t| BoostState::from_json(&t))
+        .unwrap_or_default()
+}
+
+fn save_state(dir: &Path, state: &BoostState) -> Result<(), String> {
+    std::fs::write(dir.join("boost-state.json"), state.to_json())
+        .map_err(|e| format!("writing boost-state.json: {e}"))
+}
+
+/// vspipe needs python312.dll from the VapourSynth root.
+fn vspipe_command(exe: &Path, vs_root: &Path) -> Command {
+    let mut cmd = Command::new(exe);
+    let mut path_env = std::ffi::OsString::from(vs_root);
+    path_env.push(";");
+    path_env.push(std::env::var_os("PATH").unwrap_or_default());
+    cmd.env("PATH", path_env);
+    cmd
+}
+
+/// Stage 1: encode the whole (filtered) source quickly to an IVF.
+fn run_fast_pass(ctx: &BoostContext, fastpass: &Path) -> Result<(), String> {
+    let boost = ctx.settings.boost;
+    let mut fast_settings = ctx.settings.clone();
+    fast_settings.speed = boost.fast_speed_clamped();
+    fast_settings.zones.clear();
+    fast_settings.two_pass = false;
+    // Synthetic grain would only confuse the metric: the analysis pass
+    // must show how the encoder handles the (filtered) source itself.
+    fast_settings.grain = Default::default();
+
+    // Same feed as the final pass: vspipe pipe when filters run, the
+    // source file itself otherwise.
+    let mut vspipe: Option<essencoder_runner::StreamedChild> = None;
+    let mut encoder_stdin: Option<std::process::ChildStdout> = None;
+    let input: PathBuf = if let Some(vpy) = ctx.encode_vpy {
+        let (exe, vs_root) = vapoursynth_paths().ok_or(FASTPASS_NO_VS_MSG)?;
+        let mut vs_cmd = vspipe_command(&exe, &vs_root);
+        vs_cmd.args(["-c", "y4m"]);
+        vs_cmd.arg(vpy);
+        vs_cmd.arg("-");
+        let mut vp = essencoder_runner::StreamedChild::spawn(&mut vs_cmd)
+            .map_err(|e| format!("could not start vspipe for the fast pass: {e}"))?;
+        ctx.pids.lock().unwrap().push(vp.pid());
+        if let Some(err) = vp.take_stderr() {
+            let send = Arc::clone(&ctx.send);
+            std::thread::spawn(move || {
+                essencoder_core::lineio::for_each_line(err, |line| {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        send(WorkerEvent::EncodeLine(format!("vspipe: {trimmed}")));
+                    }
+                });
+            });
+        }
+        encoder_stdin = vp.take_stdout();
+        vspipe = Some(vp);
+        PathBuf::from("-")
+    } else {
+        ctx.source.to_path_buf()
+    };
+
+    let args = build_encode_args(
+        &fast_settings,
+        &input,
+        fastpass,
+        None,
+        ctx.color.filter(|c| !c.is_empty()),
+        ctx.hdr.filter(|h| !h.is_empty()),
+        None, // the analysis pass needs no HDR metadata
+    );
+    (ctx.send)(WorkerEvent::EncodeLine(args.join(" ")));
+    let mut child = match essencoder_runner::StreamedChild::spawn_with_stdin(
+        Command::new(ctx.encoder).args(&args),
+        encoder_stdin,
+    ) {
+        Ok(child) => child,
+        Err(err) => {
+            if let Some(mut vp) = vspipe {
+                let _ = vp.kill();
+                let _ = vp.wait();
+            }
+            return Err(format!("could not start the encoder: {err}"));
+        }
+    };
+    ctx.pids.lock().unwrap().push(child.pid());
+
+    if let Some(stdout) = child.take_stdout() {
+        std::thread::spawn(move || {
+            let mut sink = Vec::new();
+            use std::io::Read;
+            let _ = stdout.take(64 * 1024 * 1024).read_to_end(&mut sink);
+        });
+    }
+    let Some(stderr) = child.take_stderr() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        if let Some(mut vp) = vspipe {
+            let _ = vp.kill();
+            let _ = vp.wait();
+        }
+        return Err("fast-pass encoder has no stderr?".to_string());
+    };
+    let mut last_emit = Instant::now();
+    essencoder_core::lineio::for_each_line(stderr, |line| {
+        if let Some(progress) = parse_progress_line(line) {
+            if last_emit.elapsed().as_secs_f64() >= 2.0 {
+                (ctx.send)(WorkerEvent::EncodeProgress(progress));
+                last_emit = Instant::now();
+            }
+        } else {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with("Encoding") {
+                (ctx.send)(WorkerEvent::EncodeLine(format!("fast pass: {trimmed}")));
+            }
+        }
+    });
+    let status = child.wait();
+    if let Some(mut vp) = vspipe {
+        let _ = vp.kill();
+        let _ = vp.wait();
+    }
+    ctx.pids.lock().unwrap().clear();
+    if ctx.cancel.load(Ordering::Relaxed) {
+        return Err(CANCELLED.to_string());
+    }
+    match status {
+        Ok(s) if s.success() => Ok(()),
+        Ok(s) => Err(format!("fast pass encoder exited with {s}")),
+        Err(err) => Err(format!("waiting for the fast pass: {err}")),
+    }
+}
+
+/// Stage 2: score every `METRIC_SAMPLE_STEP`-th frame with vs-zip through
+/// vspipe; the per-frame properties land in `props.json` (`vspipe -j`).
+/// `vpy` is the generated metrics script.
+fn run_metrics(ctx: &BoostContext, vpy: &Path, props: &Path) -> Result<(), String> {
+    let (exe, vs_root) = vapoursynth_paths().ok_or(METRICS_NO_VS_MSG)?;
+    let mut cmd = vspipe_command(&exe, &vs_root);
+    cmd.args(["-j"]);
+    cmd.arg(props);
+    cmd.arg("-p");
+    cmd.arg(vpy);
+    cmd.arg("--");
+    let mut child = essencoder_runner::StreamedChild::spawn(&mut cmd)
+        .map_err(|e| format!("could not start vspipe for the metrics pass: {e}"))?;
+    ctx.pids.lock().unwrap().push(child.pid());
+    let Some(stderr) = child.take_stderr() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("vspipe has no stderr?".to_string());
+    };
+    let mut last_emit = Instant::now();
+    essencoder_core::lineio::for_each_line(stderr, |line| {
+        if let Some((done, total)) = parse_vspipe_progress(line) {
+            if last_emit.elapsed().as_secs_f64() >= 1.0 {
+                (ctx.send)(WorkerEvent::EncodeProgress(
+                    essencoder_core::progress::EncodeProgress {
+                        frames_done: done,
+                        frames_total: total,
+                        fps: 0.0,
+                        kbps: 0.0,
+                        size_mb: 0.0,
+                    },
+                ));
+                last_emit = Instant::now();
+            }
+        } else {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with("Frame:") {
+                (ctx.send)(WorkerEvent::EncodeLine(format!("vspipe: {trimmed}")));
+            }
+        }
+    });
+    let status = child.wait();
+    ctx.pids.lock().unwrap().clear();
+    if ctx.cancel.load(Ordering::Relaxed) {
+        return Err(CANCELLED.to_string());
+    }
+    match status {
+        Ok(s) if s.success() => Ok(()),
+        Ok(s) => Err(format!(
+            "metrics pass exited with {s} - is the vs-zip plugin installed? \
+             (scripts\\install-vapoursynth.ps1)"
+        )),
+        Err(err) => Err(format!("waiting for the metrics pass: {err}")),
+    }
+}
+
+/// Run the stages that are not complete yet and return the zones for the
+/// final pass. Errors carry `CANCELLED` when the user hit Cancel.
+pub fn run_stages(ctx: &BoostContext) -> Result<Vec<Zone>, String> {
+    let boost = ctx.settings.boost;
+    let dir = temp_dir_for(ctx.output);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+    let fastpass = dir.join("fastpass.ivf");
+    let props = dir.join("props.json");
+    let mut state = load_state(&dir);
+    // Resuming stage 2/3 needs the fast pass file; a missing or empty one
+    // (cancelled before it finished) restarts the pipeline.
+    if state.stage >= 1 && fastpass.metadata().map(|m| m.len()).unwrap_or(0) == 0 {
+        state = BoostState::default();
+    }
+
+    if state.stage < 1 {
+        let _ = std::fs::remove_file(&fastpass);
+        (ctx.send)(WorkerEvent::EncodeLine(format!(
+            "Auto-Boost 1/4: fast pass ({} - analysis only, expect fast)",
+            boost.fast_speed_clamped().as_str()
+        )));
+        run_fast_pass(ctx, &fastpass)?;
+        let ffprobe = ctx
+            .ffprobe
+            .ok_or("ffprobe is needed for the Auto-Boost stages")?;
+        let nframes = probe_frame_count(ffprobe, &fastpass)?;
+        state.nframes = nframes;
+        state.stage = 1;
+        save_state(&dir, &state)?;
+        (ctx.send)(WorkerEvent::EncodeLine(format!(
+            "Auto-Boost: fast pass finished ({nframes} frames)"
+        )));
+    }
+
+    if state.stage < 2 {
+        let vpy = dir.join("metrics.vpy");
+        let script = render_boost_vpy(
+            ctx.source,
+            &fastpass,
+            &ctx.settings.filters,
+            ctx.dims.0,
+            ctx.dims.1,
+            boost.metric,
+            METRIC_SAMPLE_STEP,
+        );
+        std::fs::write(&vpy, &script).map_err(|e| format!("writing metrics.vpy: {e}"))?;
+        (ctx.send)(WorkerEvent::EncodeLine(format!(
+            "Auto-Boost 2/4: scoring with {} (every {METRIC_SAMPLE_STEP}rd frame)",
+            boost.metric.as_str()
+        )));
+        run_metrics(ctx, &vpy, &props)?;
+        if std::fs::metadata(&props).map(|m| m.len()).unwrap_or(0) == 0 {
+            return Err("the metrics pass produced no scores (empty props.json)".to_string());
+        }
+        state.stage = 2;
+        save_state(&dir, &state)?;
+    }
+
+    let ffprobe = ctx
+        .ffprobe
+        .ok_or("ffprobe is needed for the Auto-Boost stages")?;
+    (ctx.send)(WorkerEvent::EncodeLine(
+        "Auto-Boost 3/4: generating CRF zones".to_string(),
+    ));
+    let keyframes = probe_keyframes(ffprobe, &fastpass)?;
+    let props_text = std::fs::read_to_string(&props)
+        .map_err(|e| format!("reading props.json: {e} (re-run the job to redo the metrics)"))?;
+    let samples = scores_from_props_json(&props_text, boost.metric)?;
+    if samples.is_empty() {
+        return Err("the metrics file has no scores".to_string());
+    }
+    let frame_scores = samples_to_frames(&samples, METRIC_SAMPLE_STEP);
+    let nframes = if state.nframes > 0 {
+        state.nframes
+    } else {
+        frame_scores.len() as u64
+    };
+    let zones = generate_zones(
+        &keyframes,
+        nframes,
+        &frame_scores,
+        ctx.settings.crf,
+        boost.aggressive,
+        boost.unshackle,
+    );
+    if zones.is_empty() {
+        return Err("zone generation produced no zones".to_string());
+    }
+    let (global_avg, _) = aggregate(&frame_scores[..(nframes as usize).min(frame_scores.len())]);
+    (ctx.send)(WorkerEvent::EncodeLine(format!(
+        "Auto-Boost: {} scenes, {} ({global_avg:.2} mean score)",
+        keyframes.len(),
+        zones_summary(&zones)
+    )));
+    state.zones.clone_from(&zones);
+    state.stage = 3;
+    save_state(&dir, &state)?;
+    Ok(zones)
+}
+
+/// Error string returned when the user pressed Cancel (the worker checks it
+/// to report "cancelled" instead of "failed").
+pub const CANCELLED: &str = "__cancelled__";
+const FASTPASS_NO_VS_MSG: &str =
+    "Auto-Boost with filters needs VapourSynth - run scripts\\install-vapoursynth.ps1";
+const METRICS_NO_VS_MSG: &str =
+    "Auto-Boost needs VapourSynth with the vs-zip plugin - run scripts\\install-vapoursynth.ps1";

@@ -28,13 +28,13 @@ A light, fast, portable Windows application in Rust with a simple GUI that:
 
 ## Roadmap
 
-0. Cargo workspace, CI-less local checks, empty egui window, tools-check screen (finds and versions SvtAv1EncApp, ffmpeg, mkvmerge).
-1. Single-file encode with SVT-AV1-Essential: presets (`--speed`, `--quality`), progress bar, cancel, log.
-2. Job model (JSON, `schema_version`), queue screen, MKV mux with audio and subtitles.
-3. VapourSynth filters: `.vpy` generation, vspipe to encoder piping, filter profiles.
-4. Auto-Boost pipeline: fast pass, metrics (external tools), zone generation in Rust, final pass, resume.
-5. Grain UI (photon noise / film grain) based on findings from real test encodes.
-6. Portable packaging script and release zip.
+0. ✅ Cargo workspace, CI-less local checks, empty egui window, tools-check screen (finds and versions SvtAv1EncApp, ffmpeg, mkvmerge).
+1. ✅ Single-file encode with SVT-AV1-Essential: presets (`--speed`, `--quality`), progress bar, cancel, log.
+2. ✅ Job model (JSON, `schema_version`), queue screen, MKV mux with audio and subtitles.
+3. ✅ VapourSynth filters: `.vpy` generation, vspipe to encoder piping, filter profiles.
+4. ✅ Auto-Boost pipeline: fast pass, metrics (vs-zip), zone generation in Rust, final pass, resume. See `crates/core/src/boost.rs` and `scripts/test-boost.ps1`.
+5. ✅ Grain UI (photon noise / film grain) based on findings from real test encodes.
+6. Portable packaging script and release zip (still to do).
 
 ## Environment
 

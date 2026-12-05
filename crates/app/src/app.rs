@@ -1,5 +1,6 @@
 //! Application state, worker-thread plumbing and the tab bar.
 
+mod boost_passes;
 mod encode_tab;
 mod queue_tab;
 mod tools_tab;

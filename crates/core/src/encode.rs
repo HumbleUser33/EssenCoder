@@ -209,6 +209,8 @@ pub struct EncodeSettings {
     pub grain: GrainSettings,
     /// VapourSynth filter pipeline (Phase 2): denoise + resize + order.
     pub filters: FilterSettings,
+    /// Auto-Boost-Essential quality consistency (Phase 4).
+    pub boost: crate::boost::AutoBoostSettings,
 }
 
 /// `--skip` / `--frames` for a short test encode of part of the source.
@@ -632,6 +634,7 @@ mod tests {
             zones: Vec::new(),
             grain: GrainSettings::default(),
             filters: Default::default(),
+            boost: Default::default(),
         }
     }
 

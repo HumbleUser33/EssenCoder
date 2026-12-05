@@ -3,11 +3,12 @@
 # Builds a fully portable VapourSynth inside the tools folder:
 #   python embed 3.12  +  VapourSynth R82 wheel  +  LSMASHSource (lsmas)
 #   +  FFT3dNeoCL (GPU denoiser, from the GitHub release or the app updater)
+#   +  vs-zip (SSIMULACRA2 / XPSNR metrics for Auto-Boost)
 #
 # Layout (verified working, do not change without re-testing):
 #   tools\vapoursynth\python312.exe / python312.dll / python312._pth
 #   tools\vapoursynth\lib\site-packages\vapoursynth\        (vspipe.exe + package)
-#   tools\vapoursynth\lib\site-packages\vapoursynth\plugins\ (LSMASHSource.dll, fft3dneocl.dll)
+#   tools\vapoursynth\lib\site-packages\vapoursynth\plugins\ (LSMASHSource.dll, fft3dneocl.dll, vszip\)
 #
 # Usage:  powershell -ExecutionPolicy Bypass -File scripts\install-vapoursynth.ps1
 #         -Root <dir>   install somewhere else (default: ..\target\debug\tools\vapoursynth)
@@ -41,21 +42,33 @@ function Get-Zip([string]$url, [string]$dest) {
     return $dest
 }
 
+# PS 5.1's Expand-Archive sometimes hits a broken .NET overload
+# ("ExtractToDirectory and 3 arguments"); delete the destination first and
+# use the 2-argument zip API directly instead.
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+function Expand-Zip([string]$zipPath, [string]$dest) {
+    if (Test-Path $dest) { Remove-Item $dest -Recurse -Force }
+    New-Item -ItemType Directory -Force -Path $dest | Out-Null
+    [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $dest)
+}
+
 # ---- Python embeddable ------------------------------------------------------
 $pyZip = Get-Zip $pythonUrl (Join-Path $tmp "python-embed.zip")
-Expand-Archive $pyZip -DestinationPath $Root -Force
+$pyDir = Join-Path $tmp "py-extract"
+Expand-Zip $pyZip $pyDir
+Copy-Item "$pyDir\*" $Root -Recurse -Force
 # ._pth makes the interpreter see site-packages (and its _importlib shim).
 Set-Content -Path (Join-Path $Root "python312._pth") -Value "python312.zip`n.`nlib\site-packages`nimport site" -NoNewline
 
 # ---- VapourSynth (wheel inside the portable zip) -----------------------------
 $vsZip  = Get-Zip $vsUrl (Join-Path $tmp "vs-portable.zip")
 $vsDir  = Join-Path $tmp "vs-extract"
-Expand-Archive $vsZip -DestinationPath $vsDir -Force
+Expand-Zip $vsZip $vsDir
 $wheel  = Get-ChildItem $vsDir -Recurse -Filter "vapoursynth-*.whl" | Select-Object -First 1
 if (-not $wheel) { throw "vapoursynth wheel not found inside the portable zip" }
 Copy-Item $wheel.FullName (Join-Path $tmp "vs-wheel.zip") -Force
 $whlDir = Join-Path $tmp "vs-wheel"
-Expand-Archive (Join-Path $tmp "vs-wheel.zip") -DestinationPath $whlDir -Force
+Expand-Zip (Join-Path $tmp "vs-wheel.zip") $whlDir
 $pkgSrc = Join-Path $whlDir "vapoursynth"
 if (-not (Test-Path $pkgSrc)) { throw "vapoursynth package missing from the wheel" }
 $pkgDst = Join-Path $Root "lib\site-packages\vapoursynth"
@@ -70,7 +83,7 @@ if (-not $lsmasAsset) { throw "no win_amd64 wheel published for vapoursynth-lsma
 Write-Host "lsmas $($lsmasAsset.filename)"
 Copy-Item (Get-Zip $lsmasAsset.url (Join-Path $tmp "lsmas.whl")) (Join-Path $tmp "lsmas.zip") -Force
 $lsmasDir = Join-Path $tmp "lsmas-extract"
-Expand-Archive (Join-Path $tmp "lsmas.zip") -DestinationPath $lsmasDir -Force
+Expand-Zip (Join-Path $tmp "lsmas.zip") $lsmasDir
 $lsmasDll = Get-ChildItem $lsmasDir -Recurse -Filter "LSMASHSource.dll" | Select-Object -First 1
 if (-not $lsmasDll) { throw "LSMASHSource.dll not found in the lsmas wheel" }
 New-Item -ItemType Directory -Force -Path (Join-Path $pkgDst "plugins") | Out-Null
@@ -86,11 +99,31 @@ if (Test-Path $updaterCopy) {
 else {
     $fftZip = Get-Zip $fftUrl (Join-Path $tmp "fft3dneocl.zip")
     $fftDir = Join-Path $tmp "fft3dneocl-extract"
-    Expand-Archive $fftZip -DestinationPath $fftDir -Force
+    Expand-Zip $fftZip $fftDir
     $fftDll = Get-ChildItem $fftDir -Recurse -Filter "fft3dneocl.dll" | Select-Object -First 1
     if (-not $fftDll) { throw "fft3dneocl.dll not found in the release zip" }
     Copy-Item $fftDll.FullName $fftTarget -Force
 }
+
+# ---- vs-zip: SSIMULACRA2 + XPSNR metrics (Auto-Boost) ------------------------
+Write-Host "resolving the vs-zip wheel URL from PyPI..."
+$vszipPypi = Invoke-RestMethod "https://pypi.org/pypi/vapoursynth-vszip/json"
+# Prefer the cp312 wheel (matches the embedded Python), fall back to abi3/none.
+$vszipAsset = $vszipPypi.urls | Where-Object { $_.filename -like "*cp312*win_amd64.whl" } | Select-Object -First 1
+if (-not $vszipAsset) {
+    $vszipAsset = $vszipPypi.urls | Where-Object { $_.filename -like "*win*whl" } | Select-Object -First 1
+}
+if (-not $vszipAsset) { throw "no win_amd64 wheel published for vapoursynth-vszip" }
+Write-Host "vszip $($vszipAsset.filename)"
+Copy-Item (Get-Zip $vszipAsset.url (Join-Path $tmp "vszip.whl")) (Join-Path $tmp "vszip.zip") -Force
+$vszipDir = Join-Path $tmp "vszip-extract"
+Expand-Zip (Join-Path $tmp "vszip.zip") $vszipDir
+# The plugin lives in a 'vszip' folder next to a manifest.vs inside the wheel.
+$vszipManifest = Get-ChildItem $vszipDir -Recurse -Filter "manifest.vs" | Select-Object -First 1
+if (-not $vszipManifest) { throw "manifest.vs not found in the vs-zip wheel" }
+$vszipTarget = Join-Path $pkgDst "plugins\vszip"
+if (Test-Path $vszipTarget) { Remove-Item $vszipTarget -Recurse -Force }
+Copy-Item $vszipManifest.Directory.FullName $vszipTarget -Recurse -Force
 
 # ---- Verify -------------------------------------------------------------------
 Write-Host "`nChecking the installation..."
@@ -101,9 +134,10 @@ Set-Content -Path (Join-Path $tmp "check.vpy") -Value @(
     "import vapoursynth as vs",
     "core = vs.core",
     "print('plugins:', 'lsmas' if hasattr(core, 'lsmas') else 'MISSING lsmas')",
-    "print('fft3dneocl:', 'ok' if hasattr(core, 'fft3dneocl') else 'MISSING fft3dneocl')"
+    "print('fft3dneocl:', 'ok' if hasattr(core, 'fft3dneocl') else 'MISSING fft3dneocl')",
+    "print('vszip:', 'ok' if hasattr(core, 'vszip') else 'MISSING vszip')"
 ) -Encoding ascii
-& (Join-Path $pkgDst "vspipe.exe") --info (Join-Path $tmp "check.vpy") 2>&1 | Select-String "plugins:|fft3dneocl:"
+& (Join-Path $pkgDst "vspipe.exe") --info (Join-Path $tmp "check.vpy") 2>&1 | Select-String "plugins:|fft3dneocl:|vszip:"
 if ($LASTEXITCODE -ne 0) { throw "script check failed" }
 
 Write-Host "`nVapourSynth is ready in $Root"

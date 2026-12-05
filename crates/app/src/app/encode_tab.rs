@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use eframe::egui;
+use essencoder_core::boost::BoostMetric;
 use essencoder_core::encode::{
     build_encode_args, build_mux_args, Container, GrainMode, RateControl, SampleRange, Speed,
 };
@@ -248,7 +249,7 @@ fn vapoursynth_root() -> PathBuf {
 }
 
 /// (vspipe.exe, install root) when VapourSynth is set up.
-fn vapoursynth_paths() -> Option<(PathBuf, PathBuf)> {
+pub(super) fn vapoursynth_paths() -> Option<(PathBuf, PathBuf)> {
     let root = vapoursynth_root();
     let vspipe = root
         .join("lib")
@@ -697,10 +698,59 @@ impl EssenCoderApp {
                             }
                         }
 
+                        // ---- Auto-Boost quality consistency (Phase 4) ----------
+                        ui.label("Auto-Boost");
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut self.encode.settings.boost.enabled, "enabled");
+                            ui.weak("(CRF only)");
+                        });
+                        ui.end_row();
+
+                        if self.encode.settings.boost.enabled {
+                            ui.label("Fast pass speed");
+                            egui::ComboBox::from_id_salt("boost_fast_speed_combo")
+                                .selected_text(self.encode.settings.boost.fast_speed.as_str())
+                                .show_ui(ui, |ui| {
+                                    for speed in [Speed::Medium, Speed::Fast, Speed::Faster] {
+                                        ui.selectable_value(
+                                            &mut self.encode.settings.boost.fast_speed,
+                                            speed,
+                                            speed.as_str(),
+                                        );
+                                    }
+                                });
+                            ui.end_row();
+
+                            ui.label("Metric");
+                            egui::ComboBox::from_id_salt("boost_metric_combo")
+                                .selected_text(self.encode.settings.boost.metric.as_str())
+                                .show_ui(ui, |ui| {
+                                    for metric in BoostMetric::ALL {
+                                        ui.selectable_value(
+                                            &mut self.encode.settings.boost.metric,
+                                            metric,
+                                            metric.as_str(),
+                                        );
+                                    }
+                                });
+                            ui.end_row();
+
+                            ui.label("Corrections");
+                            ui.checkbox(&mut self.encode.settings.boost.aggressive, "aggressive");
+                            ui.end_row();
+
+                            ui.label("CRF range");
+                            ui.checkbox(
+                                &mut self.encode.settings.boost.unshackle,
+                                "unshackle (up to ±10)",
+                            );
+                            ui.end_row();
+                        }
+
                         if !self.encode.settings.zones.is_empty() {
-                            ui.label("Zones (Auto-Boost)");
+                            ui.label("Zones");
                             ui.label(format!(
-                                "{} zones - shown here, edited in Phase 4",
+                                "{} zones - applied to the final pass",
                                 self.encode.settings.zones.len()
                             ));
                             ui.end_row();
@@ -744,6 +794,18 @@ impl EssenCoderApp {
                             .color(egui::Color32::from_rgb(255, 190, 90)),
                         )
                         .wrap_mode(egui::TextWrapMode::Wrap),
+                    );
+                }
+
+                if self.encode.settings.boost.enabled {
+                    let boost_hint = if self.encode.settings.rate_control == RateControl::Crf {
+                        "Encodes a fast analysis pass first, scores each scene against the source, then shifts that scene's CRF around your base value: hard scenes get more bits, easy ones fewer. The analysis files stay in a '<name>.abtemp' folder next to the output, so a cancelled job resumes where it stopped. Needs the vs-zip plugin (Tools tab / install script)."
+                    } else {
+                        "Auto-Boost only works with CRF rate control - switch 'Rate control' back to CRF or turn it off."
+                    };
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(boost_hint).weak().small())
+                            .wrap_mode(egui::TextWrapMode::Wrap),
                     );
                 }
 
@@ -1587,7 +1649,7 @@ pub(crate) fn spawn_worker(
             encoder,
             source,
             output,
-            settings,
+            mut settings,
             sample,
             dims,
             frame_count,
@@ -1792,6 +1854,69 @@ pub(crate) fn spawn_worker(
                 let _ = std::fs::remove_file(p);
             }
         };
+
+        // Auto-Boost-Essential: run the analysis stages (fast pass,
+        // metrics, zone maths) before the real encode, then hand the zones
+        // to the normal path. CRF rate control only; test samples skip it.
+        if settings.boost.enabled && settings.rate_control == RateControl::Crf && sample.is_none() {
+            if let Some(fc) = frame_count {
+                send(WorkerEvent::EncodeTotalHint(fc));
+            }
+            let boost_send = {
+                let tx2 = tx.clone();
+                let ctx2 = ctx.clone();
+                let log2 = log.clone();
+                Arc::new(move |event: WorkerEvent| {
+                    if let WorkerEvent::EncodeLine(msg) = &event {
+                        log2.line(msg);
+                    }
+                    tx2.send(event).ok();
+                    ctx2.request_repaint();
+                })
+            };
+            let ctx = super::boost_passes::BoostContext {
+                encoder: &encoder,
+                ffprobe: ffprobe.as_deref(),
+                encode_vpy: pipeline.as_ref().map(|(_, vpy)| vpy.as_path()),
+                source: &source,
+                output: &output,
+                settings: &settings,
+                dims: dims.unwrap_or((0, 0)),
+                color: color.as_ref().filter(|c| !c.is_empty()),
+                hdr: hdr.as_ref().filter(|h| !h.is_empty()),
+                cancel: &cancel,
+                pids: &pid_slot,
+                send: boost_send,
+            };
+            match super::boost_passes::run_stages(&ctx) {
+                Ok(zones) => {
+                    log.line(&format!("auto-boost: applying {} zones", zones.len()));
+                    settings.zones = zones;
+                }
+                Err(why) => {
+                    clean_dyn_temps();
+                    let cancelled = why == super::boost_passes::CANCELLED;
+                    let why = if cancelled {
+                        "cancelled during the Auto-Boost stages".to_string()
+                    } else {
+                        why
+                    };
+                    log.line(&format!("FAILED: {why}"));
+                    send(WorkerEvent::EncodeDone(Box::new(EncodeDoneReport {
+                        cancelled,
+                        ok: false,
+                        why,
+                        output: output.clone(),
+                        size_bytes: 0,
+                        secs: started.elapsed().as_secs(),
+                        job_id,
+                        log_path: log.path.clone().unwrap_or_default(),
+                    })));
+                    return;
+                }
+            }
+        }
+
         let args = build_encode_args(
             &settings,
             &encode_input,
