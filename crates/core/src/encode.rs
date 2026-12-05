@@ -255,6 +255,70 @@ impl ColorMeta {
     }
 }
 
+/// HDR metadata written into the AV1 bitstream: the *static* HDR10 part.
+/// HDR10+ and the Dolby Vision dynamic layers live in separate files
+/// passed through `--hdr10plus-json` / `--dolby-vision-rpu` (phase 4).
+/// Like ColorMeta this must be passed explicitly for piped encodes: the
+/// y4m stream carries none of it, so Mediainfo would show no HDR tag.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HdrMeta {
+    pub mastering: Option<crate::probe::MasteringDisplay>,
+    pub max_cll: u16,
+    pub max_fall: u16,
+}
+
+impl HdrMeta {
+    pub fn is_empty(&self) -> bool {
+        self.mastering.is_none() && self.max_cll == 0 && self.max_fall == 0
+    }
+
+    pub fn build_args(&self) -> Vec<String> {
+        let mut args = Vec::new();
+        if let Some(md) = &self.mastering {
+            // "G(x,y)B(x,y)R(x,y)WP(x,y)L(max,min)" exactly as the encoder
+            // documents: coordinates are floats 0.0-1.0 (probe codes are in
+            // units of 0.00002, hence /50000) and L is cd/m2 floats (codes
+            // in units of 0.0001, hence /10000). Verified against the
+            // bundled v4.3.1-fast with trace_headers: the values land
+            // bit-exact in the SPS. Integer code values get clipped away
+            // and colons between the groups make the parser hang.
+            let c = |v: u16| (v as f64 / 50000.0).to_string();
+            args.push("--mastering-display".to_string());
+            args.push(format!(
+                "G({},{})B({},{})R({},{})WP({},{})L({},{})",
+                c(md.g_x),
+                c(md.g_y),
+                c(md.b_x),
+                c(md.b_y),
+                c(md.r_x),
+                c(md.r_y),
+                c(md.wp_x),
+                c(md.wp_y),
+                md.max_luminance as f64 / 10000.0,
+                md.min_luminance as f64 / 10000.0
+            ));
+        }
+        if self.max_cll > 0 || self.max_fall > 0 {
+            args.push("--content-light".to_string());
+            args.push(format!("{},{}", self.max_cll, self.max_fall));
+        }
+        args
+    }
+}
+
+/// Builds the HDR flags for a piped encode from the probed source.
+/// SDR sources (and HLG without display metadata) yield an empty meta.
+pub fn hdr_meta(info: &crate::probe::VideoInfo) -> HdrMeta {
+    if !info.hdr.hdr10 && !info.hdr.hlg {
+        return HdrMeta::default();
+    }
+    HdrMeta {
+        mastering: info.hdr.mastering,
+        max_cll: info.hdr.max_cll,
+        max_fall: info.hdr.max_fall,
+    }
+}
+
 /// ffprobe color names -> H.273 codes (table cross-checked against
 /// `--color-help` output, dumped from the bundled v4.3.1-fast).
 fn h273(name: Option<&str>, table: &[(&str, u8)]) -> Option<u8> {
@@ -365,6 +429,7 @@ pub fn build_encode_args(
     output: &std::path::Path,
     sample: Option<SampleRange>,
     color: Option<&ColorMeta>,
+    hdr: Option<&HdrMeta>,
 ) -> Vec<String> {
     let mut args = vec![
         "-i".to_string(),
@@ -379,6 +444,9 @@ pub fn build_encode_args(
     ];
     if let Some(color) = color {
         args.extend(color.build_args());
+    }
+    if let Some(hdr) = hdr {
+        args.extend(hdr.build_args());
     }
     match settings.rate_control {
         RateControl::Crf => {
@@ -487,6 +555,7 @@ mod tests {
             std::path::Path::new("out.webm"),
             None,
             None,
+            None,
         );
         assert_eq!(args[0], "-i");
         assert_eq!(args[1], "in.mkv");
@@ -510,6 +579,7 @@ mod tests {
             &s,
             std::path::Path::new("in.mkv"),
             std::path::Path::new("out.webm"),
+            None,
             None,
             None,
         )
@@ -544,6 +614,7 @@ mod tests {
             std::path::Path::new("out.webm"),
             None,
             None,
+            None,
         )
         .join(" ");
         assert!(joined.contains("--crf 33.25"), "{joined}");
@@ -565,6 +636,7 @@ mod tests {
             std::path::Path::new("out.webm"),
             None,
             None,
+            None,
         )
         .join(" ");
         assert!(joined.contains("--film-grain 12"), "{joined}");
@@ -579,6 +651,7 @@ mod tests {
             &s2,
             std::path::Path::new("in.mkv"),
             std::path::Path::new("out.webm"),
+            None,
             None,
             None,
         )
@@ -600,6 +673,7 @@ mod tests {
             std::path::Path::new("in.mkv"),
             std::path::Path::new("test.webm"),
             Some(sample),
+            None,
             None,
         )
         .join(" ");
@@ -632,6 +706,49 @@ mod tests {
                 "0"
             ]
         );
+    }
+
+    #[test]
+    fn hdr_flags_match_full_help_format() {
+        let meta = HdrMeta {
+            mastering: Some(crate::probe::MasteringDisplay {
+                r_x: 35400,
+                r_y: 14600,
+                g_x: 8500,
+                g_y: 39850,
+                b_x: 6550,
+                b_y: 2300,
+                wp_x: 15635,
+                wp_y: 16450,
+                min_luminance: 1,
+                max_luminance: 10000000,
+            }),
+            max_cll: 600,
+            max_fall: 180,
+        };
+        let args = meta.build_args();
+        assert_eq!(args[0], "--mastering-display");
+        // Float format verified against the bundled v4.3.1-fast: the codes
+        // (0.00002 / 0.0001 units) become 0..1 coords and cd/m2, and the
+        // SPS then carries the exact source values (trace_headers check).
+        assert_eq!(
+            args[1],
+            "G(0.17,0.797)B(0.131,0.046)R(0.708,0.292)WP(0.3127,0.329)L(1000,0.0001)"
+        );
+        assert_eq!(args[2], "--content-light");
+        assert_eq!(args[3], "600,180");
+        assert!(HdrMeta::default().is_empty());
+    }
+
+    #[test]
+    fn hdr_meta_empty_for_sdr() {
+        let mut info = crate::probe::VideoInfo::default();
+        assert!(hdr_meta(&info).is_empty());
+        info.hdr.hdr10 = true;
+        info.hdr.max_cll = 1000;
+        let meta = hdr_meta(&info);
+        assert!(!meta.is_empty());
+        assert_eq!(meta.max_cll, 1000);
     }
 
     #[test]
@@ -668,6 +785,7 @@ mod tests {
             std::path::Path::new("out.webm"),
             None,
             Some(&meta),
+            None,
         )
         .join(" ");
         assert!(joined.contains("--color-primaries 9"), "{joined}");

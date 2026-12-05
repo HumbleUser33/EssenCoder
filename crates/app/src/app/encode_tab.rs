@@ -68,6 +68,8 @@ pub struct EncodeDoneReport {
     pub secs: u64,
     /// Queue job this run belongs to (`None` for a one-off Encode-tab run).
     pub job_id: Option<u64>,
+    /// The persistent per-encode log file (written even when cancelled).
+    pub log_path: PathBuf,
 }
 
 /// Everything the shared encode worker needs. The Encode tab builds one for
@@ -117,6 +119,8 @@ pub struct EncodeState {
     /// Output file already exists: Some(test) while the confirmation dialog
     /// is open.
     pub confirm_overwrite: Option<bool>,
+    /// Persistent log file of the most recent encode (survives cancel).
+    pub last_log: Option<PathBuf>,
 }
 
 impl EncodeState {
@@ -235,7 +239,7 @@ fn refresh_vapoursynth_plugins(vs_root: &Path) -> Vec<String> {
 /// Run ffprobe and parse its JSON summary. Shared by the source card and
 /// by the encode worker (which probes queued jobs on its own thread).
 fn probe_ffprobe(ffprobe: &Path, source: &Path) -> Result<VideoInfo, String> {
-    essencoder_runner::run_capture(Command::new(ffprobe).args([
+    let text = essencoder_runner::run_capture(Command::new(ffprobe).args([
         "-v",
         "error",
         "-print_format",
@@ -245,10 +249,47 @@ fn probe_ffprobe(ffprobe: &Path, source: &Path) -> Result<VideoInfo, String> {
         source.to_string_lossy().as_ref(),
     ]))
     .map_err(|err| format!("running ffprobe: {err}"))
-    .and_then(|out| String::from_utf8(out.stdout).map_err(|err| format!("ffprobe output: {err}")))
-    .and_then(|text| {
-        essencoder_core::probe::parse_ffprobe_json(&text).map_err(|err| format!("{err:#}"))
-    })
+    .and_then(|out| {
+        String::from_utf8(out.stdout).map_err(|err| format!("ffprobe output: {err}"))
+    })?;
+    let mut info =
+        essencoder_core::probe::parse_ffprobe_json(&text).map_err(|err| format!("{err:#}"))?;
+
+    // The HDR10 static metadata (mastering display + MaxCLL/MaxFALL) lives
+    // in the *decoded frame* side data, not in the stream metadata: read
+    // one frame to get it. Missing data only means fewer encoder flags.
+    if info.hdr.hdr10 || info.hdr.hlg {
+        // Re-select the exact main video stream found above: in some MKV
+        // files the cover art is the first video stream (`v:0`).
+        let stream_sel = info
+            .stream_index
+            .map(|i| i.to_string())
+            .unwrap_or_else(|| "v:0".to_string());
+        if let Ok(out) = essencoder_runner::run_capture(Command::new(ffprobe).args([
+            "-v",
+            "error",
+            "-select_streams",
+            stream_sel.as_str(),
+            "-read_intervals",
+            "%+#1",
+            "-show_frames",
+            "-show_entries",
+            "frame=side_data_list",
+            "-print_format",
+            "json",
+            source.to_string_lossy().as_ref(),
+        ])) {
+            let (mastering, light) = essencoder_core::probe::parse_first_frame_side_data(
+                &String::from_utf8_lossy(&out.stdout),
+            );
+            info.hdr.mastering = mastering;
+            if let Some((max_cll, max_fall)) = light {
+                info.hdr.max_cll = max_cll;
+                info.hdr.max_fall = max_fall;
+            }
+        }
+    }
+    Ok(info)
 }
 
 pub(super) fn fmt_secs(total: f64) -> String {
@@ -680,6 +721,22 @@ impl EssenCoderApp {
                         msg,
                     );
                 }
+                // The per-encode log survives the run (and a cancel): show
+                // where it is, with a shortcut to it.
+                if let Some(log_path) = self.encode.last_log.clone() {
+                    ui.horizontal(|ui| {
+                        ui.weak(format!("Log: {}", log_path.display()));
+                        if ui
+                            .button("Open")
+                            .on_hover_text("opens Explorer with the log file selected")
+                            .clicked()
+                        {
+                            let _ = std::process::Command::new("explorer.exe")
+                                .args(["/select,", &log_path.display().to_string()])
+                                .spawn();
+                        }
+                    });
+                }
 
                 // ---- command preview + encoder log -----------------------------
                 if let (Some(source), false) = (&self.encode.source, running) {
@@ -697,6 +754,14 @@ impl EssenCoderApp {
                     } else {
                         None
                     };
+                    let preview_hdr = if filters {
+                        self.encode
+                            .info
+                            .as_ref()
+                            .map(essencoder_core::encode::hdr_meta)
+                    } else {
+                        None
+                    };
                     let preview_final = Path::new(&self.encode.output);
                     let preview_out = if self.encode.settings.container == Container::Mkv {
                         mux_temp_path(preview_final)
@@ -709,6 +774,7 @@ impl EssenCoderApp {
                         &preview_out,
                         None,
                         preview_color.as_ref(),
+                        preview_hdr.as_ref(),
                     )
                     .join(" ");
                     if self.encode.settings.container == Container::Mkv {
@@ -1431,6 +1497,7 @@ impl EssenCoderApp {
                     size_bytes: 0,
                     secs: 0,
                     job_id,
+                    log_path: log.path.clone().unwrap_or_default(),
                 })));
             };
 
@@ -1511,6 +1578,19 @@ impl EssenCoderApp {
                     "color flags for the pipe: {shown}"
                 )));
             }
+            // Same reasoning for the HDR10 static metadata (mediainfo would
+            // otherwise show the output without HDR mastering/display info).
+            let hdr = if pipeline.is_some() {
+                video.as_ref().map(essencoder_core::encode::hdr_meta)
+            } else {
+                None
+            };
+            if let Some(h) = hdr.as_ref().filter(|h| !h.is_empty()) {
+                let shown = h.build_args().join(" ");
+                send(WorkerEvent::EncodeLine(format!(
+                    "HDR flags for the pipe: {shown}"
+                )));
+            }
             // MKV container: the encoder writes a temporary WebM; ffmpeg then
             // copy-muxes it (plus the source's audio/subtitle tracks) into the
             // final .mkv. Direct WebM output needs no second step.
@@ -1529,6 +1609,7 @@ impl EssenCoderApp {
                 &encode_out,
                 sample,
                 color.filter(|c| !c.is_empty()).as_ref(),
+                hdr.filter(|h| !h.is_empty()).as_ref(),
             );
 
             // Progress fallback: the encoder reports no total for piped
@@ -1842,10 +1923,11 @@ impl EssenCoderApp {
                 cancelled,
                 ok,
                 why,
-                output,
                 size_bytes,
                 secs: started.elapsed().as_secs(),
                 job_id,
+                log_path: log.path.clone().unwrap_or_default(),
+                output,
             })));
         });
     }
@@ -1895,8 +1977,10 @@ impl EssenCoderApp {
             size_bytes,
             secs,
             job_id: _,
+            log_path,
         } = report;
         self.encode.running = false;
+        self.encode.last_log = Some(log_path);
         self.encode.done_msg = Some(if cancelled {
             ("Encode cancelled.".to_string(), false)
         } else if ok {

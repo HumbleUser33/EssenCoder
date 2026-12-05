@@ -36,6 +36,9 @@ pub struct VideoInfo {
     pub color_range: Option<String>,
     pub hdr: HdrInfo,
     pub audio_streams: usize,
+    /// ffprobe index of the main video stream (used to select it again for
+    /// the first-frame side-data probe; cover art can be `v:0` in some MKV).
+    pub stream_index: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -50,6 +53,29 @@ pub struct HdrInfo {
     pub dovi_profile: Option<u8>,
     /// dv_bl_signal_compatibility_id (1 = HDR10 compatible base layer).
     pub dovi_bl_compatibility: Option<u8>,
+    /// HDR10 static mastering display metadata (frame side data, CTA-861.3
+    /// code values). Needs the extra first-frame ffprobe call.
+    pub mastering: Option<MasteringDisplay>,
+    /// MaxCLL / MaxFALL in cd/m² (0 when the source does not carry them).
+    pub max_cll: u16,
+    pub max_fall: u16,
+}
+
+/// HDR10 mastering display metadata, raw CTA-861.3 code values:
+/// display primaries and white point are in units of 0.00002, luminance
+/// values in units of 0.0001 cd/m² (MaxCLL/MaxFALL are plain cd/m²).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MasteringDisplay {
+    pub r_x: u16,
+    pub r_y: u16,
+    pub g_x: u16,
+    pub g_y: u16,
+    pub b_x: u16,
+    pub b_y: u16,
+    pub wp_x: u16,
+    pub wp_y: u16,
+    pub min_luminance: u32,
+    pub max_luminance: u32,
 }
 
 impl HdrInfo {
@@ -89,6 +115,8 @@ struct RawProbe {
 
 #[derive(Debug, Deserialize, Default)]
 struct RawStream {
+    #[serde(default)]
+    index: Option<u32>,
     codec_name: Option<String>,
     codec_type: Option<String>,
     width: Option<u64>,
@@ -241,6 +269,7 @@ pub fn parse_ffprobe_json(text: &str) -> Result<VideoInfo> {
         hdr,
         audio_streams,
         subtitle_streams,
+        stream_index: video.index,
     })
 }
 
@@ -248,6 +277,67 @@ pub fn parse_ffprobe_json(text: &str) -> Result<VideoInfo> {
 /// missing color metadata: normalize all of that to None.
 fn non_empty(value: Option<String>) -> Option<String> {
     value.filter(|v| !v.is_empty() && v != "unknown" && v != "unspecified" && v != "reserved")
+}
+
+/// Parses the output of
+/// `ffprobe -select_streams v:0 -read_intervals "%+#1" -show_frames
+///  -show_entries frame=side_data_list -print_format json`
+/// (one decoded frame: mastering display + content light live in the
+/// *frame* side data, not in the stream side data).
+///
+/// Returns the mastering display and `(MaxCLL, MaxFALL)`. Both are None
+/// for SDR or when ffprobe did not expose them; failures are never fatal.
+pub fn parse_first_frame_side_data(text: &str) -> (Option<MasteringDisplay>, Option<(u16, u16)>) {
+    let value: Value = match serde_json::from_str(text) {
+        Ok(v) => v,
+        Err(_) => return (None, None),
+    };
+    let mut mastering = None;
+    let mut light = None;
+    if let Some(frames) = value.get("frames").and_then(Value::as_array) {
+        for frame in frames {
+            let Some(sides) = frame.get("side_data_list").and_then(Value::as_array) else {
+                continue;
+            };
+            for side in sides {
+                let kind = side
+                    .get("side_data_type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if kind == "Mastering display metadata" {
+                    mastering = Some(MasteringDisplay {
+                        r_x: side_frac_u64(side, "red_x").min(u16::MAX as u64) as u16,
+                        r_y: side_frac_u64(side, "red_y").min(u16::MAX as u64) as u16,
+                        g_x: side_frac_u64(side, "green_x").min(u16::MAX as u64) as u16,
+                        g_y: side_frac_u64(side, "green_y").min(u16::MAX as u64) as u16,
+                        b_x: side_frac_u64(side, "blue_x").min(u16::MAX as u64) as u16,
+                        b_y: side_frac_u64(side, "blue_y").min(u16::MAX as u64) as u16,
+                        wp_x: side_frac_u64(side, "white_point_x").min(u16::MAX as u64) as u16,
+                        wp_y: side_frac_u64(side, "white_point_y").min(u16::MAX as u64) as u16,
+                        min_luminance: side_frac_u64(side, "min_luminance") as u32,
+                        max_luminance: side_frac_u64(side, "max_luminance") as u32,
+                    });
+                } else if kind == "Content light level metadata" {
+                    let max_content = side.get("max_content").and_then(value_as_u64).unwrap_or(0);
+                    let max_average = side.get("max_average").and_then(value_as_u64).unwrap_or(0);
+                    if max_content > 0 || max_average > 0 {
+                        light = Some((max_content as u16, max_average as u16));
+                    }
+                }
+            }
+        }
+    }
+    (mastering, light)
+}
+
+/// ffprobe prints these side data values as rational strings
+/// ("35400/50000", "10000000/10000"): the numerator is the raw code value.
+fn side_frac_u64(side: &Value, key: &str) -> u64 {
+    side.get(key)
+        .and_then(Value::as_str)
+        .and_then(|s| s.split('/').next())
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0)
 }
 
 /// `yuv420p10le` -> 10, `yuv420p` -> 8.
@@ -435,5 +525,50 @@ mod tests {
         let info = parse_ffprobe_json(json).unwrap();
         assert!(info.hdr.hdr10_plus);
         assert_eq!(info.hdr.label(), "HDR10+");
+    }
+
+    #[test]
+    fn first_frame_side_data_parses_mastering_and_light() {
+        // Real shape of the ffprobe output (rational strings, numerators are
+        // the raw CTA-861.3 code values).
+        let json = r#"{
+            "frames": [{
+                "side_data_list": [
+                    {
+                        "side_data_type": "Mastering display metadata",
+                        "red_x": "35400/50000", "red_y": "14600/50000",
+                        "green_x": "8500/50000", "green_y": "39850/50000",
+                        "blue_x": "6550/50000", "blue_y": "2300/50000",
+                        "white_point_x": "15635/50000", "white_point_y": "16450/50000",
+                        "min_luminance": "1/10000", "max_luminance": "10000000/10000"
+                    },
+                    {
+                        "side_data_type": "Content light level metadata",
+                        "max_content": 600, "max_average": 180
+                    },
+                    { "side_data_type": "Dolby Vision RPU Data" }
+                ]
+            }]
+        }"#;
+        let (mastering, light) = parse_first_frame_side_data(json);
+        let md = mastering.unwrap();
+        assert_eq!((md.r_x, md.r_y), (35400, 14600));
+        assert_eq!((md.g_x, md.g_y), (8500, 39850));
+        assert_eq!((md.b_x, md.b_y), (6550, 2300));
+        assert_eq!((md.wp_x, md.wp_y), (15635, 16450));
+        assert_eq!((md.min_luminance, md.max_luminance), (1, 10000000));
+        assert_eq!(light, Some((600, 180)));
+    }
+
+    #[test]
+    fn first_frame_side_data_tolerates_missing_data() {
+        // SDR file: no side data at all, and never a panic on bad JSON.
+        let (mastering, light) =
+            parse_first_frame_side_data(r#"{"frames": [{"side_data_list": []}]}"#);
+        assert!(mastering.is_none());
+        assert!(light.is_none());
+        let (mastering, light) = parse_first_frame_side_data("not json");
+        assert!(mastering.is_none());
+        assert!(light.is_none());
     }
 }
