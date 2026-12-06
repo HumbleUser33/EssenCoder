@@ -226,8 +226,11 @@ fn run_fast_pass(ctx: &BoostContext, fastpass: &Path) -> Result<(), String> {
     };
     let mut last_emit = Instant::now();
     essencoder_core::lineio::for_each_line(stderr, |line| {
-        if let Some(progress) = parse_progress_line(line) {
+        if let Some(mut progress) = parse_progress_line(line) {
             if last_emit.elapsed().as_secs_f64() >= 2.0 {
+                // This is an analysis stage: the (tiny) fast-pass bitrate
+                // and size mean nothing, render it as "analyzing".
+                progress.is_analysis = true;
                 (ctx.send)(WorkerEvent::EncodeProgress(progress));
                 last_emit = Instant::now();
             }

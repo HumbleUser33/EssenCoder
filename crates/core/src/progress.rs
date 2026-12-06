@@ -31,6 +31,22 @@ pub struct EncodeProgress {
     pub is_analysis: bool,
 }
 
+/// A synthetic event marking the start of a stage (0 frames done, speed
+/// unknown). Sent at the boundaries between the Auto-Boost stages, the
+/// grain-table analysis and the final encode, so the UI never keeps a
+/// stale state (e.g. "analyzing" with the previous stage's totals) while
+/// the next stage spins up and emits its first real progress line.
+pub fn stage_start(frames_total: u64, is_analysis: bool) -> EncodeProgress {
+    EncodeProgress {
+        frames_done: 0,
+        frames_total,
+        fps: 0.0,
+        kbps: 0.0,
+        size_mb: 0.0,
+        is_analysis,
+    }
+}
+
 /// Returns Some for a progress line, None for anything else.
 pub fn parse_progress_line(line: &str) -> Option<EncodeProgress> {
     let line = line.trim();
@@ -140,6 +156,18 @@ mod tests {
         let p = parse_progress_line(fps).unwrap();
         assert_eq!(p.frames_done, 102);
         assert_eq!(p.fps, 6.15);
+    }
+
+    #[test]
+    fn stage_start_marks_the_boundary() {
+        let p = stage_start(1507, true);
+        assert_eq!((p.frames_done, p.frames_total), (0, 1507));
+        assert!(p.is_analysis);
+        let final_reset = stage_start(1507, false);
+        assert!(!final_reset.is_analysis);
+        // Zero speed must render as "-" in the UI, never a fake ETA
+        // (covered by progress_text_zero_speed_never_fakes_an_eta).
+        assert_eq!(final_reset.fps, 0.0);
     }
 
     #[test]

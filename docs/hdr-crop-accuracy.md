@@ -61,3 +61,29 @@ DOVI configuration record of the output MKV.
 The crop **preview** decodes HDR frames without tone-mapping: colors can
 look pale or dark. That is display-only; the check that matters there is
 the crop geometry.
+
+## Encoder quirk: the `--zones` log is garbled next to `--dolby-vision-rpu`
+
+On v4.3.1-fast, whenever the encoder is given both `--zones` and
+`--dolby-vision-rpu`, its own confirmation lines print a corrupt start
+frame (an uninitialized-memory value):
+
+```
+Svt[info]:   Zone 1: frames 1275605286912-160, CRF 27.50
+```
+
+Measured on 2026-12-06 this is **log-only**: encoding a 48-frame clip
+with one `10,47,55` zone, with and without an RPU, the per-packet sizes
+and per-frame SSIM show the zone applied at frames 10-47 in both cases
+(the RPU run's packets are just larger by a constant DV overhead). The
+garbled start values even encode as `base + real_start`, i.e. the parsed
+array is correct and only the printing reads something else.
+
+So Auto-Boost + a Dolby Vision source works; do not trust the printed
+zone start frames in the encoder log (the boundaries EssenCoder passes
+are correct - `--zones` parses cleanly, `start > end` is rejected
+upstream). Not tested: `--hdr10plus-json` with `--zones` (no HDR10+
+sample on hand; HDR10+ extraction is a different code path).
+
+A ready-to-paste upstream bug report with a minimal reproduction:
+`docs/report-zones-dv-log.md`.

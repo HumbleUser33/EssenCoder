@@ -404,6 +404,12 @@ struct GrainPass<'a> {
 fn grain_table_pass(g: &mut GrainPass) -> Option<PathBuf> {
     use essencoder_core::fgtable as fgt;
     let line = |m: String| (g.send)(WorkerEvent::EncodeLine(m));
+    // The analysis reads the whole source with no per-line progress, so
+    // mark the stage boundary explicitly: the UI would otherwise keep
+    // showing whatever the previous stage left behind.
+    (g.send)(WorkerEvent::EncodeProgress(
+        essencoder_core::progress::stage_start(g.frame_count.unwrap_or(0), true),
+    ));
     let table = dyn_meta_temp_path(g.encode_out, "grain-temp.tbl");
     g.dyn_temps.push(table.clone());
     let piped = g.pipeline.is_some();
@@ -2975,18 +2981,27 @@ pub(crate) fn spawn_worker(
 
         // Progress fallback: the encoder reports no total for piped
         // input, so estimate from the probed frame count.
-        if let Some(fc) = frame_count {
-            let hint = match sample {
-                Some(s) => {
-                    let skip = (s.start_seconds * s.fps).round() as u64;
-                    let frames = ((s.duration_seconds * s.fps).round() as u64).max(1);
-                    fc.saturating_sub(skip).min(frames)
-                }
-                None => fc,
-            };
+        let final_hint = frame_count.map(|fc| match sample {
+            Some(s) => {
+                let skip = (s.start_seconds * s.fps).round() as u64;
+                let frames = ((s.duration_seconds * s.fps).round() as u64).max(1);
+                fc.saturating_sub(skip).min(frames)
+            }
+            None => fc,
+        });
+        if let Some(hint) = final_hint {
             send(WorkerEvent::EncodeTotalHint(hint));
-            log.line(&format!("progress total hint: {hint} frames (probed {fc})"));
+            log.line(&format!(
+                "progress total hint: {hint} frames (probed {})",
+                frame_count.unwrap_or(0)
+            ));
         }
+        // The final pass is about to start: replace whatever the
+        // analysis stages left on the bar (their totals differ) so it
+        // visibly restarts instead of looking frozen at "analyzing".
+        send(WorkerEvent::EncodeProgress(
+            essencoder_core::progress::stage_start(final_hint.unwrap_or(0), false),
+        ));
 
         if let Some((_, vpy)) = &pipeline {
             send(WorkerEvent::EncodeLine(format!(
