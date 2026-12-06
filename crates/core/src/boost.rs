@@ -52,6 +52,9 @@ pub struct AutoBoostSettings {
     /// slower choices are clamped up.
     pub fast_speed: Speed,
     pub metric: BoostMetric,
+    /// Frames scored per metric sample (`clip[::N]`). Upstream uses 3;
+    /// 2 or 1 are more precise (and slower) on short or mixed scenes.
+    pub sample_step: u32,
     /// Doubles the correction factor (stronger CRF swings).
     pub aggressive: bool,
     /// Allows CRF moves of +-10 instead of +-5.
@@ -64,6 +67,7 @@ impl Default for AutoBoostSettings {
             enabled: false,
             fast_speed: Speed::Faster,
             metric: BoostMetric::Xpsnr,
+            sample_step: METRIC_SAMPLE_STEP as u32,
             aggressive: false,
             unshackle: false,
         }
@@ -77,6 +81,15 @@ impl AutoBoostSettings {
             Speed::Slower | Speed::Slow | Speed::Medium => Speed::Medium,
             Speed::Fast => Speed::Fast,
             Speed::Faster => Speed::Faster,
+        }
+    }
+
+    /// The sampling step, clamped to 1..8 (0 or absurd values from an
+    /// edited job file fall back to the upstream 3).
+    pub fn sample_step_clamped(self) -> u64 {
+        match self.sample_step {
+            1..=8 => self.sample_step as u64,
+            _ => METRIC_SAMPLE_STEP,
         }
     }
 }
@@ -285,14 +298,35 @@ pub fn scores_from_props_json(json_text: &str, metric: BoostMetric) -> Result<Ve
 
 /// What stages of the pipeline are complete, so an interrupted job can
 /// resume. Persisted as JSON next to the fast pass.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BoostState {
     /// Highest finished stage: 1 = fast pass, 2 = metrics, 3 = zones.
     pub stage: u32,
     /// Frames in the fast pass (metrics must line up).
     pub nframes: u64,
+    /// The metric sampling step props.json was produced with. Stored so a
+    /// resume expands the old samples with the right step even if the
+    /// setting changed in between; state files written before this field
+    /// existed were made with the upstream 3.
+    #[serde(default = "default_sample_step")]
+    pub sample_step: u64,
     /// Generated zones (stage 3+).
     pub zones: Vec<Zone>,
+}
+
+fn default_sample_step() -> u64 {
+    METRIC_SAMPLE_STEP
+}
+
+impl Default for BoostState {
+    fn default() -> Self {
+        Self {
+            stage: 0,
+            nframes: 0,
+            sample_step: METRIC_SAMPLE_STEP,
+            zones: Vec::new(),
+        }
+    }
 }
 
 impl BoostState {
@@ -486,6 +520,7 @@ mod tests {
         let state = BoostState {
             stage: 3,
             nframes: 491,
+            sample_step: 3,
             zones: vec![Zone {
                 start: 0,
                 end: 99,
@@ -494,6 +529,47 @@ mod tests {
         };
         assert_eq!(BoostState::from_json(&state.to_json()), Some(state));
         assert_eq!(BoostState::from_json("not json"), None);
+    }
+
+    #[test]
+    fn state_written_before_sample_step_stays_compatible() {
+        // Old boost-state.json files have no sample_step: they were
+        // produced with the upstream 3.
+        let old = r#"{"stage":2,"nframes":1507,"zones":[]}"#;
+        let state = BoostState::from_json(old).unwrap();
+        assert_eq!(state.sample_step, METRIC_SAMPLE_STEP);
+    }
+
+    #[test]
+    fn sample_step_setting_defaults_and_clamps() {
+        assert_eq!(AutoBoostSettings::default().sample_step_clamped(), 3);
+        // Old job files without the field keep the upstream step.
+        let legacy: AutoBoostSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.sample_step_clamped(), 3);
+        assert_eq!(
+            AutoBoostSettings {
+                sample_step: 1,
+                ..Default::default()
+            }
+            .sample_step_clamped(),
+            1
+        );
+        assert_eq!(
+            AutoBoostSettings {
+                sample_step: 0,
+                ..Default::default()
+            }
+            .sample_step_clamped(),
+            3
+        );
+        assert_eq!(
+            AutoBoostSettings {
+                sample_step: 99,
+                ..Default::default()
+            }
+            .sample_step_clamped(),
+            3
+        );
     }
 
     #[test]

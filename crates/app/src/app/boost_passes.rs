@@ -15,7 +15,7 @@ use std::time::Instant;
 
 use essencoder_core::boost::{
     aggregate, generate_zones, parse_keyframe_pts, parse_vspipe_progress, samples_to_frames,
-    scores_from_props_json, zones_summary, BoostState, METRIC_SAMPLE_STEP,
+    scores_from_props_json, zones_summary, BoostState,
 };
 use essencoder_core::encode::{build_encode_args, ColorMeta, EncodeSettings, HdrMeta, Zone};
 use essencoder_core::filters::render_boost_vpy;
@@ -270,7 +270,7 @@ fn run_fast_pass(ctx: &BoostContext, fastpass: &Path) -> Result<(), String> {
     }
 }
 
-/// Stage 2: score every `METRIC_SAMPLE_STEP`-th frame with vs-zip through
+/// Stage 2: score every `sample_step`-th frame with vs-zip through
 /// vspipe; the per-frame properties land in `props.json` (`vspipe -j`).
 /// `vpy` is the generated metrics script.
 fn run_metrics(ctx: &BoostContext, vpy: &Path, props: &Path) -> Result<(), String> {
@@ -368,6 +368,7 @@ pub fn run_stages(ctx: &BoostContext) -> Result<Vec<Zone>, String> {
 
     if state.stage < 2 {
         let vpy = dir.join("metrics.vpy");
+        let step = boost.sample_step_clamped();
         let script = render_boost_vpy(
             ctx.source,
             &fastpass,
@@ -375,17 +376,25 @@ pub fn run_stages(ctx: &BoostContext) -> Result<Vec<Zone>, String> {
             ctx.dims.0,
             ctx.dims.1,
             boost.metric,
-            METRIC_SAMPLE_STEP,
+            step,
         );
         std::fs::write(&vpy, &script).map_err(|e| format!("writing metrics.vpy: {e}"))?;
+        let step_words = match step {
+            1 => "every frame".to_string(),
+            2 => "every 2nd frame".to_string(),
+            n => format!("every {n}th frame"),
+        };
         (ctx.send)(WorkerEvent::EncodeLine(format!(
-            "Auto-Boost 2/4: scoring with {} (every {METRIC_SAMPLE_STEP}rd frame)",
+            "Auto-Boost 2/4: scoring with {} ({step_words})",
             boost.metric.as_str()
         )));
         run_metrics(ctx, &vpy, &props)?;
         if std::fs::metadata(&props).map(|m| m.len()).unwrap_or(0) == 0 {
             return Err("the metrics pass produced no scores (empty props.json)".to_string());
         }
+        // Record the step that produced props.json: stage 3 (possibly a
+        // later resume) must expand the samples with the same value.
+        state.sample_step = step;
         state.stage = 2;
         save_state(&dir, &state)?;
     }
@@ -403,7 +412,14 @@ pub fn run_stages(ctx: &BoostContext) -> Result<Vec<Zone>, String> {
     if samples.is_empty() {
         return Err("the metrics file has no scores".to_string());
     }
-    let frame_scores = samples_to_frames(&samples, METRIC_SAMPLE_STEP);
+    // Expand the samples with the step props.json was made with (state),
+    // not the current setting: on resume the user may have moved it.
+    let step = if state.sample_step == 0 {
+        boost.sample_step_clamped()
+    } else {
+        state.sample_step
+    };
+    let frame_scores = samples_to_frames(&samples, step);
     let nframes = if state.nframes > 0 {
         state.nframes
     } else {

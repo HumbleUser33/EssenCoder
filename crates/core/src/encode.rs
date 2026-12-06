@@ -52,6 +52,53 @@ pub enum RateControl {
     Cbr,
 }
 
+/// `--tune`: "Optimize the encoding process for different desired
+/// outcomes" (v4.3.1 `--full-help`, default 1). Values verified against
+/// the bundled binary's help text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Tune {
+    /// 0 - Visual Quality.
+    Vq = 0,
+    /// 1 - PSNR, the encoder's own default.
+    #[default]
+    Psnr = 1,
+    /// 2 - SSIM.
+    Ssim = 2,
+    /// 3 - IQ (Image Quality).
+    Iq = 3,
+    /// 4 - MS_SSIM (MS_SSIM and SSIMULACRA2 optimized mode).
+    MsSsim = 4,
+    /// 5 - VMAF.
+    Vmaf = 5,
+}
+
+impl Tune {
+    pub const ALL: [Tune; 6] = [
+        Tune::Psnr,
+        Tune::Vq,
+        Tune::Ssim,
+        Tune::Iq,
+        Tune::MsSsim,
+        Tune::Vmaf,
+    ];
+
+    /// UI label, wording taken from `--full-help`.
+    pub fn label(self) -> &'static str {
+        match self {
+            Tune::Vq => "0 - VQ (visual quality)",
+            Tune::Psnr => "1 - PSNR (encoder default)",
+            Tune::Ssim => "2 - SSIM",
+            Tune::Iq => "3 - IQ (image quality)",
+            Tune::MsSsim => "4 - MS_SSIM (SSIMULACRA2 tuned)",
+            Tune::Vmaf => "5 - VMAF",
+        }
+    }
+
+    pub fn as_flag(self) -> String {
+        (self as u8).to_string()
+    }
+}
+
 /// Output container. The encoder writes WebM natively; MKV is produced by a
 /// second ffmpeg copy-mux of the WebM plus the source's audio/subtitle
 /// streams (no re-encode). AV1 is valid in both containers.
@@ -214,6 +261,8 @@ impl GrainSettings {
 #[serde(default)]
 pub struct EncodeSettings {
     pub speed: Speed,
+    /// `--tune` optimization target (encoder default: PSNR).
+    pub tune: Tune,
     /// Final output container (WebM natively, MKV via ffmpeg copy-mux).
     pub container: Container,
     pub rate_control: RateControl,
@@ -562,6 +611,10 @@ pub fn build_encode_args(
         output.display().to_string(),
         "--speed".to_string(),
         settings.speed.as_str().to_string(),
+        // Always explicit: `--tune` defaults to 1 (PSNR), passing it keeps
+        // the log self-descriptive whatever the user picked.
+        "--tune".to_string(),
+        settings.tune.as_flag(),
         // Takes a value: 1 = do not print the encoder parameters block.
         "--hide-banner".to_string(),
         "1".to_string(),
@@ -655,6 +708,7 @@ mod tests {
     fn settings() -> EncodeSettings {
         EncodeSettings {
             speed: Speed::Fast,
+            tune: Tune::Psnr,
             container: Container::WebM,
             rate_control: RateControl::Crf,
             crf: 32.0,
@@ -700,6 +754,48 @@ mod tests {
         assert!(joined.contains("--crf 32"), "{joined}");
         assert!(joined.contains("--hide-banner 1"), "{joined}");
         assert!(!joined.contains("--mbr"), "{joined}");
+    }
+
+    #[test]
+    fn tune_flag_always_present() {
+        // Default = the encoder's own default (1, PSNR): old job files
+        // without the field keep their exact previous behaviour.
+        let joined = build_encode_args(
+            &settings(),
+            std::path::Path::new("in.mkv"),
+            std::path::Path::new("out.webm"),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .join(" ");
+        assert!(joined.contains("--tune 1"), "{joined}");
+
+        for (tune, value) in [
+            (Tune::Vq, "0"),
+            (Tune::Psnr, "1"),
+            (Tune::Ssim, "2"),
+            (Tune::Iq, "3"),
+            (Tune::MsSsim, "4"),
+            (Tune::Vmaf, "5"),
+        ] {
+            let mut s = settings();
+            s.tune = tune;
+            let joined = build_encode_args(
+                &s,
+                std::path::Path::new("in.mkv"),
+                std::path::Path::new("out.webm"),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .join(" ");
+            assert!(joined.contains(&format!("--tune {value}")), "{joined}");
+        }
     }
 
     #[test]

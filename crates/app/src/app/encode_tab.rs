@@ -13,7 +13,7 @@ use eframe::egui;
 use essencoder_core::boost::BoostMetric;
 use essencoder_core::crop::CropSettings;
 use essencoder_core::encode::{
-    build_encode_args, build_mux_args, Container, GrainMode, RateControl, SampleRange, Speed,
+    build_encode_args, build_mux_args, Container, GrainMode, RateControl, SampleRange, Speed, Tune,
 };
 use essencoder_core::filters::{render_vpy, FilterOrder, FilterSettings, ResizeKernel};
 use essencoder_core::probe::VideoInfo;
@@ -818,7 +818,7 @@ pub(super) fn progress_text(p: &EncodeProgress, total: u64, done: u64) -> String
     }
     let stage_label = match p.stage {
         essencoder_core::progress::ProgressStage::FastPass => " (fast pass)",
-        essencoder_core::progress::ProgressStage::Scoring => " (scoring, every 3rd frame)",
+        essencoder_core::progress::ProgressStage::Scoring => " (scoring)",
         _ => "",
     };
     let total_text = if total > 0 {
@@ -843,6 +843,15 @@ pub(super) fn progress_text(p: &EncodeProgress, total: u64, done: u64) -> String
             "{done} / {total_text} frames    {:.1} fps    {:.0} kb/s    {:.1} MB    ETA {eta}",
             p.fps, p.kbps, p.size_mb
         )
+    }
+}
+
+/// Label for the Auto-Boost scoring precision combo.
+fn sample_step_label(step: u32) -> String {
+    match step {
+        1 => "every frame".to_string(),
+        2 => "every 2nd frame".to_string(),
+        n => format!("1 in {n} (upstream default)"),
     }
 }
 
@@ -993,6 +1002,27 @@ impl EssenCoderApp {
                                         &mut self.encode.settings.speed,
                                         speed,
                                         speed.as_str(),
+                                    );
+                                }
+                            });
+                        ui.end_row();
+
+                        ui.label("Tune")
+                            .on_hover_text(
+                                "--tune: \"optimize the encoding process for different\n\
+                                 desired outcomes\" (encoder's own words). PSNR is the\n\
+                                 encoder's default and what the Essential author uses for\n\
+                                 video; the other targets shift internal decisions toward\n\
+                                 that metric. Change only if you know why.",
+                            );
+                        egui::ComboBox::from_id_salt("tune_combo")
+                            .selected_text(self.encode.settings.tune.label())
+                            .show_ui(ui, |ui| {
+                                for tune in Tune::ALL {
+                                    ui.selectable_value(
+                                        &mut self.encode.settings.tune,
+                                        tune,
+                                        tune.label(),
                                     );
                                 }
                             });
@@ -1334,6 +1364,31 @@ impl EssenCoderApp {
                                             &mut self.encode.settings.boost.metric,
                                             metric,
                                             metric.as_str(),
+                                        );
+                                    }
+                                });
+                            ui.end_row();
+
+                            ui.label("Scoring precision")
+                                .on_hover_text(
+                                    "How many frames the scoring stage measures: one every\n\
+                                     3 frames (the upstream algorithm's default) every 2, or\n\
+                                     every frame. Denser scoring is slightly more accurate\n\
+                                     on short or mixed scenes and costs proportionally more\n\
+                                     on the scoring stage only - the final encode is\n\
+                                     unaffected. Applies to new analysis runs (a resumed\n\
+                                     job keeps the step of its existing scores).",
+                                );
+                            egui::ComboBox::from_id_salt("boost_step_combo")
+                                .selected_text(sample_step_label(
+                                    self.encode.settings.boost.sample_step,
+                                ))
+                                .show_ui(ui, |ui| {
+                                    for step in [3u32, 2, 1] {
+                                        ui.selectable_value(
+                                            &mut self.encode.settings.boost.sample_step,
+                                            step,
+                                            sample_step_label(step),
                                         );
                                     }
                                 });
@@ -3493,10 +3548,7 @@ mod tests {
         running.frames_done = 300;
         running.fps = 35.0;
         let t = progress_text(&running, 503, 300);
-        assert!(
-            t.starts_with("analyzing (scoring, every 3rd frame) 300 / 503 frames"),
-            "{t}"
-        );
+        assert!(t.starts_with("analyzing (scoring) 300 / 503 frames"), "{t}");
         // Grain: plain text, no bar, no misleading zero counts.
         let t = progress_text(
             &essencoder_core::progress::stage_start(1507, ProgressStage::GrainTable),
