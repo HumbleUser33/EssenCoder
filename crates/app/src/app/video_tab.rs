@@ -1,10 +1,12 @@
 //! Video page: pick the source file and show everything the probe knows
-//! about it (dimensions, colors, HDR / Dolby Vision, track counts).
+//! about it - container, the main video stream, HDR / Dolby Vision
+//! metadata, every audio and subtitle track, and the chapters.
 
 use std::path::Path;
 
 use eframe::egui;
 use essencoder_core::encode::Container;
+use essencoder_core::probe::{Track, VideoInfo};
 
 use super::encode_tab::{default_output, fmt_secs, probe_ffprobe};
 use super::{EssenCoderApp, WorkerEvent};
@@ -49,46 +51,20 @@ impl EssenCoderApp {
                 if let Some(err) = &self.encode.probe_error {
                     ui.colored_label(egui::Color32::from_rgb(230, 140, 90), err);
                 }
-                if let Some(info) = &self.encode.info {
-                    egui::Grid::new("source_info")
-                        .num_columns(4)
-                        .spacing([16.0, 4.0])
-                        .show(ui, |ui| {
-                            let frames = info
-                                .frame_count
-                                .map(|n| n.to_string())
-                                .unwrap_or_else(|| "?".to_string());
-                            ui.label(format!("{} x {}", info.width, info.height));
-                            ui.label(format!("{:.3} fps", info.fps));
-                            ui.label(format!("{}-bit", info.bit_depth));
-                            ui.label(info.codec.to_uppercase());
-                            ui.end_row();
-                            ui.label(format!("length {}", fmt_secs(info.duration_secs)));
-                            ui.label(format!("{frames} frames"));
-                            ui.label(
-                                info.bit_rate_kbps
-                                    .map(|kbps| format!("{:.1} Mb/s source", kbps as f64 / 1000.0))
-                                    .unwrap_or_else(|| "bitrate ?".to_string()),
-                            );
-                            ui.label(match self.encode.settings.container {
-                                Container::Mkv => format!(
-                                    "{} audio + {} subtitle track(s) (copied into the MKV)",
-                                    info.audio_streams, info.subtitle_streams
-                                ),
-                                Container::WebM => format!(
-                                    "{} audio + {} subtitle track(s) (WebM output: video only)",
-                                    info.audio_streams, info.subtitle_streams
-                                ),
-                            });
-                            ui.end_row();
-                            ui.weak(&info.color);
-                        });
-                    // Show what the filter pipeline (crop / resize) will do.
-                    let out = self
-                        .encode
-                        .settings
-                        .filters
-                        .output_size(info.width, info.height);
+                let Some(info) = &self.encode.info else {
+                    ui.weak(
+                        "Open a file to see what it holds: container, streams, HDR metadata, \
+                         audio and subtitle tracks, chapters.",
+                    );
+                    return;
+                };
+
+                file_card(ui, info);
+                video_card(ui, info);
+                let filters = &self.encode.settings.filters;
+                if filters.active() || filters.crop.is_active() {
+                    // What the filter chain will hand to the encoder.
+                    let out = filters.output_size(info.width, info.height);
                     if out != (info.width, info.height) {
                         ui.weak(format!(
                             "encode size: {} x {} (crop / resize applied)",
@@ -96,12 +72,24 @@ impl EssenCoderApp {
                         ));
                     }
                 }
+                if info.hdr.label() != "SDR" {
+                    hdr_card(ui, info);
+                }
+                // Copy-mux keeps the tracks; a WebM output cannot hold them.
+                let note = match self.encode.settings.container {
+                    Container::Mkv => "copied as-is",
+                    Container::WebM => "dropped (WebM output is video-only)",
+                };
+                tracks_card(ui, "Audio tracks", &info.audio, note);
+                tracks_card(ui, "Subtitle tracks", &info.subtitles, note);
+                chapters_card(ui, info);
             });
 
         if want_open {
             self.open_video_dialog(ctx);
         }
     }
+
     fn open_video_dialog(&mut self, ctx: &egui::Context) {
         let picked = rfd::FileDialog::new()
             .add_filter("Video", &["mkv", "mp4", "webm", "m2ts", "ts", "avi", "mov"])
@@ -140,5 +128,243 @@ impl EssenCoderApp {
             tx.send(event).ok();
             ctx.request_repaint();
         });
+    }
+}
+
+/// Container level facts: name, size, length, overall bitrate, muxer.
+fn file_card(ui: &mut egui::Ui, info: &VideoInfo) {
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.strong("File");
+        egui::Grid::new("video_file")
+            .num_columns(4)
+            .spacing([16.0, 4.0])
+            .show(ui, |ui| {
+                let format = if info.format_name.is_empty() {
+                    "?".to_string()
+                } else {
+                    info.format_name.clone()
+                };
+                ui.label(format);
+                ui.label(fmt_size(info.file_size_bytes));
+                ui.label(format!("length {}", fmt_secs(info.duration_secs)));
+                ui.label(
+                    info.bit_rate_kbps
+                        .map(|kbps| format!("{:.1} Mb/s overall", kbps as f64 / 1000.0))
+                        .unwrap_or_else(|| "bitrate ?".to_string()),
+                );
+                ui.end_row();
+
+                // The muxer is the one piece of provenance worth reading.
+                let muxer = info
+                    .format_tags
+                    .iter()
+                    .find(|(key, _)| {
+                        let key = key.to_ascii_uppercase();
+                        key == "MUXINGAPP" || key == "ENCODER" || key == "WRITING APP"
+                    })
+                    .map(|(_, value)| value.clone())
+                    .unwrap_or_else(|| "muxer unknown".to_string());
+                ui.weak(egui::RichText::new(muxer).small());
+            });
+        if !info.format_tags.is_empty() {
+            ui.collapsing(
+                format!("Container tags ({})", info.format_tags.len()),
+                |ui| {
+                    egui::Grid::new("video_format_tags")
+                        .num_columns(2)
+                        .spacing([12.0, 2.0])
+                        .show(ui, |ui| {
+                            for (key, value) in &info.format_tags {
+                                ui.monospace(egui::RichText::new(key).small());
+                                ui.monospace(egui::RichText::new(value).small());
+                                ui.end_row();
+                            }
+                        });
+                },
+            );
+        }
+    });
+}
+
+/// The main video stream: what the encoder will actually receive.
+fn video_card(ui: &mut egui::Ui, info: &VideoInfo) {
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.strong("Video stream");
+        egui::Grid::new("video_stream")
+            .num_columns(4)
+            .spacing([16.0, 4.0])
+            .show(ui, |ui| {
+                ui.strong(format!(
+                    "{}{}",
+                    info.codec.to_uppercase(),
+                    info.profile
+                        .as_deref()
+                        .map(|p| format!(" {p}"))
+                        .unwrap_or_default()
+                ));
+                ui.strong(format!("{} x {}", info.width, info.height));
+                ui.label(format!("{:.3} fps", info.fps));
+                ui.label(
+                    info.frame_count
+                        .map(|n| format!("{n} frames"))
+                        .unwrap_or_else(|| "frame count ?".to_string()),
+                );
+                ui.end_row();
+
+                ui.label(format!(
+                    "{} - {}-bit - {}",
+                    info.chroma(),
+                    info.bit_depth,
+                    info.pix_fmt
+                ));
+                ui.label(
+                    info.field_order
+                        .as_deref()
+                        .map(|f| {
+                            if f == "progressive" {
+                                "progressive".to_string()
+                            } else {
+                                format!("interlaced ({f})")
+                            }
+                        })
+                        .unwrap_or_else(|| "field order ?".to_string()),
+                );
+                let dar = info
+                    .display_aspect()
+                    .map(|d| format!(" -> displays as {d}"))
+                    .unwrap_or_default();
+                ui.label(format!(
+                    "pixel aspect {}{dar}",
+                    info.sample_aspect_ratio.as_deref().unwrap_or("not set")
+                ));
+                ui.label(format!(
+                    "ffprobe stream #{}",
+                    info.stream_index.unwrap_or(0)
+                ));
+                ui.end_row();
+                ui.weak(&info.color);
+            });
+    });
+}
+
+/// HDR / Dolby Vision metadata, including the mastering display when the
+/// probe found it (that part lives in the decoded frames, not the container).
+fn hdr_card(ui: &mut egui::Ui, info: &VideoInfo) {
+    let hdr = &info.hdr;
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.colored_label(egui::Color32::from_rgb(255, 190, 90), hdr.label());
+            if hdr.hdr10_plus {
+                ui.colored_label(
+                    egui::Color32::from_rgb(255, 190, 90),
+                    "HDR10+ (dynamic metadata)",
+                );
+            }
+        });
+        if let Some(p) = hdr.dovi_profile {
+            let line = match hdr.dovi_bl_compatibility {
+                Some(c) => format!(
+                    "Dolby Vision profile {p}: the base layer is readable by a plain HDR10 \
+                     player (compatibility id {c})"
+                ),
+                None => format!("Dolby Vision profile {p}"),
+            };
+            ui.label(line);
+        }
+        if let Some(md) = &hdr.mastering {
+            // Units verified against the encoder's own parser (see
+            // HdrMeta::build_args in core/src/encode.rs): coordinates are
+            // in 0.00002 steps, luminance in 0.0001 cd/m2 steps.
+            let c = |v: u16| (v as f64 / 50000.0).to_string();
+            ui.label(format!(
+                "mastering display - red ({},{})  green ({},{})  blue ({},{})  white ({},{})",
+                c(md.r_x),
+                c(md.r_y),
+                c(md.g_x),
+                c(md.g_y),
+                c(md.b_x),
+                c(md.b_y),
+                c(md.wp_x),
+                c(md.wp_y)
+            ));
+            ui.label(format!(
+                "mastering luminance {} - {} cd/m2",
+                md.min_luminance as f64 / 10000.0,
+                md.max_luminance as f64 / 10000.0
+            ));
+        }
+        if hdr.max_cll > 0 || hdr.max_fall > 0 {
+            ui.label(format!(
+                "content light level - MaxCLL {} / MaxFALL {} cd/m2",
+                hdr.max_cll, hdr.max_fall
+            ));
+        }
+    });
+}
+
+/// Audio or subtitle tracks, one row each.
+fn tracks_card(ui: &mut egui::Ui, title: &str, tracks: &[Track], fate: &str) {
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.strong(title);
+            ui.weak(format!("{}", tracks.len()));
+        });
+        if tracks.is_empty() {
+            ui.weak("none in this file");
+            return;
+        }
+        egui::Grid::new(format!("tracks_{title}"))
+            .num_columns(3)
+            .spacing([12.0, 3.0])
+            .show(ui, |ui| {
+                for track in tracks {
+                    ui.monospace(format!("#{}", track.index));
+                    ui.label(track.describe());
+                    ui.weak(egui::RichText::new(fate).small());
+                    ui.end_row();
+                }
+            });
+    });
+}
+
+fn chapters_card(ui: &mut egui::Ui, info: &VideoInfo) {
+    if info.chapters.is_empty() {
+        return;
+    }
+    ui.collapsing(format!("Chapters ({})", info.chapters.len()), |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt("chapters_scroll")
+            .max_height(220.0)
+            .show(ui, |ui| {
+                for (i, chapter) in info.chapters.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.monospace(format!("{:>2}", i + 1));
+                        ui.monospace(fmt_secs(chapter.start_secs));
+                        ui.label(
+                            chapter
+                                .title
+                                .clone()
+                                .unwrap_or_else(|| "(untitled)".to_string()),
+                        );
+                    });
+                }
+            });
+    });
+}
+
+/// "1.23 GB" / "842 MB" / "size ?" when the probe has no size.
+fn fmt_size(bytes: Option<u64>) -> String {
+    let Some(bytes) = bytes else {
+        return "size ?".to_string();
+    };
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.0} MB", b / MB)
+    } else {
+        format!("{:.0} KB", b / 1024.0)
     }
 }

@@ -39,6 +39,88 @@ pub struct VideoInfo {
     /// ffprobe index of the main video stream (used to select it again for
     /// the first-frame side-data probe; cover art can be `v:0` in some MKV).
     pub stream_index: Option<u32>,
+    /// Container name as ffprobe reports it ("matroska,webm").
+    pub format_name: String,
+    /// File size in bytes, when the probe exposes it.
+    pub file_size_bytes: Option<u64>,
+    /// Decoder profile of the main video stream ("Main 10@L5.1@High").
+    pub profile: Option<String>,
+    /// ffprobe `field_order`: "progressive", "tt", "bb"...
+    pub field_order: Option<String>,
+    /// Pixel aspect ratio ("1:1" means square pixels).
+    pub sample_aspect_ratio: Option<String>,
+    /// Audio tracks, in stream order.
+    pub audio: Vec<Track>,
+    /// Subtitle tracks, in stream order.
+    pub subtitles: Vec<Track>,
+    /// Chapters: empty when the file has none.
+    pub chapters: Vec<Chapter>,
+    /// Container-level tags, sorted by key (title, encoder, muxing app...).
+    pub format_tags: Vec<(String, String)>,
+}
+
+/// One audio or subtitle track, as the Video page lists it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Track {
+    pub index: u32,
+    pub codec: String,
+    /// Decoder profile when ffprobe reports one ("DTS-HD MA", "HE-AAC"...).
+    pub profile: Option<String>,
+    /// ISO language tag from the container ("fre", "eng"...).
+    pub language: Option<String>,
+    pub title: Option<String>,
+    pub default: bool,
+    pub forced: bool,
+    /// Audio only.
+    pub channels: Option<u32>,
+    /// Audio only, Hz.
+    pub sample_rate: Option<u32>,
+    pub bit_rate_kbps: Option<u64>,
+}
+
+impl Track {
+    /// "fre - DTS-HD MA 5.1 channels" style one-liner.
+    pub fn describe(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(lang) = &self.language {
+            parts.push(lang.clone());
+        }
+        parts.push(self.codec.clone());
+        if let Some(p) = &self.profile {
+            parts.push(p.clone());
+        }
+        if let Some(ch) = self.channels {
+            parts.push(format!("{ch} ch"));
+        }
+        if let Some(sr) = self.sample_rate {
+            parts.push(format!("{} kHz", sr / 1000));
+        }
+        if let Some(kbps) = self.bit_rate_kbps {
+            parts.push(format!("{kbps} kb/s"));
+        }
+        let mut line = parts.join(" - ");
+        if let Some(title) = &self.title {
+            line.push_str(&format!("  \"{title}\""));
+        }
+        let mut flags = String::new();
+        if self.default {
+            flags.push_str(" default");
+        }
+        if self.forced {
+            flags.push_str(" forced");
+        }
+        if !flags.is_empty() {
+            line.push_str(&format!(" ({})", flags.trim()));
+        }
+        line
+    }
+}
+
+/// One chapter: start time and title.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Chapter {
+    pub start_secs: f64,
+    pub title: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -106,6 +188,65 @@ impl VideoInfo {
     pub fn dovi_label(&self) -> Option<String> {
         self.hdr.dovi_profile.map(|p| format!("Dolby Vision P{p}"))
     }
+
+    /// Chroma subsampling of the main video, read from the pixel format.
+    pub fn chroma(&self) -> &'static str {
+        chroma_subsampling(&self.pix_fmt)
+    }
+
+    /// Display aspect ratio (pixels scaled by the sample aspect ratio),
+    /// reduced to small numbers: "4:3" for anamorphic DVD, "16:9" for a
+    /// normal file. The exact fraction - never snapped to a nearby standard
+    /// ratio. `None` when no SAR is reported or it is not parseable.
+    pub fn display_aspect(&self) -> Option<String> {
+        let sar = self.sample_aspect_ratio.as_deref()?;
+        let (num, den) = sar.split_once(':')?;
+        let (mut a, mut b): (u64, u64) = (num.parse().ok()?, den.parse().ok()?);
+        if a == 0 || b == 0 {
+            return None;
+        }
+        // width * SAR, as a fraction, then reduce.
+        a *= u64::from(self.width);
+        b *= u64::from(self.height);
+        let g = gcd(a, b);
+        let (x, y) = (a / g, b / g);
+        // Anything that needs four-digit numbers is noise, not a ratio.
+        if x > 1000 || y > 1000 {
+            return None;
+        }
+        Some(format!("{x}:{y}"))
+    }
+}
+
+fn gcd(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
+/// `yuv420p10le` -> "4:2:0", `yuv444p` -> "4:4:4"... Unknown formats -> "?".
+pub fn chroma_subsampling(pix_fmt: &str) -> &'static str {
+    if pix_fmt.starts_with("gray") || pix_fmt.starts_with("mono") {
+        "4:0:0 (gray)"
+    } else if pix_fmt.starts_with("gbr") || pix_fmt.starts_with("rgb") || pix_fmt.starts_with("bgr")
+    {
+        "4:4:4 (RGB)"
+    } else if pix_fmt.contains("444") {
+        "4:4:4"
+    } else if pix_fmt.contains("440") {
+        "4:4:0"
+    } else if pix_fmt.contains("422") {
+        "4:2:2"
+    } else if pix_fmt.contains("420") {
+        "4:2:0"
+    } else if pix_fmt.contains("411") {
+        "4:1:1"
+    } else if pix_fmt == "nv12" || pix_fmt == "nv21" {
+        "4:2:0"
+    } else {
+        "?"
+    }
 }
 
 // ---- raw ffprobe shapes -------------------------------------------------
@@ -115,6 +256,8 @@ struct RawProbe {
     #[serde(default)]
     streams: Vec<RawStream>,
     format: Option<RawFormat>,
+    #[serde(default)]
+    chapters: Vec<RawChapter>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -123,6 +266,8 @@ struct RawStream {
     index: Option<u32>,
     codec_name: Option<String>,
     codec_type: Option<String>,
+    /// Decoder profile ("Main 10", "DTS-HD MA"...) - only some codecs report it.
+    profile: Option<String>,
     width: Option<u64>,
     height: Option<u64>,
     pix_fmt: Option<String>,
@@ -132,6 +277,11 @@ struct RawStream {
     color_primaries: Option<String>,
     avg_frame_rate: Option<String>,
     r_frame_rate: Option<String>,
+    field_order: Option<String>,
+    sample_aspect_ratio: Option<String>,
+    channels: Option<u64>,
+    sample_rate: Option<String>,
+    bit_rate: Option<String>,
     #[serde(default)]
     nb_frames: Value,
     duration: Option<String>,
@@ -144,15 +294,51 @@ struct RawStream {
 #[derive(Debug, Deserialize, Default)]
 struct RawDisposition {
     attached_pic: Option<u32>,
+    default: Option<u32>,
+    forced: Option<u32>,
 }
 
 #[derive(Debug, Deserialize, Default)]
 struct RawFormat {
+    format_name: Option<String>,
     duration: Option<String>,
     bit_rate: Option<String>,
+    /// File size in bytes (as a string, ffprobe style).
+    size: Option<String>,
+    tags: Option<HashMap<String, String>>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct RawChapter {
+    start_time: Option<String>,
+    tags: Option<HashMap<String, String>>,
 }
 
 // ---- parsing ------------------------------------------------------------
+
+/// Turns one ffprobe audio or subtitle stream into a [`Track`].
+fn to_track(s: &RawStream) -> Track {
+    let tags = s.tags.clone().unwrap_or_default();
+    let tag = |key: &str| non_empty(tags.get(key).cloned());
+    Track {
+        index: s.index.unwrap_or(0),
+        codec: s.codec_name.clone().unwrap_or_else(|| "?".to_string()),
+        profile: non_empty(s.profile.clone()),
+        // "und" (undetermined) is noise on screen; MKV tags are usually
+        // already three-letter ISO codes ("fre", "eng").
+        language: tag("language").filter(|l| l != "und"),
+        title: tag("title"),
+        default: s.disposition.as_ref().and_then(|d| d.default) == Some(1),
+        forced: s.disposition.as_ref().and_then(|d| d.forced) == Some(1),
+        channels: s.channels.map(|c| c as u32),
+        sample_rate: s.sample_rate.as_deref().and_then(|v| v.parse().ok()),
+        bit_rate_kbps: s
+            .bit_rate
+            .as_deref()
+            .and_then(|v| v.parse::<f64>().ok())
+            .map(|bps| (bps / 1000.0).round() as u64),
+    }
+}
 
 /// Builds a [`VideoInfo`] from ffprobe JSON text.
 pub fn parse_ffprobe_json(text: &str) -> Result<VideoInfo> {
@@ -166,16 +352,18 @@ pub fn parse_ffprobe_json(text: &str) -> Result<VideoInfo> {
         .max_by_key(|s| (s.width.unwrap_or(0)).saturating_mul(s.height.unwrap_or(0)))
         .context("no video stream found")?;
 
-    let audio_streams = raw
+    let audio: Vec<Track> = raw
         .streams
         .iter()
         .filter(|s| s.codec_type.as_deref() == Some("audio"))
-        .count();
-    let subtitle_streams = raw
+        .map(to_track)
+        .collect();
+    let subtitles: Vec<Track> = raw
         .streams
         .iter()
         .filter(|s| s.codec_type.as_deref() == Some("subtitle"))
-        .count();
+        .map(to_track)
+        .collect();
 
     let pix_fmt = video.pix_fmt.clone().unwrap_or_default();
     let frame_count = value_as_u64(&video.nb_frames).or_else(|| {
@@ -253,6 +441,29 @@ pub fn parse_ffprobe_json(text: &str) -> Result<VideoInfo> {
     .collect::<Vec<_>>()
     .join(" / ");
 
+    let mut format_tags: Vec<(String, String)> = raw
+        .format
+        .as_ref()
+        .and_then(|f| f.tags.clone())
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    format_tags.sort_by_key(|(key, _)| key.to_lowercase());
+
+    let chapters = raw
+        .chapters
+        .iter()
+        .map(|c| Chapter {
+            start_secs: c.start_time.as_deref().map(parse_hms).unwrap_or(0.0),
+            title: c
+                .tags
+                .as_ref()
+                .and_then(|t| t.get("title"))
+                .filter(|s| !s.is_empty())
+                .cloned(),
+        })
+        .collect();
+
     Ok(VideoInfo {
         codec: video.codec_name.clone().unwrap_or_else(|| "?".to_string()),
         width: video.width.unwrap_or(0) as u32,
@@ -271,9 +482,26 @@ pub fn parse_ffprobe_json(text: &str) -> Result<VideoInfo> {
         color_matrix: non_empty(video.color_space.clone()),
         color_range: non_empty(video.color_range.clone()),
         hdr,
-        audio_streams,
-        subtitle_streams,
+        audio_streams: audio.len(),
+        subtitle_streams: subtitles.len(),
         stream_index: video.index,
+        format_name: raw
+            .format
+            .as_ref()
+            .and_then(|f| f.format_name.clone())
+            .unwrap_or_default(),
+        file_size_bytes: raw
+            .format
+            .as_ref()
+            .and_then(|f| f.size.as_ref())
+            .and_then(|v| v.parse().ok()),
+        profile: non_empty(video.profile.clone()),
+        field_order: non_empty(video.field_order.clone()),
+        sample_aspect_ratio: non_empty(video.sample_aspect_ratio.clone()),
+        audio,
+        subtitles,
+        chapters,
+        format_tags,
     })
 }
 
@@ -433,6 +661,8 @@ mod tests {
                 "color_primaries": "bt2020",
                 "avg_frame_rate": "24000/1001",
                 "time_base": "1/1000",
+                "field_order": "progressive",
+                "sample_aspect_ratio": "1:1",
                 "disposition": { "default": 1, "attached_pic": 0 },
                 "tags": {
                     "BPS": "84973119",
@@ -453,7 +683,19 @@ mod tests {
                 "index": 2,
                 "codec_name": "dts",
                 "profile": "DTS-HD MA",
-                "codec_type": "audio"
+                "codec_type": "audio",
+                "channels": 6,
+                "sample_rate": "48000",
+                "bit_rate": "3891000",
+                "disposition": { "default": 1, "forced": 0 },
+                "tags": { "language": "eng", "title": "Commentary" }
+            },
+            {
+                "index": 3,
+                "codec_name": "srt",
+                "codec_type": "subtitle",
+                "disposition": { "default": 0, "forced": 1 },
+                "tags": { "language": "und" }
             },
             {
                 "index": 9,
@@ -464,9 +706,24 @@ mod tests {
                 "disposition": { "attached_pic": 1 }
             }
         ],
+        "chapters": [
+            {
+                "start_time": "00:00:00.000000",
+                "tags": { "title": "Opening" }
+            },
+            {
+                "start_time": "00:00:12.500000"
+            }
+        ],
         "format": {
+            "format_name": "matroska,webm",
             "duration": "47.648000",
-            "bit_rate": "95963288"
+            "bit_rate": "95963288",
+            "size": "571443200",
+            "tags": {
+                "ENCODER": "mkvmerge v86.0 ('Under Water') 64-bit",
+                "TITLE": "Sample"
+            }
         }
     }"#;
 
@@ -486,6 +743,128 @@ mod tests {
         assert!(!info.hdr.hdr10_plus);
         assert_eq!(info.dovi_label().as_deref(), Some("Dolby Vision P7"));
         assert_eq!(info.hdr.label(), "HDR - Dolby Vision (HDR10 compatible)");
+    }
+
+    #[test]
+    fn reads_the_detail_fields() {
+        let info = parse_ffprobe_json(SAMPLE_MKV).unwrap();
+        assert_eq!(info.format_name, "matroska,webm");
+        assert_eq!(info.file_size_bytes, Some(571_443_200));
+        assert_eq!(info.profile.as_deref(), Some("Main 10"));
+        assert_eq!(info.field_order.as_deref(), Some("progressive"));
+        assert_eq!(info.sample_aspect_ratio.as_deref(), Some("1:1"));
+        assert_eq!(info.chroma(), "4:2:0");
+        assert_eq!(info.display_aspect().as_deref(), Some("16:9"));
+        // Container tags arrive sorted by key.
+        assert_eq!(
+            info.format_tags,
+            vec![
+                (
+                    "ENCODER".to_string(),
+                    "mkvmerge v86.0 ('Under Water') 64-bit".to_string()
+                ),
+                ("TITLE".to_string(), "Sample".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn lists_audio_and_subtitle_tracks() {
+        let info = parse_ffprobe_json(SAMPLE_MKV).unwrap();
+        assert_eq!(info.audio.len(), 1);
+        let audio = &info.audio[0];
+        assert_eq!((audio.index, audio.codec.as_str()), (2, "dts"));
+        assert_eq!(audio.profile.as_deref(), Some("DTS-HD MA"));
+        assert_eq!(audio.language.as_deref(), Some("eng"));
+        assert_eq!(audio.title.as_deref(), Some("Commentary"));
+        assert_eq!((audio.channels, audio.sample_rate), (Some(6), Some(48_000)));
+        assert_eq!(audio.bit_rate_kbps, Some(3891));
+        assert!(audio.default);
+        assert!(!audio.forced);
+        assert_eq!(
+            audio.describe(),
+            "eng - dts - DTS-HD MA - 6 ch - 48 kHz - 3891 kb/s  \"Commentary\" (default)"
+        );
+
+        assert_eq!(info.subtitles.len(), 1);
+        let sub = &info.subtitles[0];
+        assert_eq!((sub.index, sub.codec.as_str()), (3, "srt"));
+        // "und" (undetermined) is dropped, the forced flag is kept.
+        assert_eq!(sub.language, None);
+        assert!(sub.forced && !sub.default);
+
+        assert_eq!(info.audio_streams, 1);
+        assert_eq!(info.subtitle_streams, 1);
+    }
+
+    #[test]
+    fn reads_chapters() {
+        let info = parse_ffprobe_json(SAMPLE_MKV).unwrap();
+        assert_eq!(info.chapters.len(), 2);
+        assert_eq!(info.chapters[0].title.as_deref(), Some("Opening"));
+        assert!((info.chapters[1].start_secs - 12.5).abs() < 0.001);
+        assert_eq!(info.chapters[1].title, None);
+    }
+
+    #[test]
+    fn missing_details_stay_empty() {
+        // An old file probed without -show_chapters, no SAR, no tags: every
+        // new field must simply be absent, never a parse error.
+        let json = r#"{
+            "streams": [{
+                "index": 0,
+                "codec_name": "mpeg2video",
+                "codec_type": "video",
+                "width": 720,
+                "height": 576,
+                "pix_fmt": "yuv420p",
+                "avg_frame_rate": "25/1"
+            }]
+        }"#;
+        let info = parse_ffprobe_json(json).unwrap();
+        assert_eq!(info.format_name, "");
+        assert_eq!(info.file_size_bytes, None);
+        assert_eq!(info.profile, None);
+        assert_eq!(info.display_aspect(), None);
+        assert!(info.chapters.is_empty() && info.format_tags.is_empty());
+        assert!(info.audio.is_empty() && info.subtitles.is_empty());
+    }
+
+    #[test]
+    fn anamorphic_pixels_give_the_display_ratio() {
+        // DVD PAL 4:3: 704x576 with 12:11 pixels -> exactly 4:3.
+        let json = r#"{
+            "streams": [{
+                "index": 0,
+                "codec_name": "mpeg2video",
+                "codec_type": "video",
+                "width": 704,
+                "height": 576,
+                "sample_aspect_ratio": "12:11",
+                "pix_fmt": "yuv420p"
+            }]
+        }"#;
+        let info = parse_ffprobe_json(json).unwrap();
+        assert_eq!(info.display_aspect().as_deref(), Some("4:3"));
+
+        // The number is the exact reduced ratio, never a "close" standard
+        // one: 720x576 with 16:11 pixels really is 20:11 (1.82), which a
+        // player shows on a 16:9 screen.
+        let json = json.replace("704", "720").replace("12:11", "16:11");
+        let info = parse_ffprobe_json(&json).unwrap();
+        assert_eq!(info.display_aspect().as_deref(), Some("20:11"));
+    }
+
+    #[test]
+    fn chroma_from_pixel_formats() {
+        assert_eq!(chroma_subsampling("yuv420p"), "4:2:0");
+        assert_eq!(chroma_subsampling("yuv420p10le"), "4:2:0");
+        assert_eq!(chroma_subsampling("yuva444p"), "4:4:4");
+        assert_eq!(chroma_subsampling("yuv422p10be"), "4:2:2");
+        assert_eq!(chroma_subsampling("nv12"), "4:2:0");
+        assert_eq!(chroma_subsampling("gbrp10le"), "4:4:4 (RGB)");
+        assert_eq!(chroma_subsampling("gray16le"), "4:0:0 (gray)");
+        assert_eq!(chroma_subsampling("whatever"), "?");
     }
 
     #[test]

@@ -740,6 +740,8 @@ pub(super) fn probe_ffprobe(ffprobe: &Path, source: &Path) -> Result<VideoInfo, 
         "json",
         "-show_streams",
         "-show_format",
+        // Chapters have their own switch; an MKV with none just yields [].
+        "-show_chapters",
         source.to_string_lossy().as_ref(),
     ]))
     .map_err(|err| format!("running ffprobe: {err}"))

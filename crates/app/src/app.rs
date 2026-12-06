@@ -425,10 +425,11 @@ mod tests {
     }
 
     /// Same, with a source and every option turned on: the pages then show
-    /// their full set of widgets (and the AV1 page its zones).
+    /// their full set of widgets (and the Video page all its detail cards).
     #[test]
     fn every_page_renders_with_a_loaded_setup() {
         use essencoder_core::encode::{Container, GrainMode, RateControl, Zone};
+        use essencoder_core::probe::{Chapter, HdrInfo, MasteringDisplay, Track};
 
         let mut app = EssenCoderApp::default();
         app.encode.source = Some(std::path::PathBuf::from("C:\\v\\Sample.mkv"));
@@ -439,6 +440,66 @@ mod tests {
             bit_depth: 10,
             fps: 23.976,
             duration_secs: 7200.0,
+            pix_fmt: "yuv420p10le".to_string(),
+            format_name: "matroska,webm".to_string(),
+            file_size_bytes: Some(18_932_115_622),
+            profile: Some("Main 10@L5.1@High".to_string()),
+            field_order: Some("progressive".to_string()),
+            sample_aspect_ratio: Some("1:1".to_string()),
+            audio: vec![Track {
+                index: 1,
+                codec: "dts".to_string(),
+                profile: Some("DTS-HD MA".to_string()),
+                language: Some("eng".to_string()),
+                title: Some("Commentary".to_string()),
+                default: true,
+                forced: false,
+                channels: Some(6),
+                sample_rate: Some(48_000),
+                bit_rate_kbps: Some(3891),
+            }],
+            subtitles: vec![Track {
+                index: 2,
+                codec: "srt".to_string(),
+                language: Some("fre".to_string()),
+                forced: true,
+                ..Default::default()
+            }],
+            chapters: vec![
+                Chapter {
+                    start_secs: 0.0,
+                    title: Some("Opening".to_string()),
+                },
+                Chapter {
+                    start_secs: 642.5,
+                    title: None,
+                },
+            ],
+            format_tags: vec![
+                ("ENCODER".to_string(), "mkvmerge v86.0".to_string()),
+                ("TITLE".to_string(), "Sample".to_string()),
+            ],
+            hdr: HdrInfo {
+                hdr10: true,
+                hdr10_plus: true,
+                dovi_profile: Some(7),
+                dovi_bl_compatibility: Some(6),
+                mastering: Some(MasteringDisplay {
+                    r_x: 13250,
+                    r_y: 32500,
+                    g_x: 7500,
+                    g_y: 30000,
+                    b_x: 16000,
+                    b_y: 5000,
+                    wp_x: 15635,
+                    wp_y: 16500,
+                    min_luminance: 1,
+                    max_luminance: 10_000_000,
+                }),
+                max_cll: 1000,
+                max_fall: 400,
+                ..Default::default()
+            },
             ..Default::default()
         });
         app.encode.settings.container = Container::Mkv;
