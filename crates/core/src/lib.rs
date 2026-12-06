@@ -12,6 +12,7 @@ pub mod job;
 pub mod lineio;
 pub mod manifest;
 pub mod probe;
+pub mod profiles;
 pub mod progress;
 pub mod settings;
 pub mod version;

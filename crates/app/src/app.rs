@@ -7,6 +7,7 @@ mod crop_tab;
 mod denoise_tab;
 mod encode_tab;
 mod grain_tab;
+mod profiles_tab;
 mod queue_tab;
 mod resize_tab;
 mod tools_tab;
@@ -24,6 +25,7 @@ use encode_tab::EncodeState;
 pub(crate) use encode_tab::{spawn_worker, EncodeRun};
 use essencoder_core::probe::VideoInfo;
 use essencoder_core::progress::EncodeProgress;
+use profiles_tab::ProfilesState;
 use queue_tab::QueueState;
 
 /// Messages from background workers (network + installs + encoding).
@@ -65,10 +67,11 @@ enum Section {
     Grain,
     AutoBoost,
     Encode,
+    Profiles,
 }
 
 impl Section {
-    const ALL: [Section; 9] = [
+    const ALL: [Section; 10] = [
         Section::Tools,
         Section::Video,
         Section::Crop,
@@ -78,6 +81,7 @@ impl Section {
         Section::Grain,
         Section::AutoBoost,
         Section::Encode,
+        Section::Profiles,
     ];
 
     fn label(self) -> &'static str {
@@ -91,6 +95,7 @@ impl Section {
             Section::Grain => "Grain",
             Section::AutoBoost => "Auto-Boost",
             Section::Encode => "Encode",
+            Section::Profiles => "Profiles",
         }
     }
 }
@@ -109,6 +114,7 @@ pub struct EssenCoderApp {
     section: Section,
     encode: EncodeState,
     queue: QueueState,
+    profiles: ProfilesState,
     rx: Receiver<WorkerEvent>,
     tx: Sender<WorkerEvent>,
 }
@@ -157,6 +163,7 @@ impl Default for EssenCoderApp {
             section: Section::Tools,
             encode,
             queue,
+            profiles: ProfilesState::default(),
             rx,
             tx,
         }
@@ -326,6 +333,23 @@ impl EssenCoderApp {
             ctx.request_repaint();
         }
     }
+
+    /// One sidebar page. Separate from `eframe::App::ui` so a test can render
+    /// every page (empty state included) without opening a window.
+    fn page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, section: Section) {
+        match section {
+            Section::Tools => self.tools_tab(ui, ctx),
+            Section::Video => self.video_tab(ui, ctx),
+            Section::Crop => self.crop_tab(ui),
+            Section::Denoise => self.denoise_tab(ui),
+            Section::Resize => self.resize_tab(ui),
+            Section::Av1 => self.av1_tab(ui),
+            Section::Grain => self.grain_tab(ui),
+            Section::AutoBoost => self.boost_tab(ui),
+            Section::Encode => self.encode_page(ui, ctx),
+            Section::Profiles => self.profiles_tab(ui),
+        }
+    }
 }
 
 impl eframe::App for EssenCoderApp {
@@ -357,17 +381,7 @@ impl eframe::App for EssenCoderApp {
                         .on_hover_text(section_hint(section));
                 }
             });
-        egui::CentralPanel::default().show(ui, |ui| match self.section {
-            Section::Tools => self.tools_tab(ui, &ctx),
-            Section::Video => self.video_tab(ui, &ctx),
-            Section::Crop => self.crop_tab(ui),
-            Section::Denoise => self.denoise_tab(ui),
-            Section::Resize => self.resize_tab(ui),
-            Section::Av1 => self.av1_tab(ui),
-            Section::Grain => self.grain_tab(ui),
-            Section::AutoBoost => self.boost_tab(ui),
-            Section::Encode => self.encode_page(ui, &ctx),
-        });
+        egui::CentralPanel::default().show(ui, |ui| self.page(ui, &ctx, self.section));
     }
 }
 
@@ -383,5 +397,78 @@ fn section_hint(section: Section) -> &'static str {
         Section::Grain => "encoder grain: film grain, photon noise, grain tables",
         Section::AutoBoost => "per-scene quality equalising (CRF zones)",
         Section::Encode => "queue, progress, command line and encoder log",
+        Section::Profiles => "save and reload whole sets of settings",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every page must render in the empty state - no source loaded, tools
+    /// not installed, no profile yet. That is what a fresh portable folder
+    /// shows first, and a panic there looks like "the app does not start".
+    #[test]
+    fn every_page_renders_when_empty() {
+        let mut app = EssenCoderApp::default();
+        let ctx = egui::Context::default();
+        for section in Section::ALL {
+            app.section = section;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let ctx = ui.ctx().clone();
+                app.page(ui, &ctx, section);
+            });
+            // No painter in a test: the font/texture deltas are dropped on
+            // purpose (epaint asserts they were handled otherwise).
+            out.textures_delta.clear();
+        }
+    }
+
+    /// Same, with a source and every option turned on: the pages then show
+    /// their full set of widgets (and the AV1 page its zones).
+    #[test]
+    fn every_page_renders_with_a_loaded_setup() {
+        use essencoder_core::encode::{Container, GrainMode, RateControl, Zone};
+
+        let mut app = EssenCoderApp::default();
+        app.encode.source = Some(std::path::PathBuf::from("C:\\v\\Sample.mkv"));
+        app.encode.info = Some(essencoder_core::probe::VideoInfo {
+            codec: "hevc".to_string(),
+            width: 1920,
+            height: 1080,
+            bit_depth: 10,
+            fps: 23.976,
+            duration_secs: 7200.0,
+            ..Default::default()
+        });
+        app.encode.settings.container = Container::Mkv;
+        app.encode.settings.rate_control = RateControl::Vbr;
+        app.encode.settings.grain.mode = GrainMode::Table;
+        app.encode.settings.grain.table_diff = true;
+        app.encode.settings.boost.enabled = true;
+        app.encode.settings.filters.denoise.enabled = true;
+        app.encode.settings.filters.resize.enabled = true;
+        app.encode.settings.filters.crop = essencoder_core::crop::CropSettings {
+            left: 2,
+            top: 4,
+            right: 2,
+            bottom: 4,
+        };
+        app.encode.settings.zones.push(Zone {
+            start: 0,
+            end: 100,
+            quality: 22.0,
+        });
+        let ctx = egui::Context::default();
+        for section in Section::ALL {
+            app.section = section;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let ctx = ui.ctx().clone();
+                app.page(ui, &ctx, section);
+            });
+            // No painter in a test: the font/texture deltas are dropped on
+            // purpose (epaint asserts they were handled otherwise).
+            out.textures_delta.clear();
+        }
     }
 }
