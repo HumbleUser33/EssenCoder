@@ -112,7 +112,8 @@ impl EssenCoderApp {
             "ffmpeg",
             "bin/ffprobe.exe",
         ) else {
-            self.encode.probe_error = Some("ffprobe not installed - use the Tools tab".to_string());
+            self.encode.probe_error =
+                Some("ffprobe not installed - use the Tools page".to_string());
             return;
         };
         let tx = self.tx.clone();

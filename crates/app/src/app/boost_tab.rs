@@ -127,7 +127,7 @@ impl EssenCoderApp {
 
                 if self.encode.settings.boost.enabled {
                     let boost_hint = if self.encode.settings.rate_control == RateControl::Crf {
-                        "Encodes a fast analysis pass first, scores each scene against the source, then shifts that scene's CRF around your base value: hard scenes get more bits, easy ones fewer. The analysis files stay in a '<name>.abtemp' folder next to the output, so a cancelled job resumes where it stopped. Needs the vs-zip plugin (Tools tab / install script)."
+                        "Encodes a fast analysis pass first, scores each scene against the source, then shifts that scene's CRF around your base value: hard scenes get more bits, easy ones fewer. The analysis files stay in a '<name>.abtemp' folder next to the output, so a cancelled job resumes where it stopped. Needs the vs-zip plugin (Tools page / install script)."
                     } else {
                         "Auto-Boost only works with CRF rate control - switch 'Rate control' back to CRF on the AV1 page or turn it off."
                     };

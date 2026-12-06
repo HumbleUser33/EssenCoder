@@ -14,7 +14,7 @@ pub struct AppSettings {
     /// Force a specific release-asset substring for the encoder
     /// (e.g. "x86-64-v3") instead of auto-detecting the CPU variant.
     pub svt_variant_override: Option<String>,
-    /// Last used encoder-tab settings (kept between runs).
+    /// Last used settings (kept between runs).
     pub encode: crate::encode::EncodeSettings,
 }
 

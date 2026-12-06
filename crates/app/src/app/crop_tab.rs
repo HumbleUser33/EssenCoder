@@ -191,8 +191,10 @@ impl EssenCoderApp {
             return;
         };
         let (Some(ffmpeg), duration) = (self.ffmpeg_exe(), info.duration_secs) else {
-            self.encode.crop_msg =
-                Some(("ffmpeg not installed - use the Tools tab".to_string(), true));
+            self.encode.crop_msg = Some((
+                "ffmpeg not installed - use the Tools page".to_string(),
+                true,
+            ));
             return;
         };
         let (src_w, src_h) = (info.width, info.height);
@@ -304,7 +306,7 @@ impl EssenCoderApp {
         };
         let Some(ffmpeg) = self.ffmpeg_exe() else {
             self.encode.crop_preview_error =
-                Some("ffmpeg not installed - use the Tools tab".to_string());
+                Some("ffmpeg not installed - use the Tools page".to_string());
             return;
         };
         // PPM (binary P6): ffmpeg writes the decoded pixels raw, so the

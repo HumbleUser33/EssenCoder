@@ -14,7 +14,7 @@ use essencoder_core::job::{self, Job, JobState};
 use super::encode_tab::{EncodeDoneReport, EncodeRun};
 use super::EssenCoderApp;
 
-/// Screen + runtime state for the Queue tab.
+/// Screen + runtime state for the queue shown on the Encode page.
 pub struct QueueState {
     pub jobs: Vec<Job>,
     pub next_id: u64,
@@ -23,10 +23,10 @@ pub struct QueueState {
     pub running_id: Option<u64>,
     /// Keep starting queued jobs until the queue empties or the user cancels.
     pub auto: bool,
-    /// Cancel plumbing shared with the encode worker (like the Encode tab).
+    /// Cancel plumbing shared with the encode worker (like the Encode page).
     pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub pids: std::sync::Arc<std::sync::Mutex<Vec<u32>>>,
-    /// Last jobs.json save failure, shown once in the tab.
+    /// Last jobs.json save failure, shown once in the queue.
     pub persist_error: Option<String>,
 }
 
@@ -94,7 +94,7 @@ impl EssenCoderApp {
                             ui.add_enabled_ui(can_add, |ui| {
                                 if ui
                                     .button("Add current setup")
-                                    .on_hover_text("Snapshots the source (Video tab), this output and every setting (Crop / Denoise / Resize / AV1 / Grain / Auto-Boost)")
+                                    .on_hover_text("Snapshots the source (Video page), this output and every setting (Crop / Denoise / Resize / AV1 / Grain / Auto-Boost)")
                                     .clicked()
                                 {
                                     want_add = true;
@@ -130,9 +130,9 @@ impl EssenCoderApp {
 
         if self.queue.jobs.is_empty() {
             ui.weak(
-                "No jobs yet. Set up a file on the Encode tab, then click \
-                             \"Add current Encode-tab setup\" here. Jobs run one after the \
-                             other, and the list is saved between runs.",
+                "No jobs yet. Pick a file on the Video page, set the options on their own \
+                 pages, then click \"Add current setup\" above. Jobs run one after the other, \
+                 and the list is saved between runs.",
             );
         }
         for job in &self.queue.jobs {
@@ -160,7 +160,7 @@ impl EssenCoderApp {
                     }
                     JobState::Running => {
                         // Live progress of the worker (shared with
-                        // the Encode tab: only one encode runs).
+                        // the Encode page: only one encode runs).
                         let total = self
                             .encode
                             .progress
@@ -323,7 +323,7 @@ impl EssenCoderApp {
                 "",
             ) else {
                 self.queue.auto = false;
-                self.push_log("ERROR: SvtAv1EncApp.exe not found - install it on the Tools tab");
+                self.push_log("ERROR: SvtAv1EncApp.exe not found - install it on the Tools page");
                 return;
             };
             let ffprobe = essencoder_tools::binary_path(
@@ -358,7 +358,7 @@ impl EssenCoderApp {
             self.queue.running_id = Some(id);
             self.queue.cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             self.queue.pids = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-            // The Encode tab's live widgets (progress bar + log) display the
+            // The Encode page's live widgets (progress bar + log) display the
             // current encode, whoever started it.
             self.encode.progress = None;
             self.encode.total_hint = None;

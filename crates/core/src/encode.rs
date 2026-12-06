@@ -256,7 +256,7 @@ impl GrainSettings {
     }
 }
 
-/// Everything the encoder tab exposes.
+/// Everything the settings pages expose (AV1, Grain, Auto-Boost, filters).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EncodeSettings {

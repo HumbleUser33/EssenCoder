@@ -1,7 +1,7 @@
 //! Job queue model, persisted as `data/jobs.json` next to the executable.
 //!
 //! A job freezes the source, output and every encoder/filter setting taken
-//! from the Encode tab at add-time, so later UI changes never mutate it.
+//! from the current setup at add-time, so later UI changes never mutate it.
 //! Following StaxRip's lesson, the file carries a `schema_version`: jobs
 //! created by another app version may encode with different semantics, so
 //! they are refused rather than silently reinterpreted.

@@ -1,4 +1,4 @@
-//! Application state, worker-thread plumbing and the tab bar.
+//! Application state, worker-thread plumbing and the sidebar navigation.
 
 mod av1_tab;
 mod boost_passes;
@@ -226,7 +226,7 @@ impl EssenCoderApp {
             }
             tx.send(WorkerEvent::Plans(plans)).ok();
             // Also list the CPU variants published for the encoder, so the
-            // Tools tab can offer them as a dropdown.
+            // Tools page can offer them as a dropdown.
             if let Some((_, svt)) = manifest.tools.iter().find(|(id, _)| *id == "svt-av1") {
                 match essencoder_tools::update::list_variants(&svt.repo, &svt.asset_glob) {
                     Ok(variants) => tx.send(WorkerEvent::Variants(variants)).ok(),

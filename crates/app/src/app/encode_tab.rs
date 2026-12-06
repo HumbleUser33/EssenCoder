@@ -74,8 +74,8 @@ pub struct EncodeDoneReport {
     pub log_path: PathBuf,
 }
 
-/// Everything the shared encode worker needs. The Encode tab builds one for
-/// direct and test encodes, the Queue tab builds one per queued job, the
+/// Everything the shared encode worker needs. The Encode page builds one for
+/// direct and test encodes, the queue builds one per queued job, the
 /// `--headless` CLI mode one from a `jobs.json` file.
 pub(crate) struct EncodeRun {
     pub encoder: PathBuf,
@@ -103,7 +103,7 @@ pub(crate) struct EncodeRun {
     pub pids: Arc<Mutex<Vec<u32>>>,
 }
 
-/// Screen state for the Encode tab.
+/// Screen state for the Encode page.
 #[derive(Default)]
 pub struct EncodeState {
     pub source: Option<PathBuf>,
@@ -136,7 +136,7 @@ pub struct EncodeState {
     pub crop_busy: bool,
     /// Cropped preview frame, once decoded from ffmpeg's PPM output.
     pub crop_preview_frame: Option<essencoder_core::crop::CroppedFrame>,
-    /// The preview as a GPU texture (built in the Filters tab).
+    /// The preview as a GPU texture (built on the Crop page).
     pub crop_preview: Option<egui::TextureHandle>,
     pub crop_preview_error: Option<String>,
     /// Inline one-line status under the crop buttons (text, is_error).
@@ -809,7 +809,7 @@ pub(super) fn fmt_secs(total: f64) -> String {
     }
 }
 
-/// One-line progress text shared by the Encode and Queue tabs. Analysis
+/// One-line progress text shared by the Encode page and its queue. Analysis
 /// stages (Auto-Boost metrics) have no output bitrate, and a speed of 0
 /// renders as "-" rather than a nonsense ETA.
 pub(super) fn progress_text(p: &EncodeProgress, total: u64, done: u64) -> String {
@@ -848,7 +848,7 @@ pub(super) fn progress_text(p: &EncodeProgress, total: u64, done: u64) -> String
     }
 }
 
-/// One-line summary of the active filters, shown in the Encode tab.
+/// One-line summary of the active filters, shown on the Encode page.
 fn describe_filters(f: &FilterSettings, src: Option<(u32, u32)>) -> String {
     let mut parts: Vec<String> = Vec::new();
     if f.crop.is_active() {
@@ -1199,7 +1199,7 @@ impl EssenCoderApp {
             return;
         }
         if self.queue.running_id.is_some() {
-            self.push_log("the queue is running an encode - cancel it on the Queue tab first");
+            self.push_log("the queue is running an encode - use Cancel to stop it");
             return;
         }
         let Some(source) = self.encode.source.clone() else {
@@ -1226,7 +1226,7 @@ impl EssenCoderApp {
             "svt-av1",
             "",
         ) else {
-            self.push_log("ERROR: SvtAv1EncApp.exe not found - install it on the Tools tab");
+            self.push_log("ERROR: SvtAv1EncApp.exe not found - install it on the Tools page");
             return;
         };
 
@@ -1330,13 +1330,13 @@ impl EssenCoderApp {
     /// Run one encode on a background thread: optional ffprobe, optional
     /// vspipe filter pipeline (with the `--info` preflight), the encoder,
     /// throttled progress events and a final EncodeDone report. Shared by
-    /// the Encode tab (direct + test) and the Queue tab.
+    /// the Encode page (direct + test) and the queue.
     pub(super) fn spawn_encode_worker(&mut self, ctx: &egui::Context, run: EncodeRun) {
         spawn_worker(run, self.tx.clone(), ctx.clone());
     }
 }
 
-/// Encode pipeline on a background thread, shared by the GUI tabs and the
+/// Encode pipeline on a background thread, shared by the GUI pages and the
 /// `--headless` CLI mode: probe when needed, filter pipeline (.vpy + vspipe),
 /// dynamic HDR extraction, encoder, mux. Every step is reported as a
 /// `WorkerEvent`, the run honours `EncodeRun::cancel`, and it always ends
@@ -1698,7 +1698,7 @@ pub(crate) fn spawn_worker(
                 }
                 None => {
                     send(WorkerEvent::EncodeLine(
-                        "grain table mode needs SvtFgEssential (install it on the Tools tab): encoding without grain"
+                        "grain table mode needs SvtFgEssential (install it on the Tools page): encoding without grain"
                             .to_string(),
                     ));
                     None
@@ -1979,7 +1979,7 @@ pub(crate) fn spawn_worker(
                 match ffmpeg {
                     None => {
                         ok = false;
-                        why = "ffmpeg not found for the MKV mux step - set it up on the Tools tab"
+                        why = "ffmpeg not found for the MKV mux step - set it up on the Tools page"
                             .to_string();
                     }
                     Some(exe) => {

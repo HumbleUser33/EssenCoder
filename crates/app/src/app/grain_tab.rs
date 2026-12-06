@@ -232,7 +232,7 @@ impl EssenCoderApp {
                         "Synthetic sensor noise built from an ISO value: higher = more grain (800-6400 is a realistic range). Uses the source's transfer characteristics."
                     }
                     GrainMode::Table => {
-                        "A separate fast pass (SvtFgEssential, ~250 fps at 720p) writes a grain table the encoder embeds as-is - identical grain at any speed. Install 'SVT-FG / SCD-Essential' on the Tools tab. With filters enabled the analysis reads the filtered frames, exactly like the encode."
+                        "A separate fast pass (SvtFgEssential, ~250 fps at 720p) writes a grain table the encoder embeds as-is - identical grain at any speed. Install 'SVT-FG / SCD-Essential' on the Tools page. With filters enabled the analysis reads the filtered frames, exactly like the encode."
                     }
                 };
                 if !grain_hint.is_empty() {

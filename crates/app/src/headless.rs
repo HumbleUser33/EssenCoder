@@ -36,7 +36,7 @@ pub(crate) fn run(jobs_path: &Path, cancel_after: Option<u64>) -> i32 {
         };
     let tools_dir = essencoder_tools::paths::tools_dir();
     let Some(encoder) = essencoder_tools::binary_path(&manifest, &tools_dir, "svt-av1", "") else {
-        eprintln!("error: SvtAv1EncApp.exe not found - install it with the Tools tab first");
+        eprintln!("error: SvtAv1EncApp.exe not found - install it with the Tools page first");
         return 2;
     };
     let ffprobe = essencoder_tools::binary_path(&manifest, &tools_dir, "ffmpeg", "bin/ffprobe.exe");

@@ -63,7 +63,7 @@ foreach ($f in @("LICENSE", "NOTICE.md")) {
 }
 
 @"
-EssenCoder $appName - portable AV1 encoder front end for SVT-AV1-Essential
+EssenCoder v$version - portable AV1 encoder front end for SVT-AV1-Essential
 
   * Unzip anywhere, including a USB stick: no installer, no registry, no admin.
   * Run EssenCoder.exe. The app and everything it writes (tools/, data/)
