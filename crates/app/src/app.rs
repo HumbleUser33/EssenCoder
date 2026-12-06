@@ -1,9 +1,16 @@
 //! Application state, worker-thread plumbing and the tab bar.
 
+mod av1_tab;
 mod boost_passes;
+mod boost_tab;
+mod crop_tab;
+mod denoise_tab;
 mod encode_tab;
+mod grain_tab;
 mod queue_tab;
+mod resize_tab;
 mod tools_tab;
+mod video_tab;
 
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use eframe::egui;
@@ -44,12 +51,48 @@ pub enum WorkerEvent {
     EncodeDone(Box<EncodeDoneReport>),
 }
 
+/// Left-sidebar pages, in pipeline order: tools first, then the source,
+/// the processing chain (crop / denoise / resize), the codec settings
+/// (AV1, grain, Auto-Boost) and finally the encode with its queue.
 #[derive(PartialEq, Clone, Copy)]
-enum Tab {
+enum Section {
     Tools,
+    Video,
+    Crop,
+    Denoise,
+    Resize,
+    Av1,
+    Grain,
+    AutoBoost,
     Encode,
-    Filters,
-    Queue,
+}
+
+impl Section {
+    const ALL: [Section; 9] = [
+        Section::Tools,
+        Section::Video,
+        Section::Crop,
+        Section::Denoise,
+        Section::Resize,
+        Section::Av1,
+        Section::Grain,
+        Section::AutoBoost,
+        Section::Encode,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Section::Tools => "Tools",
+            Section::Video => "Video",
+            Section::Crop => "Crop",
+            Section::Denoise => "Denoise",
+            Section::Resize => "Resize",
+            Section::Av1 => "AV1",
+            Section::Grain => "Grain",
+            Section::AutoBoost => "Auto-Boost",
+            Section::Encode => "Encode",
+        }
+    }
 }
 
 pub struct EssenCoderApp {
@@ -63,7 +106,7 @@ pub struct EssenCoderApp {
     busy: Option<String>,
     progress_bytes: u64,
     log: Vec<String>,
-    tab: Tab,
+    section: Section,
     encode: EncodeState,
     queue: QueueState,
     rx: Receiver<WorkerEvent>,
@@ -111,7 +154,7 @@ impl Default for EssenCoderApp {
             busy: None,
             progress_bytes: 0,
             log: Vec::new(),
-            tab: Tab::Tools,
+            section: Section::Tools,
             encode,
             queue,
             rx,
@@ -292,14 +335,6 @@ impl eframe::App for EssenCoderApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        egui::Panel::top("tabs").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.tab, Tab::Tools, "Tools");
-                ui.selectable_value(&mut self.tab, Tab::Encode, "Encode");
-                ui.selectable_value(&mut self.tab, Tab::Filters, "Filters");
-                ui.selectable_value(&mut self.tab, Tab::Queue, "Queue");
-            });
-        });
         egui::Panel::bottom("status").show(ui, |ui| {
             let ready = self
                 .statuses
@@ -312,11 +347,41 @@ impl eframe::App for EssenCoderApp {
                 essencoder_tools::paths::tools_dir().display()
             ));
         });
-        egui::CentralPanel::default().show(ui, |ui| match self.tab {
-            Tab::Tools => self.tools_tab(ui, &ctx),
-            Tab::Encode => self.encode_tab(ui, &ctx),
-            Tab::Filters => self.filters_tab(ui),
-            Tab::Queue => self.queue_tab(ui, &ctx),
+        egui::Panel::left("nav")
+            .resizable(false)
+            .exact_size(124.0)
+            .show(ui, |ui| {
+                ui.add_space(2.0);
+                for section in Section::ALL {
+                    ui.selectable_value(&mut self.section, section, section.label())
+                        .on_hover_text(section_hint(section));
+                }
+            });
+        egui::CentralPanel::default().show(ui, |ui| match self.section {
+            Section::Tools => self.tools_tab(ui, &ctx),
+            Section::Video => self.video_tab(ui, &ctx),
+            Section::Crop => self.crop_tab(ui),
+            Section::Denoise => self.denoise_tab(ui),
+            Section::Resize => self.resize_tab(ui),
+            Section::Av1 => self.av1_tab(ui),
+            Section::Grain => self.grain_tab(ui),
+            Section::AutoBoost => self.boost_tab(ui),
+            Section::Encode => self.encode_page(ui, &ctx),
         });
+    }
+}
+
+/// One-liners shown when hovering the sidebar entries.
+fn section_hint(section: Section) -> &'static str {
+    match section {
+        Section::Tools => "bundled tools: versions and updates",
+        Section::Video => "open a source file, inspect its characteristics",
+        Section::Crop => "remove black bars (detect + big preview)",
+        Section::Denoise => "FFT3dNeoCL GPU denoise parameters",
+        Section::Resize => "target size and kernel, filter order",
+        Section::Av1 => "codec: speed, tune, container, rate control",
+        Section::Grain => "encoder grain: film grain, photon noise, grain tables",
+        Section::AutoBoost => "per-scene quality equalising (CRF zones)",
+        Section::Encode => "queue, progress, command line and encoder log",
     }
 }

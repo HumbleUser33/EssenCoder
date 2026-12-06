@@ -1,0 +1,98 @@
+//! Resize page: target size, kernel, and the denoise/resize order.
+
+use eframe::egui;
+use essencoder_core::filters::{FilterOrder, ResizeKernel};
+
+use super::denoise_tab::vs_status;
+use super::EssenCoderApp;
+
+impl EssenCoderApp {
+    pub(super) fn resize_tab(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical()
+            .id_salt("resize_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                vs_status(ui);
+                ui.separator();
+
+                let f = &mut self.encode.settings.filters;
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut f.resize.enabled, "");
+                    ui.strong("Resize");
+                });
+
+                if f.resize.enabled {
+                    let (src_w, src_h) = self
+                        .encode
+                        .info
+                        .as_ref()
+                        .map(|i| (i.width, i.height))
+                        .unwrap_or((0, 0));
+                    ui.label("Kernel");
+                    egui::ComboBox::from_id_salt("resize_kernel_combo")
+                        .selected_text(format!("{:?}", f.resize.kernel))
+                        .show_ui(ui, |ui| {
+                            for kernel in [
+                                ResizeKernel::Spline36,
+                                ResizeKernel::Spline64,
+                                ResizeKernel::Spline16,
+                                ResizeKernel::Lanczos,
+                                ResizeKernel::Bicubic,
+                                ResizeKernel::Bilinear,
+                                ResizeKernel::Point,
+                            ] {
+                                ui.selectable_value(
+                                    &mut f.resize.kernel,
+                                    kernel,
+                                    format!("{kernel:?}"),
+                                );
+                            }
+                        });
+                    ui.label("Target");
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::DragValue::new(&mut f.resize.width)
+                                .range(128..=7680)
+                                .suffix(" px"),
+                        );
+                        ui.add_enabled_ui(!f.resize.keep_aspect, |ui| {
+                            ui.add(
+                                egui::DragValue::new(&mut f.resize.height)
+                                    .range(128..=4320)
+                                    .suffix(" px"),
+                            );
+                        });
+                        ui.checkbox(&mut f.resize.keep_aspect, "keep aspect");
+                        if f.resize.keep_aspect && src_w > 0 {
+                            let (_, h) = f.output_size(src_w, src_h);
+                            ui.weak(format!("-> {h}"));
+                        }
+                    });
+                }
+
+                // Order only matters once the pipeline actually has two steps.
+                if f.active() {
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.label("Order");
+                    egui::ComboBox::from_id_salt("filter_order_combo")
+                        .selected_text(match f.order {
+                            FilterOrder::DenoiseFirst => "denoise at full res, then resize",
+                            FilterOrder::ResizeFirst => "resize, then denoise (faster)",
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut f.order,
+                                FilterOrder::DenoiseFirst,
+                                "denoise at full res, then resize",
+                            );
+                            ui.selectable_value(
+                                &mut f.order,
+                                FilterOrder::ResizeFirst,
+                                "resize, then denoise (faster)",
+                            );
+                        });
+                }
+            });
+    }
+}

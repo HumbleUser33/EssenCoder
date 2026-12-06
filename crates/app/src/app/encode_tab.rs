@@ -1,5 +1,6 @@
-//! The Encode screen: source card, encoder settings, WebM encode with live
-//! progress, and the 10-second test encode. Filters live in their own tab.
+//! The Encode page: single-encode actions, the queue, and the bottom strip
+//! (progress bar, command preview, encoder log). The settings live on their
+//! own sidebar pages (Video, Crop, Denoise, Resize, AV1, Grain, Auto-Boost).
 
 use std::ffi::OsString;
 use std::io::Read;
@@ -10,12 +11,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use eframe::egui;
-use essencoder_core::boost::BoostMetric;
 use essencoder_core::crop::CropSettings;
 use essencoder_core::encode::{
-    build_encode_args, build_mux_args, Container, GrainMode, RateControl, SampleRange, Speed, Tune,
+    build_encode_args, build_mux_args, Container, GrainMode, RateControl, SampleRange,
 };
-use essencoder_core::filters::{render_vpy, FilterOrder, FilterSettings, ResizeKernel};
+use essencoder_core::filters::{render_vpy, FilterOrder, FilterSettings};
 use essencoder_core::probe::VideoInfo;
 use essencoder_core::progress::{parse_progress_line, EncodeProgress};
 
@@ -165,7 +165,7 @@ impl EncodeState {
 }
 
 /// `Sample.mkv` -> `Sample.av1.webm` / `Sample.av1.mkv` (same folder).
-fn default_output(source: &Path, container: Container) -> String {
+pub(super) fn default_output(source: &Path, container: Container) -> String {
     source
         .with_extension(format!("av1.{}", container.as_str()))
         .display()
@@ -732,7 +732,7 @@ fn refresh_vapoursynth_plugins(vs_root: &Path) -> Vec<String> {
 
 /// Run ffprobe and parse its JSON summary. Shared by the source card and
 /// by the encode worker (which probes queued jobs on its own thread).
-fn probe_ffprobe(ffprobe: &Path, source: &Path) -> Result<VideoInfo, String> {
+pub(super) fn probe_ffprobe(ffprobe: &Path, source: &Path) -> Result<VideoInfo, String> {
     let text = essencoder_runner::run_capture(Command::new(ffprobe).args([
         "-v",
         "error",
@@ -846,15 +846,6 @@ pub(super) fn progress_text(p: &EncodeProgress, total: u64, done: u64) -> String
     }
 }
 
-/// Label for the Auto-Boost scoring precision combo.
-fn sample_step_label(step: u32) -> String {
-    match step {
-        1 => "every frame".to_string(),
-        2 => "every 2nd frame".to_string(),
-        n => format!("1 in {n} (upstream default)"),
-    }
-}
-
 /// One-line summary of the active filters, shown in the Encode tab.
 fn describe_filters(f: &FilterSettings, src: Option<(u32, u32)>) -> String {
     let mut parts: Vec<String> = Vec::new();
@@ -884,804 +875,232 @@ fn describe_filters(f: &FilterSettings, src: Option<(u32, u32)>) -> String {
     s
 }
 
-/// `Temporal mode` labels for the bt combo.
-const BT_MODES: [(&str, i32); 7] = [
-    ("-1 - sharpen only", -1),
-    ("0 - Kalman", 0),
-    ("1 - 2D (no temporal)", 1),
-    ("2 - 3D light", 2),
-    ("3 - 3D (recommended)", 3),
-    ("4 - 3D strong", 4),
-    ("5 - 3D strongest", 5),
-];
-
-const BLOCK_SIZES: [i32; 4] = [16, 32, 64, 128];
-
 impl EssenCoderApp {
-    pub(super) fn encode_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    /// Encode page: single encode actions, the queue, and a bottom strip
+    /// with the progress bar right above the command-line preview and the
+    /// encoder output.
+    pub(super) fn encode_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         // Deferred actions (executed after the widgets, no borrow conflicts).
-        let mut want_open = false;
         let mut want_encode = false;
         let mut want_test = false;
         let mut want_cancel = false;
-        let mut want_filters = false;
 
-        egui::ScrollArea::vertical()
-            .id_salt("encode_scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                // ---- source --------------------------------------------------
-                ui.horizontal(|ui| {
-                    if ui.button("Open video...").clicked() {
-                        want_open = true;
-                    }
-                    match &self.encode.source {
-                        Some(path) => {
-                            ui.strong(
-                                path.file_name()
-                                    .map(|s| s.to_string_lossy().to_string())
-                                    .unwrap_or_default(),
-                            );
-                            if let Some(info) = &self.encode.info {
-                                let hdr = info.hdr.label();
-                                let color = if hdr == "SDR" {
-                                    egui::Color32::GRAY
-                                } else {
-                                    egui::Color32::from_rgb(255, 190, 90)
-                                };
-                                ui.colored_label(color, hdr);
-                                if let Some(dv) = info.dovi_label() {
-                                    ui.colored_label(egui::Color32::from_rgb(255, 190, 90), dv);
-                                }
-                            }
-                        }
-                        None => {
-                            ui.weak("no source loaded");
-                        }
-                    }
-                });
-                if let Some(err) = &self.encode.probe_error {
-                    ui.colored_label(egui::Color32::from_rgb(230, 140, 90), err);
-                }
-                if let Some(info) = &self.encode.info {
-                    egui::Grid::new("source_info")
-                        .num_columns(4)
-                        .spacing([16.0, 4.0])
-                        .show(ui, |ui| {
-                            let frames = info
-                                .frame_count
-                                .map(|n| n.to_string())
-                                .unwrap_or_else(|| "?".to_string());
-                            ui.label(format!("{} x {}", info.width, info.height));
-                            ui.label(format!("{:.3} fps", info.fps));
-                            ui.label(format!("{}-bit", info.bit_depth));
-                            ui.label(info.codec.to_uppercase());
-                            ui.end_row();
-                            ui.label(format!("length {}", fmt_secs(info.duration_secs)));
-                            ui.label(format!("{frames} frames"));
-                            ui.label(
-                                info.bit_rate_kbps
-                                    .map(|kbps| format!("{:.1} Mb/s source", kbps as f64 / 1000.0))
-                                    .unwrap_or_else(|| "bitrate ?".to_string()),
-                            );
-                            ui.label(match self.encode.settings.container {
-                                Container::Mkv => format!(
-                                    "{} audio + {} subtitle track(s) (copied into the MKV)",
-                                    info.audio_streams, info.subtitle_streams
-                                ),
-                                Container::WebM => format!(
-                                    "{} audio + {} subtitle track(s) (WebM output: video only)",
-                                    info.audio_streams, info.subtitle_streams
-                                ),
-                            });
-                            ui.end_row();
-                            ui.weak(&info.color);
-                        });
-                    // Show what the filter pipeline (crop / resize) will do.
-                    let out = self.encode.settings.filters.output_size(info.width, info.height);
-                    if out != (info.width, info.height) {
-                        ui.weak(format!(
-                            "encode size: {} x {} (crop / resize applied)",
-                            out.0, out.1
-                        ));
-                    }
-                }
-                ui.separator();
-
-                // ---- encoder settings ----------------------------------------
-                egui::Grid::new("encoder_settings")
-                    .num_columns(2)
-                    .spacing([16.0, 6.0])
-                    .show(ui, |ui| {
-                        ui.label("Speed");
-                        egui::ComboBox::from_id_salt("speed_combo")
-                            .selected_text(self.encode.settings.speed.as_str())
-                            .show_ui(ui, |ui| {
-                                for speed in Speed::ALL {
-                                    ui.selectable_value(
-                                        &mut self.encode.settings.speed,
-                                        speed,
-                                        speed.as_str(),
-                                    );
-                                }
-                            });
-                        ui.end_row();
-
-                        ui.label("Tune")
-                            .on_hover_text(
-                                "--tune: \"optimize the encoding process for different\n\
-                                 desired outcomes\" (encoder's own words). PSNR is the\n\
-                                 encoder's default and what the Essential author uses for\n\
-                                 video; the other targets shift internal decisions toward\n\
-                                 that metric. Change only if you know why.",
-                            );
-                        egui::ComboBox::from_id_salt("tune_combo")
-                            .selected_text(self.encode.settings.tune.label())
-                            .show_ui(ui, |ui| {
-                                for tune in Tune::ALL {
-                                    ui.selectable_value(
-                                        &mut self.encode.settings.tune,
-                                        tune,
-                                        tune.label(),
-                                    );
-                                }
-                            });
-                        ui.end_row();
-
-                        ui.label("Container");
-                        let prev_container = self.encode.settings.container;
-                        egui::ComboBox::from_id_salt("container_combo")
-                            .selected_text(self.encode.settings.container.label())
-                            .show_ui(ui, |ui| {
-                                for c in Container::ALL {
-                                    ui.selectable_value(
-                                        &mut self.encode.settings.container,
-                                        c,
-                                        c.label(),
-                                    );
-                                }
-                            });
-                        if prev_container != self.encode.settings.container {
-                            // Keep the suggested output name in sync with the
-                            // container the user just picked.
-                            let ext = self.encode.settings.container.as_str();
-                            let p = Path::new(&self.encode.output);
-                            if matches!(
-                                p.extension().and_then(|e| e.to_str()),
-                                Some("webm") | Some("mkv")
-                            ) {
-                                self.encode.output = p.with_extension(ext).display().to_string();
-                            }
-                        }
-                        ui.end_row();
-
-                        ui.label("Rate control");
-                        egui::ComboBox::from_id_salt("rc_combo")
-                            .selected_text(match self.encode.settings.rate_control {
-                                RateControl::Crf => "CRF (quality)",
-                                RateControl::Vbr => "VBR (target bitrate)",
-                                RateControl::Cbr => "CBR (constant bitrate)",
-                            })
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(
-                                    &mut self.encode.settings.rate_control,
-                                    RateControl::Crf,
-                                    "CRF (quality)",
-                                );
-                                ui.selectable_value(
-                                    &mut self.encode.settings.rate_control,
-                                    RateControl::Vbr,
-                                    "VBR (target bitrate)",
-                                );
-                                ui.selectable_value(
-                                    &mut self.encode.settings.rate_control,
-                                    RateControl::Cbr,
-                                    "CBR (constant bitrate)",
-                                );
-                            });
-                        ui.end_row();
-
-                        match self.encode.settings.rate_control {
-                            RateControl::Crf => {
-                                ui.label("CRF (0.25 steps)");
-                                ui.add(
-                                    egui::Slider::new(&mut self.encode.settings.crf, 14.0..=50.0)
-                                        .step_by(0.25)
-                                        .show_value(true),
-                                );
-                                ui.end_row();
-                                ui.label("Max bitrate cap (--mbr)");
-                                let mut enabled = self.encode.settings.max_bitrate.is_some();
-                                let mut value = self.encode.settings.max_bitrate.unwrap_or(20_000);
-                                ui.horizontal(|ui| {
-                                    ui.checkbox(&mut enabled, "");
-                                    ui.add_enabled_ui(enabled, |ui| {
-                                        ui.add(
-                                            egui::DragValue::new(&mut value)
-                                                .range(100..=100_000)
-                                                .suffix(" kb/s"),
-                                        );
-                                    });
-                                });
-                                self.encode.settings.max_bitrate =
-                                    if enabled { Some(value) } else { None };
-                                ui.end_row();
-                            }
-                            RateControl::Vbr | RateControl::Cbr => {
-                                ui.label("Target bitrate");
-                                ui.add(
-                                    egui::DragValue::new(&mut self.encode.settings.target_bitrate)
-                                        .range(100..=100_000)
-                                        .speed(50)
-                                        .suffix(" kb/s"),
-                                );
-                                ui.end_row();
-                                if self.encode.settings.rate_control == RateControl::Vbr {
-                                    ui.label("Two-pass");
-                                    ui.checkbox(&mut self.encode.settings.two_pass, "");
-                                    ui.end_row();
-                                }
-                            }
-                        }
-
-                        ui.label("Grain");
-                        egui::ComboBox::from_id_salt("grain_combo")
-                            .selected_text(match self.encode.settings.grain.mode {
-                                GrainMode::Off => "off".to_string(),
-                                GrainMode::Auto => "Auto-FGS (analyze source)".to_string(),
-                                GrainMode::Manual => "film grain (1-50)".to_string(),
-                                GrainMode::Photon => "photon noise (ISO)".to_string(),
-                                GrainMode::Table if self.encode.settings.grain.table_diff => {
-                                    "grain table (difference mode)".to_string()
-                                }
-                                GrainMode::Table => "grain table (auto mode)".to_string(),
-                            })
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(
-                                    &mut self.encode.settings.grain.mode,
-                                    GrainMode::Off,
-                                    "off",
-                                );
-                                ui.selectable_value(
-                                    &mut self.encode.settings.grain.mode,
-                                    GrainMode::Auto,
-                                    "Auto-FGS (analyze source)",
-                                );
-                                ui.selectable_value(
-                                    &mut self.encode.settings.grain.mode,
-                                    GrainMode::Manual,
-                                    "film grain (1-50)",
-                                );
-                                ui.selectable_value(
-                                    &mut self.encode.settings.grain.mode,
-                                    GrainMode::Photon,
-                                    "photon noise (ISO)",
-                                );
-                                ui.selectable_value(
-                                    &mut self.encode.settings.grain.mode,
-                                    GrainMode::Table,
-                                    "grain table (pre-analysis)",
-                                );
-                            });
-                        // The per-mode hint and the Faster warning are drawn
-                        // after the grid (see below): long text inside a grid
-                        // cell stretches the label column and shoves all
-                        // controls aside.
-                        ui.end_row();
-
-                        match self.encode.settings.grain.mode {
-                            GrainMode::Off => {}
-                            GrainMode::Auto => {
-                                ui.label("FGS multiplier");
-                                ui.add(
-                                    egui::Slider::new(
-                                        &mut self.encode.settings.grain.fgs_multiplier,
-                                        0.0..=2.0,
-                                    )
-                                    .step_by(0.05),
-                                );
-                                ui.end_row();
-                                ui.label("FGS seed (-1 anti-repeat, 0 vary)");
-                                let mut seed =
-                                    self.encode.settings.grain.fgs_seed.unwrap_or(0) as i64;
-                                if ui
-                                    .add(egui::DragValue::new(&mut seed).range(-1..=65535))
-                                    .changed()
-                                {
-                                    self.encode.settings.grain.fgs_seed =
-                                        if seed == 0 { None } else { Some(seed as i32) };
-                                }
-                                ui.end_row();
-                            }
-                            GrainMode::Manual => {
-                                ui.label("Level");
-                                let mut level = self.encode.settings.grain.manual_level as f64;
-                                if ui
-                                    .add(egui::Slider::new(&mut level, 1.0..=50.0).step_by(1.0))
-                                    .changed()
-                                {
-                                    self.encode.settings.grain.manual_level = level as i32;
-                                }
-                                ui.end_row();
-                                ui.label("Denoise (--film-grain-denoise)");
-                                ui.checkbox(&mut self.encode.settings.grain.denoise, "");
-                                ui.end_row();
-                                ui.label("Adaptive block size");
-                                ui.checkbox(&mut self.encode.settings.grain.adaptive, "");
-                                ui.end_row();
-                            }
-                            GrainMode::Photon => {
-                                ui.label("ISO (higher = more grain)");
-                                ui.add(
-                                    egui::DragValue::new(
-                                        &mut self.encode.settings.grain.photon_iso,
-                                    )
-                                    .range(1..=100_000)
-                                    .speed(50),
-                                );
-                                ui.end_row();
-                                ui.label("Chroma noise");
-                                ui.checkbox(&mut self.encode.settings.grain.photon_chroma, "");
-                                ui.end_row();
-                            }
-                            GrainMode::Table => {
-                                ui.label("Table mode");
-                                ui.horizontal(|ui| {
-                                    ui.radio_value(
-                                        &mut self.encode.settings.grain.table_diff,
-                                        false,
-                                        "Auto from source",
-                                    )
-                                    .on_hover_text(
-                                        "SvtFgEssential measures the grain of every frame and\n\
-                                         writes the matching table (recommended default).",
-                                    );
-                                    ui.radio_value(
-                                        &mut self.encode.settings.grain.table_diff,
-                                        true,
-                                        "Difference (experimental)",
-                                    )
-                                    .on_hover_text(
-                                        "Grain = original - a denoised copy you provide. Use it\n\
-                                         when a denoise pass already removed the grain: the\n\
-                                         encoder re-adds exactly what was removed.",
-                                    );
-                                });
-                                ui.end_row();
-                                if self.encode.settings.grain.table_diff {
-                                    ui.label("Grainy original");
-                                    ui.horizontal(|ui| {
-                                        let label = self
-                                            .encode
-                                            .settings
-                                            .grain
-                                            .table_reference
-                                            .as_deref()
-                                            .map(|p| {
-                                                Path::new(p).file_name().map_or_else(
-                                                    || p.to_string(),
-                                                    |n| n.to_string_lossy().into_owned(),
-                                                )
-                                            })
-                                            .unwrap_or_else(|| "(not set)".to_string());
-                                        ui.add_sized(
-                                            [180.0, 0.0],
-                                            egui::Button::new(egui::RichText::new(label).small()),
-                                        );
-                                        if ui
-                                            .button("Browse...")
-                                            .on_hover_text(
-                                                "Encode the DENOISED video here, and select the\n\
-                                                 original grainy file as the comparison: the\n\
-                                                 table models what the denoise removed, and the\n\
-                                                 encoder adds it back.",
-                                            )
-                                            .clicked()
-                                        {
-                                            if let Some(path) = rfd::FileDialog::new()
-                                                .add_filter("Video", &["mkv", "mp4", "avi", "m2ts", "y4m", "webm"])
-                                                .pick_file()
-                                            {
-                                                self.encode.settings.grain.table_reference =
-                                                    Some(path.display().to_string());
-                                            }
-                                        }
-                                    });
-                                    ui.end_row();
-                                } else {
-                                    ui.label("Scene-cut detection");
-                                    ui.checkbox(
-                                        &mut self.encode.settings.grain.table_scene_cuts,
-                                        "reset estimation per scene",
-                                    )
-                                    .on_hover_text(
-                                        "Runs SvtScdEssential first (a fast pre-analysis) so the\n\
-                                         grain estimate restarts on every scene cut instead of\n\
-                                         bleeding across it. Slightly longer, more accurate.",
-                                    );
-                                    ui.end_row();
-                                    ui.label("Amplitude");
-                                    ui.add(
-                                        egui::Slider::new(
-                                            &mut self.encode.settings.grain.fgs_multiplier,
-                                            0.0..=2.0,
-                                        )
-                                        .step_by(0.05),
-                                    )
-                                    .on_hover_text(
-                                        "1.0 keeps the measured grain level; lower or higher\n\
-                                         scales it for the whole video.",
-                                    );
-                                    ui.end_row();
-                                }
-                            }
-                        }
-
-                        // ---- Auto-Boost quality consistency (Phase 4) ----------
-                        ui.label("Auto-Boost");
-                        ui.horizontal(|ui| {
-                            ui.checkbox(&mut self.encode.settings.boost.enabled, "enabled")
-                                .on_hover_text(
-                                    "Analyses the (filtered) source once in a fast pass, then\n\
-                                     re-weights quality per scene with CRF zones so dark or busy\n\
-                                     scenes are neither over- nor under-coded. The analysis runs\n\
-                                     on the denoised/filtered version, exactly what is encoded.",
-                                );
-                            ui.weak("(CRF only)");
-                        });
-                        ui.end_row();
-
-                        if self.encode.settings.boost.enabled {
-                            ui.label("Fast pass speed").on_hover_text(
-                                "The first analysis encode (scene detection + per-scene scores).\n\
-                                 It does not affect final quality - it only sets how fast the\n\
-                                 analysis runs. Author's default: faster.",
-                            );
-                            egui::ComboBox::from_id_salt("boost_fast_speed_combo")
-                                .selected_text(self.encode.settings.boost.fast_speed.as_str())
-                                .show_ui(ui, |ui| {
-                                    for speed in [Speed::Medium, Speed::Fast, Speed::Faster] {
-                                        ui.selectable_value(
-                                            &mut self.encode.settings.boost.fast_speed,
-                                            speed,
-                                            speed.as_str(),
-                                        );
-                                    }
-                                });
-                            ui.end_row();
-
-                            ui.label("Metric").on_hover_text(
-                                "How each scene is scored against the source.\n\
-                                 XPSNR: author's default, calibrated for bitrate allocation and\n\
-                                 crazy fast via vs-zip. SSIMULACRA2: more perceptual, but reacts\n\
-                                 nervously to film grain.",
-                            );
-                            egui::ComboBox::from_id_salt("boost_metric_combo")
-                                .selected_text(self.encode.settings.boost.metric.as_str())
-                                .show_ui(ui, |ui| {
-                                    for metric in BoostMetric::ALL {
-                                        ui.selectable_value(
-                                            &mut self.encode.settings.boost.metric,
-                                            metric,
-                                            metric.as_str(),
-                                        );
-                                    }
-                                });
-                            ui.end_row();
-
-                            ui.label("Scoring precision")
-                                .on_hover_text(
-                                    "How many frames the scoring stage measures: one every\n\
-                                     3 frames (the upstream algorithm's default) every 2, or\n\
-                                     every frame. Denser scoring is slightly more accurate\n\
-                                     on short or mixed scenes and costs proportionally more\n\
-                                     on the scoring stage only - the final encode is\n\
-                                     unaffected. Applies to new analysis runs (a resumed\n\
-                                     job keeps the step of its existing scores).",
-                                );
-                            egui::ComboBox::from_id_salt("boost_step_combo")
-                                .selected_text(sample_step_label(
-                                    self.encode.settings.boost.sample_step,
-                                ))
-                                .show_ui(ui, |ui| {
-                                    for step in [3u32, 2, 1] {
-                                        ui.selectable_value(
-                                            &mut self.encode.settings.boost.sample_step,
-                                            step,
-                                            sample_step_label(step),
-                                        );
-                                    }
-                                });
-                            ui.end_row();
-
-                            ui.label("Corrections");
-                            ui.checkbox(&mut self.encode.settings.boost.aggressive, "aggressive")
-                                .on_hover_text(
-                                    "Doubles the CRF correction (multiplier 20 -> 40 in the maths).\n\
-                                     Enable only if scenes still visibly lag behind after a normal\n\
-                                     boost. Author's default: off.",
-                                );
-                            ui.end_row();
-
-                            ui.label("CRF range");
-                            ui.checkbox(
-                                &mut self.encode.settings.boost.unshackle,
-                                "unshackle (up to ±10)",
-                            )
-                            .on_hover_text(
-                                "A scene's CRF correction is normally capped to ±5 around your base\n\
-                                 CRF. Unshackle widens it to ±10: stronger equalising, but very\n\
-                                 complex scenes can inflate the file size (no bitrate cap).\n\
-                                 Author's default: off.",
-                            );
-                            ui.end_row();
-                        }
-
-                        if !self.encode.settings.zones.is_empty() {
-                            ui.label("Zones");
-                            ui.label(format!(
-                                "{} zones - applied to the final pass",
-                                self.encode.settings.zones.len()
-                            ));
-                            ui.end_row();
-                        }
-                    });
-
-                // Honest per-mode help, from the real test encodes recorded
-                // in docs/film-grain-findings.md. Outside the grid on purpose
-                // (a long label in a cell stretches the whole grid), with
-                // Wrap so the text adapts to the window width instead of
-                // being clipped or shifting the controls.
-                let grain_hint = match self.encode.settings.grain.mode {
-                    GrainMode::Off => "",
-                    GrainMode::Auto => {
-                        "Encoder measures the grain in the source and recreates it. Our tests: the effect is very subtle - use film grain for predictable results."
-                    }
-                    GrainMode::Manual => {
-                        "Adds synthesized film grain to the image. 2-10 looks natural, 20+ is heavy. Only one grain mode at a time: the encoder disables film grain when photon noise is set."
-                    }
-                    GrainMode::Photon => {
-                        "Synthetic sensor noise built from an ISO value: higher = more grain (800-6400 is a realistic range). Uses the source's transfer characteristics."
-                    }
-                    GrainMode::Table => {
-                        "A separate fast pass (SvtFgEssential, ~250 fps at 720p) writes a grain table the encoder embeds as-is - identical grain at any speed. Install 'SVT-FG / SCD-Essential' on the Tools tab. With filters enabled the analysis reads the filtered frames, exactly like the encode."
-                    }
-                };
-                if !grain_hint.is_empty() {
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(grain_hint).weak().small())
-                            .wrap_mode(egui::TextWrapMode::Wrap),
-                    );
-                }
-                // Measured with the bundled v4.3.1-fast: the encoder itself
-                // warns that film grain at speeds over preset 6 (our
-                // "Faster") is debug-only and compute-heavy.
-                if self.encode.settings.grain.mode == GrainMode::Manual
-                    && self.encode.settings.speed == Speed::Faster
+        // ---- output + actions ------------------------------------------------
+        ui.horizontal(|ui| {
+            ui.label("Output");
+            ui.add_sized(
+                [ui.available_width().max(300.0), 0.0],
+                egui::TextEdit::singleline(&mut self.encode.output),
+            );
+        });
+        let running = self.encode.running || self.queue.running_id.is_some();
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(!running && self.encode.source.is_some(), |ui| {
+                if ui
+                    .add(egui::Button::new(
+                        egui::RichText::new("Encode to WebM").strong(),
+                    ))
+                    .clicked()
                 {
+                    want_encode = true;
+                }
+                if ui
+                    .button("Test 10 s")
+                    .on_hover_text("encodes a short sample with the same settings")
+                    .clicked()
+                {
+                    want_test = true;
+                }
+                ui.label("from");
+                ui.add_enabled_ui(!running, |ui| {
                     ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(
-                                "At speed 'Faster' the encoder warns film grain is compute-heavy and untested. Pick 'Fast' or slower.",
-                            )
-                            .color(egui::Color32::from_rgb(255, 190, 90)),
-                        )
-                        .wrap_mode(egui::TextWrapMode::Wrap),
-                    );
-                }
-
-                if self.encode.settings.boost.enabled {
-                    let boost_hint = if self.encode.settings.rate_control == RateControl::Crf {
-                        "Encodes a fast analysis pass first, scores each scene against the source, then shifts that scene's CRF around your base value: hard scenes get more bits, easy ones fewer. The analysis files stay in a '<name>.abtemp' folder next to the output, so a cancelled job resumes where it stopped. Needs the vs-zip plugin (Tools tab / install script)."
-                    } else {
-                        "Auto-Boost only works with CRF rate control - switch 'Rate control' back to CRF or turn it off."
-                    };
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(boost_hint).weak().small())
-                            .wrap_mode(egui::TextWrapMode::Wrap),
-                    );
-                }
-
-                // ---- filters summary (edited in the Filters tab) ---------------
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Filters").strong());
-                    let filters = &self.encode.settings.filters;
-                    if filters.active() || filters.crop.is_active() {
-                        ui.label(describe_filters(
-                            filters,
-                            self.encode.info.as_ref().map(|i| (i.width, i.height)),
-                        ));
-                    } else {
-                        ui.weak("none");
-                    }
-                    if ui.button("Edit...").clicked() {
-                        want_filters = true;
-                    }
-                });
-
-                // ---- output + actions -----------------------------------------
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.label("Output");
-                    ui.add_sized(
-                        [ui.available_width().max(300.0), 0.0],
-                        egui::TextEdit::singleline(&mut self.encode.output),
+                        egui::DragValue::new(&mut self.encode.test_start_sec)
+                            .range(0.0..=86_400.0)
+                            .suffix(" s"),
                     );
                 });
-                let running = self.encode.running;
-                ui.horizontal(|ui| {
-                    ui.add_enabled_ui(!running && self.encode.source.is_some(), |ui| {
-                        if ui
-                            .add(egui::Button::new(
-                                egui::RichText::new("Encode to WebM").strong(),
-                            ))
-                            .clicked()
-                        {
-                            want_encode = true;
-                        }
-                        if ui
-                            .button("Test 10 s")
-                            .on_hover_text("encodes a short sample with the same settings")
-                            .clicked()
-                        {
-                            want_test = true;
-                        }
-                        ui.label("from");
-                        ui.add_enabled_ui(!running, |ui| {
-                            ui.add(
-                                egui::DragValue::new(&mut self.encode.test_start_sec)
-                                    .range(0.0..=86_400.0)
-                                    .suffix(" s"),
-                            );
-                        });
-                    });
-                    ui.add_enabled_ui(running, |ui| {
-                        if ui
-                            .add(egui::Button::new(
-                                egui::RichText::new("Cancel")
-                                    .color(egui::Color32::from_rgb(235, 120, 100)),
-                            ))
-                            .clicked()
-                        {
-                            want_cancel = true;
-                        }
-                    });
-                });
+            });
+            ui.add_enabled_ui(running, |ui| {
+                if ui
+                    .add(egui::Button::new(
+                        egui::RichText::new("Cancel").color(egui::Color32::from_rgb(235, 120, 100)),
+                    ))
+                    .clicked()
+                {
+                    want_cancel = true;
+                }
+            });
+        });
 
-                // ---- progress ---------------------------------------------------
-                if self.encode.running {
-                    self.progress_ui(ui);
-                }
-                if let Some((msg, is_error)) = &self.encode.done_msg {
-                    ui.colored_label(
-                        if *is_error {
-                            egui::Color32::from_rgb(235, 120, 100)
-                        } else {
-                            egui::Color32::from_rgb(120, 200, 120)
-                        },
-                        msg,
-                    );
-                }
-                // The per-encode log survives the run (and a cancel): show
-                // where it is, with a shortcut to it.
-                if let Some(log_path) = self.encode.last_log.clone() {
-                    ui.horizontal(|ui| {
-                        ui.weak(format!("Log: {}", log_path.display()));
-                        if ui
-                            .button("Open")
-                            .on_hover_text("opens Explorer with the log file selected")
-                            .clicked()
-                        {
-                            let _ = std::process::Command::new("explorer.exe")
-                                .args(["/select,", &log_path.display().to_string()])
-                                .spawn();
-                        }
-                    });
-                }
+        // One-line state of the filters (edited on their own pages).
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Filters").strong());
+            let filters = &self.encode.settings.filters;
+            if filters.active() || filters.crop.is_active() {
+                ui.label(describe_filters(
+                    filters,
+                    self.encode.info.as_ref().map(|i| (i.width, i.height)),
+                ));
+            } else {
+                ui.weak("none");
+            }
+        });
+        ui.separator();
 
-                // ---- command preview + encoder log -----------------------------
-                if let (Some(source), false) = (&self.encode.source, running) {
-                    let filters = self.encode.settings.filters.active();
-                    let input = if filters {
-                        "-".to_string()
-                    } else {
-                        source.display().to_string()
-                    };
-                    let preview_color = if filters {
-                        self.encode
-                            .info
-                            .as_ref()
-                            .map(essencoder_core::encode::color_meta)
-                    } else {
-                        None
-                    };
-                    let preview_hdr = if filters {
-                        self.encode
-                            .info
-                            .as_ref()
-                            .map(essencoder_core::encode::hdr_meta)
-                    } else {
-                        None
-                    };
-                    let preview_final = Path::new(&self.encode.output);
-                    let preview_out = if self.encode.settings.container == Container::Mkv {
-                        mux_temp_path(preview_final)
-                    } else {
-                        preview_final.to_path_buf()
-                    };
-                    // Direct input shows the encoder-native crop; the piped
-                    // path crops inside the .vpy (not visible in this command).
-                    let preview_crop = if filters {
-                        None
-                    } else {
-                        self.encode.info.as_ref().and_then(|i| {
-                            self.encode.settings.filters.crop.encoder_arg(i.width, i.height)
-                        })
-                    };
-                    let mut preview = build_encode_args(
-                        &self.encode.settings,
-                        Path::new(&input),
-                        &preview_out,
-                        None,
-                        preview_color.as_ref(),
-                        preview_hdr.as_ref(),
-                        // The dynamic layer (DV/HDR10+) is extracted at run
-                        // time in the worker; shown in its log, not here.
-                        None,
-                        preview_crop.as_deref(),
-                    )
-                    .join(" ");
-                    if self.encode.settings.container == Container::Mkv {
-                        preview.push_str("\nffmpeg ");
-                        preview.push_str(
-                            &build_mux_args(&preview_out, source, preview_final).join(" "),
-                        );
-                    }
-                    let preview = if filters {
-                        let vpy = vpy_path_for(Path::new(&self.encode.output));
-                        format!(
-                            "vspipe -c y4m {} -  |  {preview}",
-                            vpy.file_name()
-                                .map(|s| s.to_string_lossy().to_string())
-                                .unwrap_or_default()
-                        )
-                    } else {
-                        preview
-                    };
-                    ui.collapsing("Command line (advanced)", |ui| {
-                        ui.monospace(egui::RichText::new(preview).small());
-                        if filters {
-                            let (w, h) = self
-                                .encode
-                                .info
-                                .as_ref()
-                                .map(|i| (i.width, i.height))
-                                .unwrap_or((0, 0));
-                            let script = render_vpy(source, &self.encode.settings.filters, w, h);
-                            ui.label("VapourSynth script:");
-                            ui.monospace(egui::RichText::new(script).small());
-                        }
-                    });
-                }
-
-                ui.strong("Encoder output");
-                egui::ScrollArea::vertical()
-                    .id_salt("encoder_log_area")
-                    .stick_to_bottom(true)
-                    .max_height(180.0)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        for line in &self.encode.encoder_log {
-                            ui.monospace(egui::RichText::new(line).small());
-                        }
-                    });
+        // ---- queue (scrolls; the bottom strip keeps its place) ---------------
+        let reserve = if running { 300.0 } else { 240.0 };
+        let queue_h = (ui.available_height() - reserve).max(140.0);
+        egui::ScrollArea::vertical()
+            .id_salt("queue_area")
+            .max_height(queue_h)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                self.queue_section(ui, ctx);
             });
 
-        // ---- execute deferred actions ---------------------------------------
-        if want_open {
-            self.open_video_dialog(ctx);
+        // ---- progress ----------------------------------------------------------
+        ui.separator();
+        if running {
+            self.progress_ui(ui);
         }
+        if let Some((msg, is_error)) = &self.encode.done_msg {
+            ui.colored_label(
+                if *is_error {
+                    egui::Color32::from_rgb(235, 120, 100)
+                } else {
+                    egui::Color32::from_rgb(120, 200, 120)
+                },
+                msg,
+            );
+        }
+        // The per-encode log survives the run (and a cancel): show
+        // where it is, with a shortcut to it.
+        if let Some(log_path) = self.encode.last_log.clone() {
+            ui.horizontal(|ui| {
+                ui.weak(format!("Log: {}", log_path.display()));
+                if ui
+                    .button("Open")
+                    .on_hover_text("opens Explorer with the log file selected")
+                    .clicked()
+                {
+                    let _ = std::process::Command::new("explorer.exe")
+                        .args(["/select,", &log_path.display().to_string()])
+                        .spawn();
+                }
+            });
+        }
+
+        // ---- command preview + encoder log -------------------------------------
+        if let (Some(source), false) = (&self.encode.source, running) {
+            let filters = self.encode.settings.filters.active();
+            let input = if filters {
+                "-".to_string()
+            } else {
+                source.display().to_string()
+            };
+            let preview_color = if filters {
+                self.encode
+                    .info
+                    .as_ref()
+                    .map(essencoder_core::encode::color_meta)
+            } else {
+                None
+            };
+            let preview_hdr = if filters {
+                self.encode
+                    .info
+                    .as_ref()
+                    .map(essencoder_core::encode::hdr_meta)
+            } else {
+                None
+            };
+            let preview_final = Path::new(&self.encode.output);
+            let preview_out = if self.encode.settings.container == Container::Mkv {
+                mux_temp_path(preview_final)
+            } else {
+                preview_final.to_path_buf()
+            };
+            // Direct input shows the encoder-native crop; the piped
+            // path crops inside the .vpy (not visible in this command).
+            let preview_crop = if filters {
+                None
+            } else {
+                self.encode.info.as_ref().and_then(|i| {
+                    self.encode
+                        .settings
+                        .filters
+                        .crop
+                        .encoder_arg(i.width, i.height)
+                })
+            };
+            let mut preview = build_encode_args(
+                &self.encode.settings,
+                Path::new(&input),
+                &preview_out,
+                None,
+                preview_color.as_ref(),
+                preview_hdr.as_ref(),
+                // The dynamic layer (DV/HDR10+) is extracted at run
+                // time in the worker; shown in its log, not here.
+                None,
+                preview_crop.as_deref(),
+            )
+            .join(" ");
+            if self.encode.settings.container == Container::Mkv {
+                preview.push_str("\nffmpeg ");
+                preview.push_str(&build_mux_args(&preview_out, source, preview_final).join(" "));
+            }
+            let preview = if filters {
+                let vpy = vpy_path_for(Path::new(&self.encode.output));
+                format!(
+                    "vspipe -c y4m {} -  |  {preview}",
+                    vpy.file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_default()
+                )
+            } else {
+                preview
+            };
+            ui.collapsing("Command line (advanced)", |ui| {
+                ui.monospace(egui::RichText::new(preview).small());
+                if filters {
+                    let (w, h) = self
+                        .encode
+                        .info
+                        .as_ref()
+                        .map(|i| (i.width, i.height))
+                        .unwrap_or((0, 0));
+                    let script = render_vpy(source, &self.encode.settings.filters, w, h);
+                    ui.label("VapourSynth script:");
+                    ui.monospace(egui::RichText::new(script).small());
+                }
+            });
+        }
+
+        ui.strong("Encoder output");
+        egui::ScrollArea::vertical()
+            .id_salt("encoder_log_area")
+            .stick_to_bottom(true)
+            .max_height(180.0)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for line in &self.encode.encoder_log {
+                    ui.monospace(egui::RichText::new(line).small());
+                }
+            });
+        ui.collapsing("App log", |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("app_log_scroll")
+                .max_height(120.0)
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    for line in &self.log {
+                        ui.monospace(line);
+                    }
+                });
+        });
+
+        // ---- execute deferred actions -----------------------------------------
         if want_encode {
             self.start_encode(ctx, false, false);
         }
@@ -1689,13 +1108,14 @@ impl EssenCoderApp {
             self.start_encode(ctx, true, false);
         }
         if want_cancel {
-            self.cancel_encode();
-        }
-        if want_filters {
-            self.tab = super::Tab::Filters;
+            if self.encode.running {
+                self.cancel_encode();
+            } else {
+                self.cancel_queue();
+            }
         }
 
-        // ---- overwrite confirmation ------------------------------------------
+        // ---- overwrite confirmation --------------------------------------------
         if let Some(test) = self.encode.confirm_overwrite {
             let out = if test {
                 test_output_for(&self.encode.output)
@@ -1737,512 +1157,6 @@ impl EssenCoderApp {
         }
     }
 
-    /// Filters tab: FFT3dNeoCL denoise + resize, each in its own section so
-    /// enabling one never moves the other.
-    pub(super) fn filters_tab(&mut self, ui: &mut egui::Ui) {
-        let ctx = ui.ctx().clone();
-        // Deferred actions (executed after the widgets, no borrow conflicts).
-        let mut want_crop_detect = false;
-        let mut want_crop_preview = false;
-        egui::ScrollArea::vertical()
-            .id_salt("filters_scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                if vapoursynth_paths().is_some() {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(120, 200, 120),
-                        "VapourSynth portable found - filters run as a vspipe | encoder pipeline.",
-                    );
-                } else {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(235, 120, 100),
-                        "VapourSynth not found - run scripts\\install-vapoursynth.ps1 once \
-                         (downloads Python + VapourSynth + LSMASH into tools/).",
-                    );
-                }
-                ui.separator();
-                let f = &mut self.encode.settings.filters;
-
-                // ---- crop -----------------------------------------------------
-                ui.horizontal(|ui| {
-                    ui.strong("Crop");
-                    ui.weak("(removes black bars; runs before every other filter)");
-                });
-                let (src_w, src_h) = self
-                    .encode
-                    .info
-                    .as_ref()
-                    .map(|i| (i.width, i.height))
-                    .unwrap_or((0, 0));
-                ui.horizontal(|ui| {
-                    for (label, edge) in [
-                        ("left", &mut f.crop.left),
-                        ("top", &mut f.crop.top),
-                        ("right", &mut f.crop.right),
-                        ("bottom", &mut f.crop.bottom),
-                    ] {
-                        ui.label(label);
-                        ui.add(
-                            egui::DragValue::new(edge)
-                                .range(0..=4096)
-                                .speed(2)
-                                .suffix(" px"),
-                        );
-                    }
-                });
-                // The encoder requires even crops: snap odd input down to even.
-                f.crop.round_even();
-                if f.crop.is_active() {
-                    if src_w == 0 {
-                        ui.weak("open a video first to check the crop against the source size");
-                    } else {
-                        match f.crop.validate(src_w, src_h) {
-                            Ok(()) => {
-                                if let Some((w, h, _, _)) = f.crop.apply(src_w, src_h) {
-                                    ui.weak(format!("{src_w} x {src_h}  ->  {w} x {h}"));
-                                }
-                            }
-                            Err(why) => {
-                                ui.colored_label(egui::Color32::from_rgb(235, 120, 100), why);
-                            }
-                        }
-                    }
-                }
-                let crop_ok = src_w > 0 && f.crop.validate(src_w, src_h).is_ok();
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(
-                            !self.encode.crop_busy && src_w > 0,
-                            egui::Button::new("Detect black bars"),
-                        )
-                        .on_hover_text(
-                            "runs ffmpeg cropdetect at a few positions in the video\n\
-                             and keeps only the borders black in every sample",
-                        )
-                        .clicked()
-                    {
-                        want_crop_detect = true;
-                    }
-                    if ui
-                        .add_enabled(
-                            !self.encode.crop_busy && f.crop.is_active() && crop_ok,
-                            egui::Button::new("Preview"),
-                        )
-                        .on_hover_text("extracts one frame from the middle of the video, cropped")
-                        .clicked()
-                    {
-                        want_crop_preview = true;
-                    }
-                    if f.crop.is_active() && ui.button("Clear").clicked() {
-                        f.crop = Default::default();
-                        self.encode.crop_preview = None;
-                        self.encode.crop_preview_frame = None;
-                        self.encode.crop_msg = None;
-                    }
-                    if self.encode.crop_busy {
-                        ui.spinner();
-                    }
-                });
-                if let Some((msg, is_err)) = &self.encode.crop_msg {
-                    let color = if *is_err {
-                        egui::Color32::from_rgb(235, 120, 100)
-                    } else {
-                        egui::Color32::GRAY
-                    };
-                    ui.colored_label(color, msg);
-                }
-                if f.crop.is_active() {
-                    if let Some(info) = &self.encode.info {
-                        if info.dovi_label().is_some() {
-                            ui.colored_label(
-                                egui::Color32::from_rgb(255, 190, 90),
-                                "Dolby Vision detected: the encode re-computes the L5 active-area \
-                                 metadata for the cropped frame and verifies it first (see \
-                                 docs/hdr-crop-accuracy.md) - if that ever fails, the DV layer is \
-                                 dropped rather than left wrong.",
-                            );
-                        } else if info.hdr.hdr10_plus {
-                            ui.weak(
-                                "HDR10+ dynamic metadata is luminance-only: cropping does not \
-                                 affect it.",
-                            );
-                        }
-                    }
-                }
-                if let Some(err) = &self.encode.crop_preview_error {
-                    ui.colored_label(egui::Color32::from_rgb(235, 120, 100), err);
-                }
-                if let Some(frame) = self.encode.crop_preview_frame.take() {
-                    let image = egui::ColorImage::from_rgb(
-                        [frame.width as usize, frame.height as usize],
-                        &frame.rgb,
-                    );
-                    self.encode.crop_preview = Some(ui.ctx().load_texture(
-                        "essencoder-crop-preview",
-                        image,
-                        egui::TextureOptions::LINEAR,
-                    ));
-                }
-                if let Some(texture) = &self.encode.crop_preview {
-                    ui.add(egui::Image::from_texture(texture).max_width(560.0))
-                        .on_hover_text(
-                            "one cropped frame from the middle of the video.\n\
-                         HDR sources are shown without tone-mapping, so the colors can\n\
-                         look pale or dark - what matters here is the crop geometry.",
-                        );
-                }
-
-                // ---- denoise --------------------------------------------------
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut f.denoise.enabled, "");
-                    ui.strong("Denoise - FFT3dNeoCL (GPU)");
-                });
-
-                if f.denoise.enabled {
-                    egui::Frame::group(ui.style()).show(ui, |ui| {
-                        egui::Grid::new("denoise_main")
-                            .num_columns(2)
-                            .spacing([16.0, 4.0])
-                            .show(ui, |ui| {
-                                ui.label("sigma (strength)");
-                                ui.add(
-                                    egui::Slider::new(&mut f.denoise.sigma, 0.0..=8.0)
-                                        .step_by(0.05)
-                                        .show_value(true),
-                                );
-                                ui.end_row();
-                                ui.label("Temporal mode");
-                                egui::ComboBox::from_id_salt("bt_combo")
-                                    .selected_text(
-                                        BT_MODES
-                                            .iter()
-                                            .find(|(_, v)| *v == f.denoise.bt)
-                                            .map(|(l, _)| *l)
-                                            .unwrap_or("custom"),
-                                    )
-                                    .show_ui(ui, |ui| {
-                                        for (label, value) in BT_MODES {
-                                            ui.selectable_value(&mut f.denoise.bt, value, label);
-                                        }
-                                    });
-                                ui.end_row();
-                                ui.label("Planes");
-                                ui.horizontal(|ui| {
-                                    ui.checkbox(&mut f.denoise.plane_y, "Y");
-                                    ui.checkbox(&mut f.denoise.plane_u, "U");
-                                    ui.checkbox(&mut f.denoise.plane_v, "V");
-                                });
-                                ui.end_row();
-                                ui.label("Block width");
-                                egui::ComboBox::from_id_salt("bw_combo")
-                                    .selected_text(f.denoise.bw.to_string())
-                                    .show_ui(ui, |ui| {
-                                        for size in BLOCK_SIZES {
-                                            ui.selectable_value(
-                                                &mut f.denoise.bw,
-                                                size,
-                                                size.to_string(),
-                                            );
-                                        }
-                                    });
-                                ui.end_row();
-                                ui.label("Block height");
-                                egui::ComboBox::from_id_salt("bh_combo")
-                                    .selected_text(f.denoise.bh.to_string())
-                                    .show_ui(ui, |ui| {
-                                        for size in BLOCK_SIZES {
-                                            ui.selectable_value(
-                                                &mut f.denoise.bh,
-                                                size,
-                                                size.to_string(),
-                                            );
-                                        }
-                                    });
-                                ui.end_row();
-                            });
-                        ui.collapsing("More denoise (advanced)", |ui| {
-                            egui::Grid::new("denoise_advanced")
-                                .num_columns(2)
-                                .spacing([16.0, 4.0])
-                                .show(ui, |ui| {
-                                    ui.label("beta (floor, >= 1)");
-                                    ui.add(
-                                        egui::DragValue::new(&mut f.denoise.beta)
-                                            .range(1.0..=4.0)
-                                            .speed(0.05),
-                                    );
-                                    ui.end_row();
-                                    ui.label("overlap ow / oh (-1 auto)");
-                                    ui.horizontal(|ui| {
-                                        ui.add(
-                                            egui::DragValue::new(&mut f.denoise.ow).range(-1..=128),
-                                        );
-                                        ui.add(
-                                            egui::DragValue::new(&mut f.denoise.oh).range(-1..=128),
-                                        );
-                                    });
-                                    ui.end_row();
-                                    ui.label("Window type");
-                                    egui::ComboBox::from_id_salt("wintype_combo")
-                                        .selected_text(match f.denoise.wintype {
-                                            0 => "0 half-cosine (default)",
-                                            1 => "1 cubic",
-                                            _ => "2 raised-cosine",
-                                        })
-                                        .show_ui(ui, |ui| {
-                                            ui.selectable_value(
-                                                &mut f.denoise.wintype,
-                                                0,
-                                                "0 half-cosine (default)",
-                                            );
-                                            ui.selectable_value(
-                                                &mut f.denoise.wintype,
-                                                1,
-                                                "1 cubic",
-                                            );
-                                            ui.selectable_value(
-                                                &mut f.denoise.wintype,
-                                                2,
-                                                "2 raised-cosine",
-                                            );
-                                        });
-                                    ui.end_row();
-                                    ui.label("degrid");
-                                    ui.add(
-                                        egui::Slider::new(&mut f.denoise.degrid, 0.0..=1.0)
-                                            .step_by(0.05),
-                                    );
-                                    ui.end_row();
-                                    if f.denoise.bt == 0 {
-                                        ui.label("kratio (Kalman)");
-                                        ui.add(
-                                            egui::Slider::new(&mut f.denoise.kratio, 1.0..=5.0)
-                                                .step_by(0.1),
-                                        );
-                                        ui.end_row();
-                                    }
-                                    ui.label("sharpen (0 = off)");
-                                    ui.add(
-                                        egui::Slider::new(&mut f.denoise.sharpen, 0.0..=2.0)
-                                            .step_by(0.05),
-                                    );
-                                    ui.end_row();
-                                    if f.denoise.sharpen > 0.0 {
-                                        ui.label("scutoff / svr");
-                                        ui.horizontal(|ui| {
-                                            ui.add(
-                                                egui::DragValue::new(&mut f.denoise.scutoff)
-                                                    .range(0.1..=0.6)
-                                                    .speed(0.01),
-                                            );
-                                            ui.add(
-                                                egui::DragValue::new(&mut f.denoise.svr)
-                                                    .range(0.5..=2.0)
-                                                    .speed(0.01),
-                                            );
-                                        });
-                                        ui.end_row();
-                                        ui.label("smin / smax");
-                                        ui.horizontal(|ui| {
-                                            ui.add(
-                                                egui::DragValue::new(&mut f.denoise.smin)
-                                                    .range(0.0..=20.0),
-                                            );
-                                            ui.add(
-                                                egui::DragValue::new(&mut f.denoise.smax)
-                                                    .range(0.0..=40.0),
-                                            );
-                                        });
-                                        ui.end_row();
-                                    }
-                                    ui.label("dehalo (0 = off)");
-                                    ui.add(
-                                        egui::Slider::new(&mut f.denoise.dehalo, 0.0..=2.0)
-                                            .step_by(0.05),
-                                    );
-                                    ui.end_row();
-                                    if f.denoise.dehalo > 0.0 {
-                                        ui.label("hr / ht");
-                                        ui.horizontal(|ui| {
-                                            ui.add(
-                                                egui::DragValue::new(&mut f.denoise.hr)
-                                                    .range(1.0..=4.0)
-                                                    .speed(0.05),
-                                            );
-                                            ui.add(
-                                                egui::DragValue::new(&mut f.denoise.ht)
-                                                    .range(10.0..=150.0),
-                                            );
-                                        });
-                                        ui.end_row();
-                                    }
-                                    ui.label("pattern pfactor (0 = flat)");
-                                    ui.add(
-                                        egui::Slider::new(&mut f.denoise.pfactor, 0.0..=1.0)
-                                            .step_by(0.05),
-                                    );
-                                    ui.end_row();
-                                    if f.denoise.pfactor > 0.0 {
-                                        ui.label("pframe / px / py");
-                                        ui.horizontal(|ui| {
-                                            ui.add(
-                                                egui::DragValue::new(&mut f.denoise.pframe)
-                                                    .range(0..=999_999),
-                                            );
-                                            ui.add(
-                                                egui::DragValue::new(&mut f.denoise.px)
-                                                    .range(0..=9999),
-                                            );
-                                            ui.add(
-                                                egui::DragValue::new(&mut f.denoise.py)
-                                                    .range(0..=9999),
-                                            );
-                                        });
-                                        ui.end_row();
-                                        ui.label("pcutoff");
-                                        ui.add(
-                                            egui::DragValue::new(&mut f.denoise.pcutoff)
-                                                .range(0.01..=0.5)
-                                                .speed(0.005),
-                                        );
-                                        ui.end_row();
-                                    }
-                                    ui.label("sigma2/3/4 (-1 = sigma)");
-                                    ui.horizontal(|ui| {
-                                        for value in [
-                                            &mut f.denoise.sigma2,
-                                            &mut f.denoise.sigma3,
-                                            &mut f.denoise.sigma4,
-                                        ] {
-                                            ui.add(
-                                                egui::DragValue::new(value)
-                                                    .range(-1.0..=8.0)
-                                                    .speed(0.05),
-                                            );
-                                        }
-                                    });
-                                    ui.end_row();
-                                    ui.label("borders l/t/r/b");
-                                    ui.horizontal(|ui| {
-                                        for value in [
-                                            &mut f.denoise.crop_l,
-                                            &mut f.denoise.crop_t,
-                                            &mut f.denoise.crop_r,
-                                            &mut f.denoise.crop_b,
-                                        ] {
-                                            ui.add(egui::DragValue::new(value).range(0..=9999));
-                                        }
-                                    });
-                                    ui.end_row();
-                                    ui.label("GPU device_id / platform_id");
-                                    ui.horizontal(|ui| {
-                                        ui.add(
-                                            egui::DragValue::new(&mut f.denoise.device_id)
-                                                .range(0..=15)
-                                                .suffix(" dev"),
-                                        );
-                                        ui.add(
-                                            egui::DragValue::new(&mut f.denoise.platform_id)
-                                                .range(-1..=15)
-                                                .suffix(" plat"),
-                                        );
-                                    });
-                                    ui.end_row();
-                                });
-                        });
-                    });
-                }
-
-                // ---- resize ---------------------------------------------------
-                ui.add_space(6.0);
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut f.resize.enabled, "");
-                    ui.strong("Resize");
-                });
-
-                if f.resize.enabled {
-                    let (src_w, src_h) = self
-                        .encode
-                        .info
-                        .as_ref()
-                        .map(|i| (i.width, i.height))
-                        .unwrap_or((0, 0));
-                    ui.label("Kernel");
-                    egui::ComboBox::from_id_salt("resize_kernel_combo")
-                        .selected_text(format!("{:?}", f.resize.kernel))
-                        .show_ui(ui, |ui| {
-                            for kernel in [
-                                ResizeKernel::Spline36,
-                                ResizeKernel::Spline64,
-                                ResizeKernel::Spline16,
-                                ResizeKernel::Lanczos,
-                                ResizeKernel::Bicubic,
-                                ResizeKernel::Bilinear,
-                                ResizeKernel::Point,
-                            ] {
-                                ui.selectable_value(
-                                    &mut f.resize.kernel,
-                                    kernel,
-                                    format!("{kernel:?}"),
-                                );
-                            }
-                        });
-                    ui.label("Target");
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::DragValue::new(&mut f.resize.width)
-                                .range(128..=7680)
-                                .suffix(" px"),
-                        );
-                        ui.add_enabled_ui(!f.resize.keep_aspect, |ui| {
-                            ui.add(
-                                egui::DragValue::new(&mut f.resize.height)
-                                    .range(128..=4320)
-                                    .suffix(" px"),
-                            );
-                        });
-                        ui.checkbox(&mut f.resize.keep_aspect, "keep aspect");
-                        if f.resize.keep_aspect && src_w > 0 {
-                            let (_, h) = f.output_size(src_w, src_h);
-                            ui.weak(format!("-> {h}"));
-                        }
-                    });
-                }
-
-                // ---- order ----------------------------------------------------
-                if f.active() {
-                    ui.add_space(6.0);
-                    ui.separator();
-                    ui.label("Order");
-                    egui::ComboBox::from_id_salt("filter_order_combo")
-                        .selected_text(match f.order {
-                            FilterOrder::DenoiseFirst => "denoise at full res, then resize",
-                            FilterOrder::ResizeFirst => "resize, then denoise (faster)",
-                        })
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut f.order,
-                                FilterOrder::DenoiseFirst,
-                                "denoise at full res, then resize",
-                            );
-                            ui.selectable_value(
-                                &mut f.order,
-                                FilterOrder::ResizeFirst,
-                                "resize, then denoise (faster)",
-                            );
-                        });
-                }
-            });
-
-        if want_crop_detect {
-            self.start_crop_detect(&ctx);
-        }
-        if want_crop_preview {
-            self.start_crop_preview(&ctx);
-        }
-    }
-
     fn progress_ui(&self, ui: &mut egui::Ui) {
         let total = self
             .encode
@@ -2276,239 +1190,6 @@ impl EssenCoderApp {
             }
         };
         ui.add(bar);
-    }
-
-    fn open_video_dialog(&mut self, ctx: &egui::Context) {
-        let picked = rfd::FileDialog::new()
-            .add_filter("Video", &["mkv", "mp4", "webm", "m2ts", "ts", "avi", "mov"])
-            .pick_file();
-        let Some(path) = picked else { return };
-        self.encode.source = Some(path.clone());
-        self.encode.info = None;
-        self.encode.probe_error = None;
-        self.encode.done_msg = None;
-        self.encode.output = default_output(&path, self.encode.settings.container);
-        self.push_log(format!("opened {}", path.display()));
-        self.probe_source(ctx, &path);
-    }
-
-    /// ffprobe the source on a worker thread (info card + fps for tests).
-    fn probe_source(&mut self, ctx: &egui::Context, path: &Path) {
-        let Some(ffprobe) = essencoder_tools::binary_path(
-            &self.manifest,
-            &essencoder_tools::paths::tools_dir(),
-            "ffmpeg",
-            "bin/ffprobe.exe",
-        ) else {
-            self.encode.probe_error = Some("ffprobe not installed - use the Tools tab".to_string());
-            return;
-        };
-        let tx = self.tx.clone();
-        let ctx = ctx.clone();
-        let path = path.to_path_buf();
-        self.push_log("probing source...");
-        std::thread::spawn(move || {
-            let result = probe_ffprobe(&ffprobe, &path);
-            let event = match result {
-                Ok(info) => WorkerEvent::Probe(Ok(Box::new(info))),
-                Err(error) => WorkerEvent::Probe(Err(error)),
-            };
-            tx.send(event).ok();
-            ctx.request_repaint();
-        });
-    }
-
-    /// Path of the bundled ffmpeg (crop detection + previews).
-    fn ffmpeg_exe(&self) -> Option<PathBuf> {
-        essencoder_tools::binary_path(
-            &self.manifest,
-            &essencoder_tools::paths::tools_dir(),
-            "ffmpeg",
-            "bin/ffmpeg.exe",
-        )
-    }
-
-    /// Sample ffmpeg `cropdetect` at a few positions spread over the video
-    /// (worker thread); the merged, safe result arrives as
-    /// `WorkerEvent::CropDetect`.
-    fn start_crop_detect(&mut self, ctx: &egui::Context) {
-        let Some(source) = self.encode.source.clone() else {
-            return;
-        };
-        let Some(info) = &self.encode.info else {
-            return;
-        };
-        let (Some(ffmpeg), duration) = (self.ffmpeg_exe(), info.duration_secs) else {
-            self.encode.crop_msg =
-                Some(("ffmpeg not installed - use the Tools tab".to_string(), true));
-            return;
-        };
-        let (src_w, src_h) = (info.width, info.height);
-        self.encode.crop_busy = true;
-        self.encode.crop_msg = Some(("detecting black bars (ffmpeg)...".to_string(), false));
-        self.encode.crop_preview = None;
-        self.encode.crop_preview_error = None;
-        // Five 1-second samples for a normal movie, three for a short clip.
-        let count = if duration >= 15.0 { 5 } else { 3 };
-        let times: Vec<f64> = (0..count)
-            .map(|i| ((i as f64 + 0.5) / count as f64 * duration).max(0.0))
-            .collect();
-        let tx = self.tx.clone();
-        self.push_log(format!(
-            "cropdetect: {count} sample(s) at {}s...",
-            times
-                .iter()
-                .map(|t| format!("{t:.0}"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
-        std::thread::spawn(move || {
-            let mut samples = Vec::new();
-            let mut last_err = String::new();
-            for t in times {
-                match Command::new(&ffmpeg)
-                    .arg("-hide_banner")
-                    .arg("-nostats")
-                    .arg("-ss")
-                    .arg(t.to_string())
-                    .arg("-i")
-                    .arg(&source)
-                    .args([
-                        "-t",
-                        "1",
-                        "-an",
-                        "-sn",
-                        "-vf",
-                        "cropdetect",
-                        "-f",
-                        "null",
-                        "-",
-                    ])
-                    .output()
-                {
-                    Ok(out) => {
-                        let text = String::from_utf8_lossy(&out.stderr);
-                        samples.extend(
-                            text.lines()
-                                .filter_map(essencoder_core::crop::parse_cropdetect_line),
-                        );
-                    }
-                    Err(err) => last_err = format!("running ffmpeg: {err}"),
-                }
-            }
-            let event = if samples.is_empty() {
-                Err(if last_err.is_empty() {
-                    "cropdetect reported nothing for this source".to_string()
-                } else {
-                    last_err
-                })
-            } else {
-                Ok(essencoder_core::crop::merge_cropdetect(
-                    &samples, src_w, src_h,
-                ))
-            };
-            tx.send(WorkerEvent::CropDetect(event)).ok();
-        });
-        ctx.request_repaint();
-    }
-
-    pub(super) fn handle_crop_detect(&mut self, result: Result<Option<CropSettings>, String>) {
-        self.encode.crop_busy = false;
-        match result {
-            Ok(Some(crop)) => {
-                self.push_log(format!(
-                    "black bars detected: left {} top {} right {} bottom {}",
-                    crop.left, crop.top, crop.right, crop.bottom
-                ));
-                self.encode.settings.filters.crop = crop;
-                self.encode.crop_msg = Some((
-                    "black bars detected - check the values, then Preview".to_string(),
-                    false,
-                ));
-            }
-            Ok(None) => self.encode.crop_msg = Some(("no black bars detected".to_string(), false)),
-            Err(why) => {
-                self.push_log(format!("crop detection failed: {why}"));
-                self.encode.crop_msg = Some((format!("crop detection failed: {why}"), true));
-            }
-        }
-    }
-
-    /// Extract one cropped frame (middle of the video) as JPEG for the
-    /// Filters tab preview (worker thread).
-    fn start_crop_preview(&mut self, ctx: &egui::Context) {
-        let Some(source) = self.encode.source.clone() else {
-            return;
-        };
-        let Some(info) = &self.encode.info else {
-            return;
-        };
-        let crop = self.encode.settings.filters.crop;
-        if !crop.is_active() || crop.validate(info.width, info.height).is_err() {
-            return;
-        }
-        let Some((w, h, x, y)) = crop.apply(info.width, info.height) else {
-            return;
-        };
-        let Some(ffmpeg) = self.ffmpeg_exe() else {
-            self.encode.crop_preview_error =
-                Some("ffmpeg not installed - use the Tools tab".to_string());
-            return;
-        };
-        // PPM (binary P6): ffmpeg writes the decoded pixels raw, so the
-        // preview shows exactly what the crop selects - no JPEG encoder
-        // or egui file loader in between. Fresh name per preview keeps
-        // concurrent captures apart.
-        self.encode.crop_preview_seq += 1;
-        let out = essencoder_tools::paths::data_dir()
-            .join(format!("crop-preview-{}.ppm", self.encode.crop_preview_seq));
-        let t = (info.duration_secs / 2.0).max(0.0);
-        self.encode.crop_busy = true;
-        self.encode.crop_preview_error = None;
-        let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let vf = format!("crop={w}:{h}:{x}:{y},format=rgb24");
-            let event = match Command::new(&ffmpeg)
-                .args(["-hide_banner", "-loglevel", "error", "-y"])
-                .arg("-ss")
-                .arg(t.to_string())
-                .arg("-i")
-                .arg(&source)
-                .args(["-vf", &vf, "-frames:v", "1"])
-                .arg(&out)
-                .output()
-            {
-                Ok(o) if o.status.success() => {
-                    let frame = std::fs::read(&out)
-                        .ok()
-                        .and_then(|bytes| essencoder_core::crop::parse_ppm(&bytes))
-                        .ok_or_else(|| "could not decode the preview frame".to_string());
-                    let _ = std::fs::remove_file(&out);
-                    WorkerEvent::CropPreview(frame)
-                }
-                Ok(o) => WorkerEvent::CropPreview(Err(String::from_utf8_lossy(&o.stderr)
-                    .trim()
-                    .to_string())),
-                Err(err) => WorkerEvent::CropPreview(Err(format!("running ffmpeg: {err}"))),
-            };
-            tx.send(event).ok();
-        });
-        ctx.request_repaint();
-    }
-
-    pub(super) fn handle_crop_preview(
-        &mut self,
-        frame: Result<essencoder_core::crop::CroppedFrame, String>,
-    ) {
-        self.encode.crop_busy = false;
-        match frame {
-            Ok(frame) => {
-                self.encode.crop_preview_frame = Some(frame);
-                self.encode.crop_preview = None; // rebuilt on next paint
-                self.encode.crop_preview_error = None;
-            }
-            Err(why) => self.encode.crop_preview_error = Some(format!("preview failed: {why}")),
-        }
     }
 
     fn start_encode(&mut self, ctx: &egui::Context, test: bool, allow_overwrite: bool) {

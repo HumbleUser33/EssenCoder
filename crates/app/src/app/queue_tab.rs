@@ -1,6 +1,7 @@
-//! The Queue screen: jobs are snapshots of the Encode tab, run one after
-//! the other. The list is persisted to `data/jobs.json` (portable), so an
-//! interrupted queue comes back on the next start.
+//! The queue list shown on the Encode page: jobs are snapshots of the
+//! current setup (Video + Crop/Denoise/Resize + AV1 + Grain + Auto-Boost),
+//! run one after the other. The list is persisted to `data/jobs.json`
+//! (portable), so an interrupted queue comes back on the next start.
 //!
 //! Queued jobs never overwrite an existing output: the job fails fast with
 //! a clear message instead of asking mid-chain (no dialog in a sequence).
@@ -71,7 +72,7 @@ fn jobs_path() -> std::path::PathBuf {
 }
 
 impl EssenCoderApp {
-    pub(super) fn queue_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    pub(super) fn queue_section(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         // Deferred actions (executed after the widgets, no borrow conflicts).
         let mut want_add = false;
         let mut want_start = false;
@@ -86,23 +87,19 @@ impl EssenCoderApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
         }
 
-        egui::ScrollArea::vertical()
-            .id_salt("queue_scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let can_add = self.encode.source.is_some()
-                            && !self.encode.output.trim().is_empty()
-                            && !something_running;
-                        ui.add_enabled_ui(can_add, |ui| {
-                            if ui
-                                .button("Add current Encode-tab setup")
-                                .on_hover_text("Snapshots the source, output and every encoder/filter setting shown on the Encode tab")
-                                .clicked()
-                            {
-                                want_add = true;
-                            }
-                        });
+        ui.horizontal(|ui| {
+                            let can_add = self.encode.source.is_some()
+                                && !self.encode.output.trim().is_empty()
+                                && !something_running;
+                            ui.add_enabled_ui(can_add, |ui| {
+                                if ui
+                                    .button("Add current setup")
+                                    .on_hover_text("Snapshots the source (Video tab), this output and every setting (Crop / Denoise / Resize / AV1 / Grain / Auto-Boost)")
+                                    .clicked()
+                                {
+                                    want_add = true;
+                                }
+                            });
                         let has_queued = self.queue.jobs.iter().any(|j| j.state == JobState::Queued);
                         ui.add_enabled_ui(has_queued && !something_running, |ui| {
                             if ui.button("Start queue").clicked() {
@@ -126,124 +123,106 @@ impl EssenCoderApp {
                             }
                         });
                     });
-                    if let Some(err) = self.queue.persist_error.take() {
-                        ui.colored_label(egui::Color32::from_rgb(230, 140, 90), err);
-                    }
-                    ui.separator();
+        if let Some(err) = self.queue.persist_error.take() {
+            ui.colored_label(egui::Color32::from_rgb(230, 140, 90), err);
+        }
+        ui.separator();
 
-                    if self.queue.jobs.is_empty() {
-                        ui.weak(
-                            "No jobs yet. Set up a file on the Encode tab, then click \
+        if self.queue.jobs.is_empty() {
+            ui.weak(
+                "No jobs yet. Set up a file on the Encode tab, then click \
                              \"Add current Encode-tab setup\" here. Jobs run one after the \
                              other, and the list is saved between runs.",
+            );
+        }
+        for job in &self.queue.jobs {
+            if ui
+                .selectable_label(self.queue.selected == Some(job.id), format!("#{}", job.id))
+                .clicked()
+            {
+                want_select = Some(job.id);
+            }
+            ui.horizontal(|ui| {
+                ui.label(format!(
+                    "{}  ->  {}",
+                    job.source
+                        .file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_default(),
+                    job.output
+                        .file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_default()
+                ));
+                match &job.state {
+                    JobState::Queued => {
+                        ui.weak("queued");
+                    }
+                    JobState::Running => {
+                        // Live progress of the worker (shared with
+                        // the Encode tab: only one encode runs).
+                        let total = self
+                            .encode
+                            .progress
+                            .filter(|p| p.frames_total > 0)
+                            .map(|p| p.frames_total)
+                            .or(self.encode.total_hint)
+                            .unwrap_or(0);
+                        let done = self.encode.progress.map(|p| p.frames_done).unwrap_or(0);
+                        let frac = if total > 0 {
+                            (done as f32 / total as f32).min(1.0)
+                        } else {
+                            0.0
+                        };
+                        let text = match self.encode.progress {
+                            Some(p) => super::encode_tab::progress_text(&p, total, done),
+                            None => {
+                                // Long silence here is normal with
+                                // filters: the source decode, the
+                                // resize and the encoder lookahead
+                                // must all fill before frame 1.
+                                let elapsed = self
+                                    .encode
+                                    .started_at
+                                    .map(|t| t.elapsed().as_secs())
+                                    .unwrap_or(0);
+                                format!(
+                                    "encoder starting - waiting for the first frame ({elapsed}s)"
+                                )
+                            }
+                        };
+                        ui.add(egui::ProgressBar::new(frac).text(text));
+                        // Show the latest encoder output so the
+                        // startup phase is not a black hole.
+                        if let Some(line) = self.encode.encoder_log.iter().last() {
+                            let short: String = line.chars().take(100).collect();
+                            ui.monospace(egui::RichText::new(short).weak());
+                        }
+                    }
+                    JobState::Done { size_bytes, secs } => {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(120, 200, 120),
+                            format!(
+                                "done - {:.1} MB in {}",
+                                *size_bytes as f64 / 1e6,
+                                super::encode_tab::fmt_secs(*secs as f64)
+                            ),
                         );
                     }
-                    for job in &self.queue.jobs {
-                        if ui
-                            .selectable_label(
-                                self.queue.selected == Some(job.id),
-                                format!("#{}", job.id),
-                            )
-                            .clicked()
-                        {
-                            want_select = Some(job.id);
-                        }
-                        ui.horizontal(|ui| {
-                            ui.label(format!(
-                                "{}  ->  {}",
-                                job.source
-                                    .file_name()
-                                    .map(|s| s.to_string_lossy().to_string())
-                                    .unwrap_or_default(),
-                                job.output
-                                    .file_name()
-                                    .map(|s| s.to_string_lossy().to_string())
-                                    .unwrap_or_default()
-                            ));
-                            match &job.state {
-                                JobState::Queued => {
-                                    ui.weak("queued");
-                                }
-                                JobState::Running => {
-                                    // Live progress of the worker (shared with
-                                    // the Encode tab: only one encode runs).
-                                    let total = self
-                                        .encode
-                                        .progress
-                                        .filter(|p| p.frames_total > 0)
-                                        .map(|p| p.frames_total)
-                                        .or(self.encode.total_hint)
-                                        .unwrap_or(0);
-                                    let done =
-                                        self.encode.progress.map(|p| p.frames_done).unwrap_or(0);
-                                    let frac = if total > 0 {
-                                        (done as f32 / total as f32).min(1.0)
-                                    } else {
-                                        0.0
-                                    };
-                                    let text = match self.encode.progress {
-                                        Some(p) => {
-                                            super::encode_tab::progress_text(&p, total, done)
-                                        }
-                                        None => {
-                                            // Long silence here is normal with
-                                            // filters: the source decode, the
-                                            // resize and the encoder lookahead
-                                            // must all fill before frame 1.
-                                            let elapsed = self
-                                                .encode
-                                                .started_at
-                                                .map(|t| t.elapsed().as_secs())
-                                                .unwrap_or(0);
-                                            format!(
-                                                "encoder starting - waiting for the first frame ({elapsed}s)"
-                                            )
-                                        }
-                                    };
-                                    ui.add(egui::ProgressBar::new(frac).text(text));
-                                    // Show the latest encoder output so the
-                                    // startup phase is not a black hole.
-                                    if let Some(line) = self.encode.encoder_log.iter().last() {
-                                        let short: String = line.chars().take(100).collect();
-                                        ui.monospace(egui::RichText::new(short).weak());
-                                    }
-                                }
-                                JobState::Done { size_bytes, secs } => {
-                                    ui.colored_label(
-                                        egui::Color32::from_rgb(120, 200, 120),
-                                        format!(
-                                            "done - {:.1} MB in {}",
-                                            *size_bytes as f64 / 1e6,
-                                            super::encode_tab::fmt_secs(*secs as f64)
-                                        ),
-                                    );
-                                }
-                                JobState::Failed(why) => {
-                                    let short: String = why.chars().take(140).collect();
-                                    ui.colored_label(
-                                        egui::Color32::from_rgb(235, 120, 100),
-                                        format!("failed - {short}"),
-                                    );
-                                }
-                                JobState::Cancelled => {
-                                    ui.colored_label(egui::Color32::GRAY, "cancelled");
-                                }
-                            }
-                        });
-                        ui.separator();
+                    JobState::Failed(why) => {
+                        let short: String = why.chars().take(140).collect();
+                        ui.colored_label(
+                            egui::Color32::from_rgb(235, 120, 100),
+                            format!("failed - {short}"),
+                        );
                     }
-                });
-
-        ui.weak("app log");
-        egui::ScrollArea::vertical()
-            .id_salt("queue_log_scroll")
-            .max_height(140.0)
-            .stick_to_bottom(true)
-            .show(ui, |ui| {
-                for line in &self.log {
-                    ui.monospace(line);
+                    JobState::Cancelled => {
+                        ui.colored_label(egui::Color32::GRAY, "cancelled");
+                    }
                 }
             });
+            ui.separator();
+        }
 
         // ---- execute deferred actions ---------------------------------------
         if let Some(id) = want_select {
@@ -425,7 +404,7 @@ impl EssenCoderApp {
         self.queue.auto = false;
     }
 
-    fn cancel_queue(&mut self) {
+    pub(super) fn cancel_queue(&mut self) {
         let Some(id) = self.queue.running_id else {
             return;
         };
