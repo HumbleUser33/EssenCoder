@@ -404,11 +404,14 @@ struct GrainPass<'a> {
 fn grain_table_pass(g: &mut GrainPass) -> Option<PathBuf> {
     use essencoder_core::fgtable as fgt;
     let line = |m: String| (g.send)(WorkerEvent::EncodeLine(m));
-    // The analysis reads the whole source with no per-line progress, so
-    // mark the stage boundary explicitly: the UI would otherwise keep
-    // showing whatever the previous stage left behind.
+    // The analysis reads the whole source with no per-line progress at
+    // all (only a final summary), so the UI shows a plain-text notice
+    // instead of a bar - and drops any stale stage state meanwhile.
     (g.send)(WorkerEvent::EncodeProgress(
-        essencoder_core::progress::stage_start(g.frame_count.unwrap_or(0), true),
+        essencoder_core::progress::stage_start(
+            g.frame_count.unwrap_or(0),
+            essencoder_core::progress::ProgressStage::GrainTable,
+        ),
     ));
     let table = dyn_meta_temp_path(g.encode_out, "grain-temp.tbl");
     g.dyn_temps.push(table.clone());
@@ -808,6 +811,16 @@ pub(super) fn fmt_secs(total: f64) -> String {
 /// stages (Auto-Boost metrics) have no output bitrate, and a speed of 0
 /// renders as "-" rather than a nonsense ETA.
 pub(super) fn progress_text(p: &EncodeProgress, total: u64, done: u64) -> String {
+    if p.stage == essencoder_core::progress::ProgressStage::GrainTable {
+        // The tool reports nothing per frame: no counts, no ETA, no bar.
+        return "analyzing grain table (pre-analysis) - reading every frame, please wait"
+            .to_string();
+    }
+    let stage_label = match p.stage {
+        essencoder_core::progress::ProgressStage::FastPass => " (fast pass)",
+        essencoder_core::progress::ProgressStage::Scoring => " (scoring, every 3rd frame)",
+        _ => "",
+    };
     let total_text = if total > 0 {
         total.to_string()
     } else {
@@ -822,7 +835,7 @@ pub(super) fn progress_text(p: &EncodeProgress, total: u64, done: u64) -> String
     };
     if p.is_analysis {
         format!(
-            "analyzing {done} / {total_text} frames    {:.1} fps    ETA {eta}",
+            "analyzing{stage_label} {done} / {total_text} frames    {:.1} fps    ETA {eta}",
             p.fps
         )
     } else {
@@ -2190,6 +2203,11 @@ impl EssenCoderApp {
             0.0
         };
         let bar = match self.encode.progress {
+            Some(p) if p.stage == essencoder_core::progress::ProgressStage::GrainTable => {
+                // No per-frame output to build a bar from: plain text.
+                ui.label(progress_text(&p, total, done));
+                return;
+            }
             Some(p) => egui::ProgressBar::new(frac).text(progress_text(&p, total, done)),
             None => {
                 let elapsed = self
@@ -3000,7 +3018,10 @@ pub(crate) fn spawn_worker(
         // analysis stages left on the bar (their totals differ) so it
         // visibly restarts instead of looking frozen at "analyzing".
         send(WorkerEvent::EncodeProgress(
-            essencoder_core::progress::stage_start(final_hint.unwrap_or(0), false),
+            essencoder_core::progress::stage_start(
+                final_hint.unwrap_or(0),
+                essencoder_core::progress::ProgressStage::Encode,
+            ),
         ));
 
         if let Some((_, vpy)) = &pipeline {
@@ -3447,11 +3468,44 @@ mod tests {
             kbps: 0.0,
             size_mb: 0.0,
             is_analysis: true,
+            ..Default::default()
         };
         let t = progress_text(&p, 1238, 210);
         assert!(t.starts_with("analyzing 210 / 1238 frames"), "{t}");
         assert!(!t.contains("kb/s"), "{t}");
         assert!(t.contains("ETA 0:24"), "{t}");
+    }
+
+    #[test]
+    fn progress_text_labels_each_analysis_stage() {
+        use essencoder_core::progress::ProgressStage;
+        let p = essencoder_core::progress::stage_start(1507, ProgressStage::FastPass);
+        let mut running = p;
+        running.frames_done = 900;
+        running.fps = 64.0;
+        let t = progress_text(&running, 1507, 900);
+        assert!(
+            t.starts_with("analyzing (fast pass) 900 / 1507 frames"),
+            "{t}"
+        );
+        let p = essencoder_core::progress::stage_start(503, ProgressStage::Scoring);
+        let mut running = p;
+        running.frames_done = 300;
+        running.fps = 35.0;
+        let t = progress_text(&running, 503, 300);
+        assert!(
+            t.starts_with("analyzing (scoring, every 3rd frame) 300 / 503 frames"),
+            "{t}"
+        );
+        // Grain: plain text, no bar, no misleading zero counts.
+        let t = progress_text(
+            &essencoder_core::progress::stage_start(1507, ProgressStage::GrainTable),
+            1507,
+            0,
+        );
+        assert!(t.starts_with("analyzing grain table"), "{t}");
+        assert!(!t.contains('/'), "{t}");
+        assert!(!t.contains("ETA"), "{t}");
     }
 
     #[test]
@@ -3463,6 +3517,7 @@ mod tests {
             kbps: 0.0,
             size_mb: 0.0,
             is_analysis: false,
+            ..Default::default()
         };
         assert!(progress_text(&p, 1238, 210).ends_with("ETA -"));
     }
@@ -3476,6 +3531,7 @@ mod tests {
             kbps: 1200.0,
             size_mb: 14.9,
             is_analysis: false,
+            ..Default::default()
         };
         let t = progress_text(&p, 0, 452);
         assert!(t.starts_with("452 / ? frames"), "{t}");

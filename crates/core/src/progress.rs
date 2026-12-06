@@ -15,7 +15,23 @@
 //! "no progress" instead of breaking the encode.
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+/// Which stage a progress event belongs to, so the UI can say what is
+/// running and render stages without usable progress differently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ProgressStage {
+    /// The real encode (final pass).
+    #[default]
+    Encode,
+    /// Auto-Boost fast pass (encoder analyzing at a fast speed).
+    FastPass,
+    /// Auto-Boost metric scoring (measures one sampled frame in N).
+    Scoring,
+    /// Grain-table pre-analysis: the tool prints nothing per frame, so
+    /// there is nothing a progress bar could show.
+    GrainTable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
 pub struct EncodeProgress {
     pub frames_done: u64,
     /// 0 when the encoder does not know the total.
@@ -29,6 +45,9 @@ pub struct EncodeProgress {
     /// bitrate, speed is computed from wall-clock time by the caller.
     #[serde(default)]
     pub is_analysis: bool,
+    /// Which stage emitted the event (labels the UI).
+    #[serde(default)]
+    pub stage: ProgressStage,
 }
 
 /// A synthetic event marking the start of a stage (0 frames done, speed
@@ -36,14 +55,15 @@ pub struct EncodeProgress {
 /// grain-table analysis and the final encode, so the UI never keeps a
 /// stale state (e.g. "analyzing" with the previous stage's totals) while
 /// the next stage spins up and emits its first real progress line.
-pub fn stage_start(frames_total: u64, is_analysis: bool) -> EncodeProgress {
+pub fn stage_start(frames_total: u64, stage: ProgressStage) -> EncodeProgress {
     EncodeProgress {
         frames_done: 0,
         frames_total,
         fps: 0.0,
         kbps: 0.0,
         size_mb: 0.0,
-        is_analysis,
+        is_analysis: stage != ProgressStage::Encode,
+        stage,
     }
 }
 
@@ -73,6 +93,7 @@ pub fn parse_progress_line(line: &str) -> Option<EncodeProgress> {
         kbps,
         size_mb,
         is_analysis: false,
+        stage: ProgressStage::default(),
     })
 }
 
@@ -160,14 +181,26 @@ mod tests {
 
     #[test]
     fn stage_start_marks_the_boundary() {
-        let p = stage_start(1507, true);
+        let p = stage_start(1507, ProgressStage::FastPass);
         assert_eq!((p.frames_done, p.frames_total), (0, 1507));
         assert!(p.is_analysis);
-        let final_reset = stage_start(1507, false);
+        assert_eq!(p.stage, ProgressStage::FastPass);
+        let final_reset = stage_start(1507, ProgressStage::Encode);
         assert!(!final_reset.is_analysis);
         // Zero speed must render as "-" in the UI, never a fake ETA
         // (covered by progress_text_zero_speed_never_fakes_an_eta).
         assert_eq!(final_reset.fps, 0.0);
+    }
+
+    #[test]
+    fn grain_table_stage_is_analysis_without_counts() {
+        let p = stage_start(1507, ProgressStage::GrainTable);
+        assert!(p.is_analysis);
+        assert_eq!(p.stage, ProgressStage::GrainTable);
+        // Old serialized events without the field still deserialize.
+        let old = r#"{"frames_done":9,"frames_total":20,"fps":1.0,"kbps":0.0,"size_mb":0.0}"#;
+        let p: EncodeProgress = serde_json::from_str(old).unwrap();
+        assert_eq!(p.stage, ProgressStage::Encode);
     }
 
     #[test]

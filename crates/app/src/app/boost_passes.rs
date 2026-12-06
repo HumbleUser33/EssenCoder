@@ -225,12 +225,18 @@ fn run_fast_pass(ctx: &BoostContext, fastpass: &Path) -> Result<(), String> {
         return Err("fast-pass encoder has no stderr?".to_string());
     };
     let mut last_emit = Instant::now();
+    // Last parsed status line: emitted un-throttled when the stage ends,
+    // so the bar never stops mid-way on the tail the 2 s throttle skipped
+    // (the encoder writes its final updates in the last second).
+    let mut last_progress: Option<essencoder_core::progress::EncodeProgress> = None;
     essencoder_core::lineio::for_each_line(stderr, |line| {
         if let Some(mut progress) = parse_progress_line(line) {
+            // This is an analysis stage: the (tiny) fast-pass bitrate
+            // and size mean nothing, render it as "analyzing".
+            progress.is_analysis = true;
+            progress.stage = essencoder_core::progress::ProgressStage::FastPass;
+            last_progress = Some(progress);
             if last_emit.elapsed().as_secs_f64() >= 2.0 {
-                // This is an analysis stage: the (tiny) fast-pass bitrate
-                // and size mean nothing, render it as "analyzing".
-                progress.is_analysis = true;
                 (ctx.send)(WorkerEvent::EncodeProgress(progress));
                 last_emit = Instant::now();
             }
@@ -242,6 +248,13 @@ fn run_fast_pass(ctx: &BoostContext, fastpass: &Path) -> Result<(), String> {
         }
     });
     let status = child.wait();
+    if let Some(mut p) = last_progress {
+        // The encoder just exited: the fast pass is over, show 100%.
+        if p.frames_total > 0 {
+            p.frames_done = p.frames_total;
+        }
+        (ctx.send)(WorkerEvent::EncodeProgress(p));
+    }
     if let Some(mut vp) = vspipe {
         let _ = vp.kill();
         let _ = vp.wait();
@@ -292,6 +305,7 @@ fn run_metrics(ctx: &BoostContext, vpy: &Path, props: &Path) -> Result<(), Strin
                         kbps: 0.0,
                         size_mb: 0.0,
                         is_analysis: true,
+                        stage: essencoder_core::progress::ProgressStage::Scoring,
                     },
                 ));
                 last_emit = Instant::now();
