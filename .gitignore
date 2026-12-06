@@ -1,5 +1,6 @@
 /target
 /tools
 /data
+/dist
 /Test-samples
 *.old

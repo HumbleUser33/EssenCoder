@@ -1,0 +1,194 @@
+# EssenCoder - build the portable release: self-contained folder + zip.
+#
+# Assembles dist\stage\EssenCoder-vX.Y.Z\ with the release exe, the tools
+# folder (copied from the dev tools dir, minus ffplay.exe and __pycache__),
+# LICENSE, NOTICE.md and a README, then runs a headless smoke encode using
+# ONLY files inside the package, and finally zips it (the unzipped folder is
+# exactly what was smoke-tested, minus the data/ the smoke run created).
+#
+# Usage: powershell -ExecutionPolicy Bypass -File scripts\package.ps1
+#          -ToolsDir <dir>   source tools (default ..\target\debug\tools)
+#          -SkipBuild        reuse the current target\release\EssenCoder.exe
+#          -KeepPlay         keep ffplay.exe (167 MB, never used by the app)
+#          -SkipSmoke        skip the headless smoke encode
+
+param(
+    [string]$ToolsDir = "",
+    [string]$OutDir = "",
+    [switch]$SkipBuild,
+    [switch]$KeepPlay,
+    [switch]$SkipSmoke
+)
+$ErrorActionPreference = "Stop"
+
+$root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+if ([string]::IsNullOrEmpty($ToolsDir)) { $ToolsDir = Join-Path $root "target\debug\tools" }
+if ([string]::IsNullOrEmpty($OutDir)) { $OutDir = Join-Path $root "dist" }
+$ToolsDir = (Resolve-Path $ToolsDir).Path
+
+# ---- 1. version ------------------------------------------------------------
+$version = ""
+$inWs = $false
+foreach ($line in Get-Content (Join-Path $root "Cargo.toml")) {
+    if ($line -match '^\[workspace\.package\]') { $inWs = $true; continue }
+    if ($line -match '^\[') { $inWs = $false }
+    if ($inWs -and $line -match '^version\s*=\s*"([^"]+)"') { $version = $Matches[1]; break }
+}
+if (-not $version) { throw "could not read [workspace.package] version from Cargo.toml" }
+$appName = "EssenCoder-v$version"
+$appDir = Join-Path (Join-Path $OutDir "stage") $appName
+Write-Host "packaging $appName (tools: $ToolsDir)"
+
+# ---- 2. release build -------------------------------------------------------
+if (-not $SkipBuild) {
+    Push-Location $root
+    cargo build --release -p essencoder
+    $code = $LASTEXITCODE
+    Pop-Location
+    if ($code -ne 0) { throw "cargo build --release failed" }
+}
+$builtExe = Join-Path $root "target\release\EssenCoder.exe"
+if (-not (Test-Path $builtExe)) { throw "missing $builtExe (run without -SkipBuild)" }
+
+# ---- 3. assemble the folder --------------------------------------------------
+$stage = Split-Path $appDir -Parent
+if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+New-Item -ItemType Directory -Force -Path $appDir | Out-Null
+
+Copy-Item $builtExe (Join-Path $appDir "EssenCoder.exe")
+foreach ($f in @("LICENSE", "NOTICE.md")) {
+    $src = Join-Path $root $f
+    if (-not (Test-Path $src)) { throw "missing $src - it must ship with the release" }
+    Copy-Item $src $appDir
+}
+
+@"
+EssenCoder $appName - portable AV1 encoder front end for SVT-AV1-Essential
+
+  * Unzip anywhere, including a USB stick: no installer, no registry, no admin.
+  * Run EssenCoder.exe. The app and everything it writes (tools/, data/)
+    stay inside this folder.
+  * All helper tools are bundled in tools\. The in-app Tools screen checks
+    them and can download official updates (or fetch them yourself and drop
+    them into tools\, see NOTICE.md for the sources).
+
+Requires 64-bit Windows 10/11 on an x86-64 CPU.
+Third-party licenses: NOTICE.md.
+"@ | Set-Content -Path (Join-Path $appDir "README.txt") -Encoding ascii
+
+# Tools: verbatim copy except ffmpeg's ffplay (never used, 167 MB) and Python
+# caches. robocopy exit codes 0-7 are success, 8+ are failure.
+$rc = @($ToolsDir, (Join-Path $appDir "tools"), "/E", "/XD", "__pycache__",
+        "/R:1", "/W:1", "/NFL", "/NDL", "/NJH", "/NJS")
+if (-not $KeepPlay) { $rc += @("/XF", "ffplay.exe") }
+& robocopy @rc | Out-Null
+if ($LASTEXITCODE -ge 8) { throw "robocopy failed with code $LASTEXITCODE" }
+
+# Hard requirements the app cannot run without.
+$required = @(
+    "tools\manifest.json",
+    "tools\svt-av1\SvtAv1EncApp.exe",
+    "tools\ffmpeg\bin\ffmpeg.exe",
+    "tools\ffmpeg\bin\ffprobe.exe",
+    "tools\vapoursynth\lib\site-packages\vapoursynth\vspipe.exe",
+    "tools\vapoursynth\lib\site-packages\vapoursynth\plugins\LSMASHSource.dll",
+    "tools\vapoursynth\lib\site-packages\vapoursynth\plugins\vszip\vszip.dll"
+)
+$missing = @($required | Where-Object { -not (Test-Path (Join-Path $appDir $_)) })
+if ($missing.Count -gt 0) {
+    throw "package incomplete, missing: $($missing -join ', ') (fix the dev tools dir first)"
+}
+# Optional tools: report only.
+$optional = [ordered]@{
+    "grain table tools" = "tools\svt-av1-companion\SvtFgEssential.exe"
+    "Dolby Vision tool" = "tools\dovi_tool\dovi_tool.exe"
+    "HDR10+ tool"       = "tools\hdr10plus_tool\hdr10plus_tool.exe"
+    "FFT3dNeoCL"        = "tools\vapoursynth\lib\site-packages\vapoursynth\plugins\fft3dneocl.dll"
+}
+foreach ($k in $optional.Keys) {
+    $state = if (Test-Path (Join-Path $appDir $optional[$k])) { "included" } else { "absent (optional)" }
+    Write-Host ("  {0,-20} {1}" -f $k, $state)
+}
+
+# ---- 4. smoke test with the packaged files only ------------------------------
+if (-not $SkipSmoke) {
+    Write-Host "smoke test (headless plain encode from the package)..."
+    $smoke = Join-Path $env:TEMP "essencoder-package-smoke"
+    if (Test-Path $smoke) { Remove-Item $smoke -Recurse -Force }
+    New-Item -ItemType Directory -Force -Path $smoke | Out-Null
+    $src = Join-Path $smoke "smoke.mp4"
+    $outv = Join-Path $smoke "smoke.webm"
+    & (Join-Path $appDir "tools\ffmpeg\bin\ffmpeg.exe") -hide_banner -loglevel error -y `
+        -f lavfi -i "smptebars=size=320x240:rate=24:duration=2" -pix_fmt yuv420p $src
+    if (-not (Test-Path $src)) { throw "smoke: ffmpeg from the package failed to run" }
+    $esc = { param($p) $p -replace '\\', '\\' }
+    @"
+{
+  "schema_version": 1,
+  "jobs": [
+    {
+      "id": 1,
+      "source": "$(& $esc $src)",
+      "output": "$(& $esc $outv)",
+      "settings": { "speed": "Faster", "container": "WebM", "rate_control": "Crf", "crf": 32.0 },
+      "state": { "state": "queued" }
+    }
+  ]
+}
+"@ | Set-Content -Path (Join-Path $smoke "job.json") -Encoding ascii
+    cmd /c "`"$(Join-Path $appDir 'EssenCoder.exe')`" --headless `"$(Join-Path $smoke 'job.json')`"" `
+        1> (Join-Path $smoke "run.out.txt") 2> (Join-Path $smoke "run.err.txt")
+    $code = $LASTEXITCODE
+    # "FINAL ok=true" is the headless runner's own success marker; the size
+    # floor only proves a real container was written (a CRF-32 test source
+    # can be a few KB, so no aggressive threshold here).
+    $outText = if (Test-Path (Join-Path $smoke "run.out.txt")) {
+        Get-Content (Join-Path $smoke "run.out.txt") -Raw
+    } else { "" }
+    $ok = ($code -eq 0) -and ($outText -match 'FINAL ok=true') -and
+          (Test-Path $outv) -and ((Get-Item $outv).Length -gt 1000)
+    if (-not $ok) {
+        Get-Content (Join-Path $smoke "run.err.txt") -ErrorAction SilentlyContinue | Select-Object -Last 5
+        throw "smoke test failed (exit=$code, output=$outv)"
+    }
+    Write-Host "smoke ok: webm $((Get-Item $outv).Length) bytes"
+    # The run creates data/ next to the exe; ship without user state.
+    Remove-Item (Join-Path $appDir "data") -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# ---- 5. zip ------------------------------------------------------------------
+$zip = Join-Path $OutDir "$appName-win64-portable.zip"
+if (Test-Path $zip) { Remove-Item $zip -Force }
+$sw = [System.Diagnostics.Stopwatch]::StartNew()
+# bsdtar (built into Windows 10+) writes spec-compliant zip entries and keeps
+# the EssenCoder-vX.Y.Z/ top folder; .NET's ZipFile is the fallback.
+$tar = Join-Path $env:SystemRoot "System32\tar.exe"
+if (Test-Path $tar) {
+    & $tar -a -cf $zip -C $stage $appName
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $zip)) { throw "tar failed with code $LASTEXITCODE" }
+}
+else {
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [System.IO.Compression.ZipFile]::CreateFromDirectory(
+        $stage, $zip, [System.IO.Compression.CompressionLevel]::Optimal, $false)
+}
+$sw.Stop()
+
+# ---- 6. report ---------------------------------------------------------------
+function Folder-MB($p) {
+    $s = (Get-ChildItem $p -Recurse -File | Measure-Object Length -Sum).Sum
+    "{0,8:N1} Mo" -f ($s / 1MB)
+}
+Write-Host ""
+Write-Host ("folder  {0}" -f (Folder-MB $appDir))
+foreach ($d in Get-ChildItem (Join-Path $appDir "tools") -Directory) {
+    Write-Host ("  {0,-22}{1}" -f $d.Name, (Folder-MB $d.FullName))
+}
+Write-Host ("zip     {0}  in {1:N0}s" -f (Folder-MB $zip), $sw.Elapsed.TotalSeconds)
+# .NET API directly: Get-FileHash is not available in every PowerShell host.
+$fs = [System.IO.File]::OpenRead($zip)
+try { $hashBytes = [System.Security.Cryptography.SHA256]::Create().ComputeHash($fs) }
+finally { $fs.Dispose() }
+Write-Host ("sha256  {0}" -f (($hashBytes | ForEach-Object { $_.ToString('x2') }) -join ''))
+Write-Host ""
+Write-Host "release zip: $zip"
