@@ -94,6 +94,19 @@ impl AutoBoostSettings {
     }
 }
 
+/// Counts the complete frame objects written so far into a `vspipe -j`
+/// props.json while it is still being written: one compact JSON object
+/// per line (verified with the bundled vspipe). The trailing `]` and a
+/// partially written last line simply do not match.
+pub fn count_props_frames(text: &str) -> u64 {
+    text.lines()
+        .filter(|l| {
+            let l = l.trim();
+            l.starts_with('{') && (l.ends_with('}') || l.ends_with("},"))
+        })
+        .count() as u64
+}
+
 /// Combines the three XPSNR planes the way upstream does: convert to MSE
 /// (max value 255), weight `(4*Y + U + V) / 6`, back to dB.
 pub fn weighted_xpsnr(y: f64, u: f64, v: f64) -> f64 {
@@ -538,6 +551,19 @@ mod tests {
         let old = r#"{"stage":2,"nframes":1507,"zones":[]}"#;
         let state = BoostState::from_json(old).unwrap();
         assert_eq!(state.sample_step, METRIC_SAMPLE_STEP);
+    }
+
+    #[test]
+    fn count_props_frames_tracks_incremental_writes() {
+        // Shape written by vspipe -j while it runs: one object per line,
+        // no closing bracket yet; the half-written last line must not count.
+        let partial =
+            "[\n{\"XPSNR_Y\": 40.1, \"XPSNR_U\": 44.0, \"XPSNR_V\": 45.2},\n{\"XPSNR_Y\": 39";
+        assert_eq!(count_props_frames(partial), 1);
+        let more = "[\n{\"a\":1},\n{\"a\":2},\n{\"a\":3}\n]";
+        assert_eq!(count_props_frames(more), 3);
+        assert_eq!(count_props_frames(""), 0);
+        assert_eq!(count_props_frames("[\n"), 0);
     }
 
     #[test]

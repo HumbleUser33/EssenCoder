@@ -272,9 +272,18 @@ fn run_fast_pass(ctx: &BoostContext, fastpass: &Path) -> Result<(), String> {
 
 /// Stage 2: score every `sample_step`-th frame with vs-zip through
 /// vspipe; the per-frame properties land in `props.json` (`vspipe -j`).
-/// `vpy` is the generated metrics script.
-fn run_metrics(ctx: &BoostContext, vpy: &Path, props: &Path) -> Result<(), String> {
-    let (exe, vs_root) = vapoursynth_paths().ok_or(METRICS_NO_VS_MSG)?;
+/// `vpy` is the generated metrics script. `expected_samples` is the
+/// number of scored frames (ceil(nframes/step)); 0 disables the props
+/// polling (fallback to the stderr lines only).
+fn run_metrics(
+    ctx: &BoostContext,
+    vpy: &Path,
+    props: &Path,
+    expected_samples: u64,
+) -> Result<(), String> {
+    let exe_root = vapoursynth_paths().ok_or(METRICS_NO_VS_MSG)?;
+    let exe = exe_root.0;
+    let vs_root = exe_root.1;
     let mut cmd = vspipe_command(&exe, &vs_root);
     cmd.args(["-j"]);
     cmd.arg(props);
@@ -289,12 +298,53 @@ fn run_metrics(ctx: &BoostContext, vpy: &Path, props: &Path) -> Result<(), Strin
         let _ = child.wait();
         return Err("vspipe has no stderr?".to_string());
     };
-    // vspipe reports "Frame: n/total" on stderr (throttled) but no speed, so
-    // the rate is derived from the wall clock; that keeps the ETA honest.
     let stage_start = Instant::now();
+    // Progress source. vspipe's stderr "Frame: n/m" lines are block
+    // buffered when piped: during a slow (GPU-filtered) run they arrive
+    // in bursts minutes apart, which froze the bar mid-stage. props.json
+    // instead grows one object-line per scored frame as the pass runs,
+    // so a poll thread reads the truth directly and drives the bar.
+    let props_driven = expected_samples > 0;
+    let poll_stop = Arc::new(AtomicBool::new(false));
+    let poller = if props_driven {
+        let props = props.to_path_buf();
+        let stop = Arc::clone(&poll_stop);
+        let send = Arc::clone(&ctx.send);
+        Some(std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_millis(900));
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let Ok(text) = std::fs::read_to_string(&props) else {
+                continue;
+            };
+            // Hold back true completion: the forced event after
+            // child.wait() is the only one allowed to say 100%.
+            let done = essencoder_core::boost::count_props_frames(&text)
+                .min(expected_samples - 1)
+                .max(1);
+            let fps = done as f64 / stage_start.elapsed().as_secs_f64().max(0.05);
+            (send)(WorkerEvent::EncodeProgress(
+                essencoder_core::progress::EncodeProgress {
+                    frames_done: done,
+                    frames_total: expected_samples,
+                    fps,
+                    kbps: 0.0,
+                    size_mb: 0.0,
+                    is_analysis: true,
+                    stage: essencoder_core::progress::ProgressStage::Scoring,
+                },
+            ));
+        }))
+    } else {
+        None
+    };
     let mut last_emit = Instant::now();
     essencoder_core::lineio::for_each_line(stderr, |line| {
         if let Some((done, total)) = parse_vspipe_progress(line) {
+            if props_driven {
+                return; // props.json polling is the progress source
+            }
             if last_emit.elapsed().as_secs_f64() >= 0.5 || done >= total {
                 let fps = done as f64 / stage_start.elapsed().as_secs_f64().max(0.05);
                 (ctx.send)(WorkerEvent::EncodeProgress(
@@ -318,6 +368,28 @@ fn run_metrics(ctx: &BoostContext, vpy: &Path, props: &Path) -> Result<(), Strin
         }
     });
     let status = child.wait();
+    if let Some(poller) = poller {
+        // Stop the poller and wait for it to finish: it must not emit a
+        // stale frame count after the completion event below.
+        poll_stop.store(true, Ordering::Relaxed);
+        let _ = poller.join();
+    }
+    if props_driven {
+        // The stage is over: whatever the buffering did to the bar, it
+        // ends at exactly 100% with the measured average speed.
+        let secs = stage_start.elapsed().as_secs_f64().max(0.05);
+        (ctx.send)(WorkerEvent::EncodeProgress(
+            essencoder_core::progress::EncodeProgress {
+                frames_done: expected_samples,
+                frames_total: expected_samples,
+                fps: expected_samples as f64 / secs,
+                kbps: 0.0,
+                size_mb: 0.0,
+                is_analysis: true,
+                stage: essencoder_core::progress::ProgressStage::Scoring,
+            },
+        ));
+    }
     ctx.pids.lock().unwrap().clear();
     if ctx.cancel.load(Ordering::Relaxed) {
         return Err(CANCELLED.to_string());
@@ -388,7 +460,9 @@ pub fn run_stages(ctx: &BoostContext) -> Result<Vec<Zone>, String> {
             "Auto-Boost 2/4: scoring with {} ({step_words})",
             boost.metric.as_str()
         )));
-        run_metrics(ctx, &vpy, &props)?;
+        // One scored frame per step (vspipe -p counts these too).
+        let expected_samples = state.nframes.div_ceil(step);
+        run_metrics(ctx, &vpy, &props, expected_samples)?;
         if std::fs::metadata(&props).map(|m| m.len()).unwrap_or(0) == 0 {
             return Err("the metrics pass produced no scores (empty props.json)".to_string());
         }
