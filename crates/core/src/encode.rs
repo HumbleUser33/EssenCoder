@@ -103,9 +103,13 @@ pub enum GrainMode {
     Manual,
     /// `--photon-noise <iso>`: generated photon-noise table (ISO value).
     Photon,
+    /// Pre-analysis table (`SvtFgEssential --table`, see `crate::fgtable`):
+    /// a separate fast pass writes a grain table and the encoder embeds it
+    /// with `--fgs-table` (no `--film-grain` flag).
+    Table,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GrainSettings {
     pub mode: GrainMode,
@@ -123,6 +127,16 @@ pub struct GrainSettings {
     pub photon_iso: u32,
     /// `--photon-noise-chroma 1` (Photon mode).
     pub photon_chroma: bool,
+    /// Table mode: false = Auto from source (`--strength -1`, the
+    /// recommended estimator), true = Diff against a denoised reference
+    /// (`--target`, experimental upstream).
+    pub table_diff: bool,
+    /// Table mode (Diff): path of the original grainy video (the file
+    /// the user denoised outside; the encode input is the denoised one).
+    pub table_reference: Option<String>,
+    /// Table mode: run `SvtScdEssential` first so the estimation resets
+    /// on scene cuts (recommended, cheap: one fast pre-analysis pass).
+    pub table_scene_cuts: bool,
 }
 
 impl Default for GrainSettings {
@@ -136,6 +150,9 @@ impl Default for GrainSettings {
             fgs_seed: None,
             photon_iso: 1600,
             photon_chroma: false,
+            table_diff: false,
+            table_reference: None,
+            table_scene_cuts: true,
         }
     }
 }
@@ -183,6 +200,10 @@ impl GrainSettings {
                     args.extend(["--photon-noise-chroma".into(), "1".into()]);
                 }
             }
+            // The pre-analysis pass produces the table at run time; the
+            // worker appends `--fgs-table <path>` once it exists
+            // (`crate::fgtable`). Nothing to emit statically.
+            GrainMode::Table => {}
         }
         args
     }

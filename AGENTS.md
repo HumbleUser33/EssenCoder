@@ -36,6 +36,7 @@ A light, fast, portable Windows application in Rust with a simple GUI that:
 5. ✅ Grain UI (photon noise / film grain) based on findings from real test encodes.
 5b. ✅ Crop module: encoder-native `--crop` (direct) / `std.Crop` (`.vpy`, Auto-Boost aligned), ffmpeg cropdetect + image preview (PPM→texture) - see `crates/core/src/crop.rs` and `scripts/test-crop.ps1`.
 5c. ✅ Dynamic HDR crop guard: Dolby Vision L5 active area re-computed for the crop + verified before the encode (drop DV layer on any failure); HDR10+ proven geometry-free - see `crates/core/src/dovi_guard.rs` and `docs/hdr-crop-accuracy.md`.
+5d. ✅ Grain table pre-analysis (`SvtFgEssential` v1.1.0 + `SvtScdEssential`, shipped in the Essential release zips): Auto (`--strength -1`) and Difference (`--target`) modes, encoder embeds the `filmgrn1` table via `--fgs-table` alone. See `crates/core/src/fgtable.rs` and `scripts/test-grain.ps1`.
 6. Portable packaging script and release zip (still to do).
 
 ## Environment

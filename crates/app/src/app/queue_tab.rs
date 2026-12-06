@@ -388,6 +388,18 @@ impl EssenCoderApp {
             self.push_log(format!("job #{id} started: {}", output.display()));
             self.persist_queue();
 
+            let svt_fg = essencoder_tools::binary_path(
+                &self.manifest,
+                &essencoder_tools::paths::tools_dir(),
+                "svt-fg",
+                "SvtFgEssential.exe",
+            );
+            let svt_scd = essencoder_tools::binary_path(
+                &self.manifest,
+                &essencoder_tools::paths::tools_dir(),
+                "svt-fg",
+                "SvtScdEssential.exe",
+            );
             let run = EncodeRun {
                 encoder,
                 source,
@@ -400,6 +412,8 @@ impl EssenCoderApp {
                 ffprobe,
                 dovi_tool,
                 hdr10plus_tool,
+                svt_fg,
+                svt_scd,
                 job_id: Some(id),
                 cancel: self.queue.cancel.clone(),
                 pids: self.queue.pids.clone(),

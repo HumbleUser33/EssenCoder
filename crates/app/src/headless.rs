@@ -42,6 +42,10 @@ pub(crate) fn run(jobs_path: &Path, cancel_after: Option<u64>) -> i32 {
     let ffprobe = essencoder_tools::binary_path(&manifest, &tools_dir, "ffmpeg", "bin/ffprobe.exe");
     let dovi_tool = essencoder_tools::binary_path(&manifest, &tools_dir, "dovi_tool", "");
     let hdr10plus_tool = essencoder_tools::binary_path(&manifest, &tools_dir, "hdr10plus_tool", "");
+    let svt_fg =
+        essencoder_tools::binary_path(&manifest, &tools_dir, "svt-fg", "SvtFgEssential.exe");
+    let svt_scd =
+        essencoder_tools::binary_path(&manifest, &tools_dir, "svt-fg", "SvtScdEssential.exe");
 
     println!(
         "headless: job #{} {} -> {}",
@@ -78,6 +82,8 @@ pub(crate) fn run(jobs_path: &Path, cancel_after: Option<u64>) -> i32 {
         ffprobe,
         dovi_tool,
         hdr10plus_tool,
+        svt_fg,
+        svt_scd,
         job_id: Some(job.id),
         cancel,
         pids,

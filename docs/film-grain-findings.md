@@ -62,4 +62,69 @@ Open questions (parked, not blocking):
 - LastBreeze's Auto-Boost preview levels 2-10 vs ISO: undocumented, and we
   deliberately do not copy their scale.
 - Whether Auto-FGS needs specific content (real film grain, not synthetic
-  noise) to show an effect.
+  noise) to show an effect. -> ANSWERED by the grain-table work below: the
+  estimator rejects synthetic testsrc2 noise ("0 frame(s) produced grain
+  parameters"); real footage is required.
+
+## Grain table mode (`SvtFgEssential`, added 2026-12-06)
+
+`SvtFgEssential` (v1.1.0) and `SvtScdEssential` (v1.0.0) ship **inside the
+SVT-AV1-Essential release zips** next to the encoder
+(`Tool/SvtFgEssential/` in the repo; README there is the CLI reference).
+They write standard `filmgrn1` grain tables that `SvtAv1EncApp` embeds with
+`--fgs-table <path>` - alone, no `--film-grain` flag needed (measured:
+adding `--film-grain -1` on top changed nothing; the docs' "only through
+the SvtAv1Enc interface" wording is outdated, the CLI flag works).
+
+Verified recipes (Riddick 4 s 720p segment; sobel YAVG = grain energy):
+
+| Run | Size | Grain energy | Notes |
+|---|---|---|---|
+| plain CRF 30 | 293,127 B | 71.3 | baseline |
+| `--fgs-table` from Auto (`--strength -1`) | 304,166 B (+3.8%) | 75.9 | grain modelled and embedded |
+| `--fgs-table` from Difference | (see 3 above) | ~+ | denoised encode + grain from original-minus-denoised |
+
+Key facts the implementation relies on:
+
+1. **Auto mode** (`--strength -1`) estimates from the source itself
+   (motion-compensated temporal residual, engine shared with the encoder's
+   `--film-grain -1`). It is **single-threaded**; measured ~250 fps at
+   720p, so it is a cheap pre-pass. The tool warns that results are
+   substantially better with `--keyframes` from `SvtScdEssential`
+   ("`SvtScdEssential in.mkv scenes.cfg`" then `--keyframes scenes.cfg` -
+   accepted directly). Our worker runs SCD first (direct-input case).
+2. **Difference mode** (`--target`, upstream WIP): `--source` = the GRAINY
+   original, `--target` = the DENOISED copy, both must match frame count.
+   FFMS2/pipe mixing between the two is restricted ("Source and target bit
+   depths differ", "Target ended before source" on raw pipes: a raw pipe
+   target is silently misread as 16-bit storage). The only invocation that
+   produced a correct table: grainy video as a **y4m pipe on stdin** +
+   denoised video as a **`.y4m` file** target. Hence the app converts the
+   encoded (denoised) video to a temporary `.y4m` first, with a 40 GiB
+   disk guard (`DIFF_REFERENCE_MAX_BYTES`).
+3. Grain amplitude **scales with the coded resolution** (maintainer,
+   discussion #43): a 4K table on a 1080p encode is too strong. The app
+   therefore analyses exactly the frames the encoder will see: the
+   VapourSynth pipeline when filters are on, and an ffmpeg `crop=` stream
+   when only a crop is active.
+4. Feeding a table on top of an encode that already keeps the original
+   grain stacks grain ("could look ugly", discussion #43). Table mode is
+   thus most useful on denoised encodes; the Auto mode re-estimates from
+   whatever is piped, so filtered sources are analysed post-filter.
+5. `--photon-noise` overrides `--fgs-table` (encoder warning) - the modes
+   stay mutually exclusive in the UI.
+6. Analysis verdict parsing: the tool's line "Processed N frame(s) in
+   t.s; M frame(s) produced grain parameters." - `M == 0` means nothing
+   was found (synthetic test patterns do this); the app then encodes
+   without the table instead of shipping an empty model.
+7. The encoder prints **no** grain-related log line when embedding a table
+   -> e2e tests must assert on the analysis line + output size/energy,
+   never on encoder logs (`scripts/test-grain.ps1`).
+
+App behavior: `GrainMode::Table` runs SCD + FG before the final pass,
+passes `--fgs-table <temp>` (never `--film-grain`), removes the temps with
+the other dynamic-HDR temps, and skips the pre-analysis for test-sample
+encodes (it reads the whole source). Any failure (tool missing, analysis
+error, no grain found, diff guard tripped) logs a warning and encodes
+without grain - same policy as the DV/HDR10+ layers.
+

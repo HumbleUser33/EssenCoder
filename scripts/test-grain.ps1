@@ -1,0 +1,197 @@
+# ============================================================================
+# EssenCoder grain-table end-to-end test (fast, self-contained).
+#
+#   .\scripts\test-grain.ps1
+#
+# Takes 4 s of real film-grain footage (Test-samples\Riddick-ORIG.mkv -
+# synthetic testsrc2 noise is rejected by the analyser: 0 frames produce
+# grain parameters), then runs headless jobs:
+#   1. no grain            -> baseline size;
+#   2. grain table (auto)  -> SvtScdEssential + SvtFgEssential pre-analysis,
+#                             encoder gets --fgs-table, output grows (the
+#                             grain costs bits), temps cleaned up;
+#   3. grain table (diff)  -> denoised reference converted to .y4m, analysis
+#                             runs, encoder gets --fgs-table.
+# Report -> Test-samples\bench\grain-report.md ; exit code = failures.
+# ============================================================================
+param([switch]$Keep)
+
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
+$exe = Join-Path $root 'target\debug\EssenCoder.exe'
+$ffmpeg = Join-Path $root 'target\debug\tools\ffmpeg\bin\ffmpeg.exe'
+$ffprobe = Join-Path $root 'target\debug\tools\ffmpeg\bin\ffprobe.exe'
+$bench = Join-Path $root 'Test-samples\bench'
+if (-not (Test-Path $bench)) { New-Item -ItemType Directory -Path $bench | Out-Null }
+$reportPath = Join-Path $bench 'grain-report.md'
+
+$work = Join-Path $bench 'grain-test'
+if (Test-Path $work) { Remove-Item $work -Recurse -Force }
+New-Item -ItemType Directory -Force -Path $work | Out-Null
+
+$script:failures = 0
+$script:lines = New-Object System.Collections.Generic.List[string]
+function Log([string]$s) { $script:lines.Add($s); Write-Host $s }
+function Check([bool]$ok, [string]$name, [string]$detail = '') {
+    if (-not $ok) { $script:failures++ }
+    $tag = if ($ok) { 'PASS' } else { 'FAIL' }
+    if ($detail) { Log "- [$tag] $name :: $detail" } else { Log "- [$tag] $name" }
+}
+function Grain-Energy([string]$path) {
+    # cmd /c so ffmpeg's stderr (where the metadata lines are printed)
+    # merges into stdout without tripping $ErrorActionPreference.
+    $out = cmd /c "`"$ffmpeg`" -hide_banner -i `"$path`" -vf sobel,signalstats,metadata=print:key=lavfi.signalstats.YAVG -f null - 2>&1"
+    $vals = @($out | ForEach-Object { if ($_ -match 'YAVG=(\d+)') { [double]$Matches[1] } })
+    if ($vals.Count -eq 0) { return -1 }
+    ($vals | Measure-Object -Average).Average
+}
+function Run-Job([string]$name, [string]$jobJson) {
+    $jobFile = Join-Path $work "$name.job.json"
+    [IO.File]::WriteAllText($jobFile, $jobJson, (New-Object System.Text.UTF8Encoding($false)))
+    $encLog = Join-Path $work "$name.out.txt"
+    cmd /c "`"$exe`" --headless `"$jobFile`"" 1> $encLog 2> (Join-Path $work "$name.err.txt")
+    $code = $LASTEXITCODE
+    $text = ((Get-Content $encLog -ErrorAction SilentlyContinue) -join "`n")
+    return @{ code = $code; text = $text }
+}
+
+Log "# EssenCoder grain-table test - $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
+Log ""
+
+# ---------------------------------------------------------------------------
+# 0. Prerequisites + source. Real footage only: the analyser reports
+#    "0 frame(s) produced grain parameters" on synthetic noise.
+# ---------------------------------------------------------------------------
+Check (Test-Path $exe) 'EssenCoder.exe built' $exe
+Check (Test-Path $ffmpeg) 'ffmpeg present' $ffmpeg
+$fg = Join-Path $root 'target\debug\tools\svt-av1-companion\SvtFgEssential.exe'
+$scd = Join-Path $root 'target\debug\tools\svt-av1-companion\SvtScdEssential.exe'
+Check (Test-Path $fg) 'SvtFgEssential installed' $fg
+Check (Test-Path $scd) 'SvtScdEssential installed' $scd
+
+$dv = Join-Path $root 'Test-samples\Riddick-ORIG.mkv'
+if (-not (Test-Path $dv)) {
+    Log "`nSKIP: Test-samples\Riddick-ORIG.mkv not found (real film grain required)."
+    [IO.File]::WriteAllLines($reportPath, $script:lines)
+    exit 0
+}
+$source = Join-Path $work 'grain-src.mp4'
+cmd /c "`"$ffmpeg`" -hide_banner -loglevel error -y -ss 20 -t 4 -i `"$dv`" -vf scale=1280:720 -c:v libx264 -preset fast -crf 12 -pix_fmt yuv420p -an `"$source`" 2>&1" |
+    ForEach-Object { Log "  ffmpeg: $_" }
+Check ((Test-Path $source) -and ((Get-Item $source).Length -gt 10000)) '720p sample cut' "size=$((Get-Item $source -ErrorAction SilentlyContinue).Length) B"
+$srcEnergy = Grain-Energy $source
+Log "  source grain energy (sobel YAVG): $('{0:N1}' -f $srcEnergy)"
+Log ""
+
+$esc = { param($p) $p -replace '\\', '\\' }
+
+# ---------------------------------------------------------------------------
+# 1. Baseline: same encode without any grain mode.
+# ---------------------------------------------------------------------------
+Log "## 1. baseline (no grain)"
+$out1 = Join-Path $work 'plain.webm'
+$job1 = @"
+{
+  "schema_version": 1,
+  "jobs": [
+    {
+      "id": 950,
+      "source": "$(& $esc $source)",
+      "output": "$(& $esc $out1)",
+      "settings": { "speed": "Fast", "container": "WebM", "rate_control": "Crf", "crf": 30.0 },
+      "state": { "state": "queued" }
+    }
+  ]
+}
+"@
+$r = Run-Job 'plain' $job1
+Check ($r.code -eq 0 -and $r.text -match 'FINAL ok=true') 'baseline encode ok' "exit=$($r.code)"
+Check ($r.text -notmatch '--fgs-table') 'baseline has no --fgs-table'
+$size1 = (Get-Item $out1 -ErrorAction SilentlyContinue).Length
+$energy1 = Grain-Energy $out1
+Log "  plain: size=$size1 grain energy=$('{0:N1}' -f $energy1)"
+Log ""
+
+# ---------------------------------------------------------------------------
+# 2. Grain table (Auto mode): SCD scene cuts + SvtFgEssential --strength -1.
+# ---------------------------------------------------------------------------
+Log "## 2. grain table - auto from source"
+$out2 = Join-Path $work 'fgs-auto.webm'
+$job2 = @"
+{
+  "schema_version": 1,
+  "jobs": [
+    {
+      "id": 951,
+      "source": "$(& $esc $source)",
+      "output": "$(& $esc $out2)",
+      "settings": {
+        "speed": "Fast", "container": "WebM", "rate_control": "Crf", "crf": 30.0,
+        "grain": { "mode": "Table", "table_diff": false, "table_scene_cuts": true, "fgs_multiplier": 1.0 }
+      },
+      "state": { "state": "queued" }
+    }
+  ]
+}
+"@
+$r = Run-Job 'fgs-auto' $job2
+Check ($r.code -eq 0 -and $r.text -match 'FINAL ok=true') 'auto table encode ok' "exit=$($r.code)"
+Check ($r.text -match 'detecting scene cuts') 'scene-cut pre-pass ran'
+Check ($r.text -match 'SvtFgEssential --source .* --strength -1 --seed -1') 'FG auto args'
+Check ($r.text -match 'grain table ready: [1-9]\d*/\d+ frames') 'analysis produced grain parameters'
+Check ($r.text -match '--fgs-table \S+grain-temp\.tbl') 'encoder got --fgs-table'
+$size2 = (Get-Item $out2 -ErrorAction SilentlyContinue).Length
+$energy2 = Grain-Energy $out2
+Log "  auto: size=$size2 ($('{0:+0.0;-0.0}%' -f ((($size2 - $size1) / [math]::Max($size1, 1)) * 100))) grain energy=$('{0:N1}' -f $energy2)"
+Check ($size2 -gt $size1) 'table encode is bigger than the baseline' "auto=$size2 plain=$size1"
+$left = Get-ChildItem $work -Filter '*grain*temp*' -ErrorAction SilentlyContinue
+Check ($null -eq $left) 'grain temp files cleaned up' (($left | ForEach-Object Name) -join ', ')
+Log ""
+
+# ---------------------------------------------------------------------------
+# 3. Grain table (Difference mode): source vs a denoised copy.
+# ---------------------------------------------------------------------------
+Log "## 3. grain table - difference mode"
+$denoised = Join-Path $work 'grain-dn.mp4'
+cmd /c "`"$ffmpeg`" -hide_banner -loglevel error -y -i `"$source`" -vf nlmeans=s=4:p=7:r=5 -c:v libx264 -preset fast -crf 14 -pix_fmt yuv420p -an `"$denoised`" 2>&1" |
+    ForEach-Object { Log "  ffmpeg: $_" }
+Check ((Test-Path $denoised) -and ((Get-Item $denoised).Length -gt 10000)) 'denoised reference made'
+$out3 = Join-Path $work 'fgs-diff.webm'
+$job3 = @"
+{
+  "schema_version": 1,
+  "jobs": [
+    {
+      "id": 952,
+      "source": "$(& $esc $denoised)",
+      "output": "$(& $esc $out3)",
+      "settings": {
+        "speed": "Fast", "container": "WebM", "rate_control": "Crf", "crf": 30.0,
+        "grain": { "mode": "Table", "table_diff": true, "table_reference": "$(& $esc $source)" }
+      },
+      "state": { "state": "queued" }
+    }
+  ]
+}
+"@
+$r = Run-Job 'fgs-diff' $job3
+Check ($r.code -eq 0 -and $r.text -match 'FINAL ok=true') 'diff table encode ok' "exit=$($r.code)"
+Check ($r.text -match 'converting the denoised video') 'denoised video converted to y4m'
+Check ($r.text -match 'SvtFgEssential --source - --target .*grain-dn-temp\.y4m') 'FG diff args (grainy pipe + denoised y4m file)'
+Check ($r.text -match 'grain table ready: [1-9]\d*/\d+ frames') 'diff analysis produced grain parameters'
+Check ($r.text -match '--fgs-table \S+grain-temp\.tbl') 'encoder got --fgs-table (diff)'
+$left = Get-ChildItem $work -Filter '*grain*temp*' -ErrorAction SilentlyContinue
+Check ($null -eq $left) 'diff temp files cleaned up' (($left | ForEach-Object Name) -join ', ')
+Log ""
+
+# ---------------------------------------------------------------------------
+# Summary.
+# ---------------------------------------------------------------------------
+$pass = $script:lines | Where-Object { $_ -match '\[PASS\]' } | Measure-Object | Select-Object -ExpandProperty Count
+Log "==> $pass passed, $($script:failures) failed"
+Log "report: $reportPath"
+[IO.File]::WriteAllLines($reportPath, $script:lines)
+if (-not $Keep) {
+    Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue
+}
+exit $script:failures

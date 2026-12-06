@@ -93,6 +93,10 @@ pub(crate) struct EncodeRun {
     /// logged as a note).
     pub dovi_tool: Option<PathBuf>,
     pub hdr10plus_tool: Option<PathBuf>,
+    /// Grain table pre-analysis tools (`None` = the Table grain mode
+    /// degrades to no grain, logged as a note).
+    pub svt_fg: Option<PathBuf>,
+    pub svt_scd: Option<PathBuf>,
     pub job_id: Option<u64>,
     /// Cancel plumbing shared with the worker.
     pub cancel: Arc<AtomicBool>,
@@ -367,6 +371,303 @@ fn guard_dovi_crop(
         expected.left, expected.top, expected.right, expected.bottom
     )));
     Some(patched)
+}
+
+/// Inputs of one grain-table pre-analysis (`essencoder_core::fgtable`).
+struct GrainPass<'a> {
+    svt_fg: &'a Path,
+    svt_scd: Option<&'a Path>,
+    ffmpeg: Option<&'a Path>,
+    /// (vspipe, .vpy) when the filter pipeline is active: the analysed
+    /// frames must be the encoded ones, so the analysis reads the same
+    /// y4m stream.
+    pipeline: Option<(&'a Path, &'a Path)>,
+    /// Encoder `--crop` value (`W:H:X:Y`) when a crop is active: ffmpeg
+    /// applies it to the analysis stream, so the grain model matches the
+    /// coded resolution (grain amplitude scales with resolution).
+    crop_vf: Option<&'a str>,
+    source: &'a Path,
+    grain: &'a essencoder_core::encode::GrainSettings,
+    frame_count: Option<u64>,
+    dims: (u32, u32),
+    encode_out: &'a Path,
+    dyn_temps: &'a mut Vec<PathBuf>,
+    cancel: &'a std::sync::atomic::AtomicBool,
+    pids: &'a std::sync::Mutex<Vec<u32>>,
+    send: &'a dyn Fn(WorkerEvent),
+}
+
+/// Runs the `SvtFgEssential` pre-analysis pass before the encode.
+/// Returns the table path, or None to encode without grain synthesis:
+/// a missing tool or a failed analysis is logged and never fails the
+/// encode (same policy as the dynamic HDR layers).
+fn grain_table_pass(g: &mut GrainPass) -> Option<PathBuf> {
+    use essencoder_core::fgtable as fgt;
+    let line = |m: String| (g.send)(WorkerEvent::EncodeLine(m));
+    let table = dyn_meta_temp_path(g.encode_out, "grain-temp.tbl");
+    g.dyn_temps.push(table.clone());
+    let piped = g.pipeline.is_some();
+
+    // 1. Auto mode: the scene-cut list lets the estimator restart per
+    // scene (recommended upstream). Only for direct input - on the
+    // piped path it would cost a second full run of the filter chain,
+    // and v1.1.0 estimates across cuts well on its own.
+    let scenes = if !g.grain.table_diff && g.grain.table_scene_cuts && !piped {
+        match g.svt_scd {
+            Some(scd) => {
+                let cfg = dyn_meta_temp_path(g.encode_out, "grain-scenes-temp.cfg");
+                g.dyn_temps.push(cfg.clone());
+                line("grain table: detecting scene cuts (SvtScdEssential)...".to_string());
+                let r = essencoder_runner::run_capture(
+                    std::process::Command::new(scd).args(fgt::scd_args(g.source, &cfg)),
+                );
+                if matches!(&r, Ok(o) if o.status.success()) && cfg.is_file() {
+                    Some(cfg)
+                } else {
+                    line(
+                        "scene-cut detection failed - estimating without the keyframe list"
+                            .to_string(),
+                    );
+                    None
+                }
+            }
+            None => {
+                line(
+                    "SvtScdEssential is not installed - estimating without the keyframe list"
+                        .to_string(),
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    // 2. Diff mode (upstream semantics): `--source` is the GRAINY
+    // original the user selected, `--target` is the denoised video = the
+    // file being encoded. The target must be a `.y4m` FILE (the only
+    // target form SvtFgEssential reads correctly - see fgtable.rs), so
+    // the encode input is converted first, under a disk-space guard.
+    let grainy = if g.grain.table_diff {
+        match g.grain.table_reference.as_deref() {
+            Some(r) if Path::new(r).is_file() => Some(PathBuf::from(r)),
+            Some(r) => {
+                line(format!(
+                    "grain table (difference): grainy source not found ({r}) - encoding without the table"
+                ));
+                return None;
+            }
+            None => {
+                line("grain table (difference): select the original grainy video first - encoding without the table".to_string());
+                return None;
+            }
+        }
+    } else {
+        None
+    };
+    let denoised_y4m = if grainy.is_some() {
+        if let (Some(fc), (w, h)) = (g.frame_count, g.dims) {
+            // 2 bytes/sample: a conservative guess (10-bit storage); the
+            // guard only needs to stop the absurd cases.
+            let est = fgt::reference_y4m_bytes(fc, w as u64, h as u64, 2);
+            if est > fgt::DIFF_REFERENCE_MAX_BYTES {
+                line(format!(
+                    "grain table (difference): the raw copy of the encoded video would need ~{} GB (limit {} GB) - use the Auto mode for long videos",
+                    est / 1024 / 1024 / 1024,
+                    fgt::DIFF_REFERENCE_MAX_BYTES / 1024 / 1024 / 1024
+                ));
+                return None;
+            }
+        }
+        let Some(ffmpeg) = g.ffmpeg else {
+            line("grain table (difference): ffmpeg is needed to convert the denoised video - encoding without the table".to_string());
+            return None;
+        };
+        let out = dyn_meta_temp_path(g.encode_out, "grain-dn-temp.y4m");
+        g.dyn_temps.push(out.clone());
+        line(
+            "grain table (difference): converting the denoised video to a raw stream..."
+                .to_string(),
+        );
+        let r = essencoder_runner::run_capture(
+            std::process::Command::new(ffmpeg)
+                .args(fgt::reference_y4m_args(g.source, &out, g.crop_vf)),
+        );
+        match &r {
+            Ok(o) if o.status.success() && out.is_file() => {}
+            Ok(o) => {
+                line(format!(
+                    "conversion failed ({}) - encoding without the table",
+                    String::from_utf8_lossy(&o.stderr)
+                        .lines()
+                        .last()
+                        .unwrap_or("?")
+                ));
+                return None;
+            }
+            Err(err) => {
+                line(format!(
+                    "conversion failed ({err}) - encoding without the table"
+                ));
+                return None;
+            }
+        }
+        Some(out)
+    } else {
+        None
+    };
+
+    if g.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+
+    // 3. The analysis itself. Auto with direct (uncropped) input reads
+    // the file (FFMS2); anything else streams the exact frames on stdin:
+    // a crop must reach the analysis (grain scales with coded resolution),
+    // and the filter pipeline is the only way to see filtered frames.
+    let use_pipe = g.grain.table_diff || piped || g.crop_vf.is_some();
+    let fg_args = match denoised_y4m {
+        Some(dn_y4m) => fgt::fg_diff_args(dn_y4m.as_path(), &table),
+        None => fgt::fg_auto_args(
+            if use_pipe { Path::new("-") } else { g.source },
+            &table,
+            g.grain.fgs_multiplier,
+            scenes.as_deref(),
+        ),
+    };
+    line(format!(
+        "grain table analysis: SvtFgEssential {}",
+        fg_args.join(" ")
+    ));
+
+    // Producer of the stdin y4m stream. Diff mode: the grainy original
+    // (`--source -`; SvtFgEssential allows only one pipe reader, and the
+    // denoised side already went to a file). Auto + filters: the exact
+    // frames the encoder will see, straight from the pipeline.
+    let mut producer: Option<essencoder_runner::StreamedChild> = None;
+    let stdin = if use_pipe {
+        let spawned = match (&grainy, g.pipeline) {
+            (None, Some((vspipe, vpy))) => {
+                let mut c = std::process::Command::new(vspipe);
+                c.args(["-c", "y4m"]).arg(vpy).arg("-");
+                let mut path_env = OsString::from(vapoursynth_root());
+                path_env.push(";");
+                path_env.push(std::env::var_os("PATH").unwrap_or_default());
+                c.env("PATH", path_env);
+                essencoder_runner::StreamedChild::spawn(&mut c)
+            }
+            _ => match g.ffmpeg {
+                Some(ffmpeg) => {
+                    let mut c = std::process::Command::new(ffmpeg);
+                    c.args(fgt::reference_y4m_args(
+                        grainy.as_deref().unwrap_or(g.source),
+                        Path::new("-"),
+                        g.crop_vf,
+                    ));
+                    essencoder_runner::StreamedChild::spawn(&mut c)
+                }
+                None => {
+                    line("grain table: ffmpeg is needed to stream the analysis input - encoding without the table".to_string());
+                    return None;
+                }
+            },
+        };
+        let mut prod = match spawned {
+            Ok(p) => p,
+            Err(err) => {
+                line(format!(
+                    "could not start the y4m feed for SvtFgEssential ({err}) - encoding without the table"
+                ));
+                return None;
+            }
+        };
+        g.pids.lock().unwrap().push(prod.pid());
+        // Drain the producer's stderr: progress chatter, never fatal
+        // (SvtFgEssential reports the real error itself).
+        if let Some(err) = prod.take_stderr() {
+            std::thread::spawn(move || {
+                essencoder_core::lineio::for_each_line(err, |_| {});
+            });
+        }
+        let out = prod.take_stdout();
+        producer = Some(prod);
+        out
+    } else {
+        None
+    };
+
+    let mut child = match essencoder_runner::StreamedChild::spawn_with_stdin(
+        std::process::Command::new(g.svt_fg).args(&fg_args),
+        stdin,
+    ) {
+        Ok(c) => c,
+        Err(err) => {
+            line(format!(
+                "could not start SvtFgEssential ({err}) - encoding without the table"
+            ));
+            if let Some(mut p) = producer {
+                let _ = p.kill();
+            }
+            return None;
+        }
+    };
+    g.pids.lock().unwrap().push(child.pid());
+    // SvtFgEssential writes its progress and the completion line to
+    // stderr; collect it for the verdict.
+    let err_buf = Arc::new(std::sync::Mutex::new(String::new()));
+    if let Some(err) = child.take_stderr() {
+        let buf = err_buf.clone();
+        std::thread::spawn(move || {
+            essencoder_core::lineio::for_each_line(err, |l| {
+                buf.lock().unwrap().push_str(l);
+                buf.lock().unwrap().push('\n');
+            });
+        });
+    }
+    // stdout is not used by SvtFgEssential here - drain so it cannot block.
+    if let Some(out) = child.take_stdout() {
+        std::thread::spawn(move || {
+            essencoder_core::lineio::for_each_line(out, |_| {});
+        });
+    }
+    let status = child.wait();
+
+    // Drop the producer handle explicitly (its process ends with the pipe).
+    drop(producer);
+
+    let err_text = err_buf.lock().unwrap().clone();
+    let ok = matches!(&status, Ok(s) if s.success()) && table.is_file();
+    if !ok {
+        let why = err_text
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty() && !l.contains("Initialized video source"))
+            .unwrap_or("SvtFgEssential exited with an error")
+            .to_string();
+        line(format!(
+            "grain table analysis failed ({why}) - encoding without it"
+        ));
+        return None;
+    }
+    match fgt::parse_processed_line(&err_text) {
+        Some((_, 0)) => {
+            line(
+                "grain table analysis found no film grain in these frames - encoding without it"
+                    .to_string(),
+            );
+            None
+        }
+        Some((frames, produced)) => {
+            line(format!(
+                "grain table ready: {produced}/{frames} frames carry grain parameters"
+            ));
+            Some(table)
+        }
+        None => {
+            line("grain table written (analysis reported no frame summary)".to_string());
+            Some(table)
+        }
+    }
 }
 
 /// VapourSynth install root (`tools/vapoursynth`, holds python312.dll).
@@ -777,10 +1078,14 @@ impl EssenCoderApp {
                         ui.label("Grain");
                         egui::ComboBox::from_id_salt("grain_combo")
                             .selected_text(match self.encode.settings.grain.mode {
-                                GrainMode::Off => "off",
-                                GrainMode::Auto => "Auto-FGS (analyze source)",
-                                GrainMode::Manual => "film grain (1-50)",
-                                GrainMode::Photon => "photon noise (ISO)",
+                                GrainMode::Off => "off".to_string(),
+                                GrainMode::Auto => "Auto-FGS (analyze source)".to_string(),
+                                GrainMode::Manual => "film grain (1-50)".to_string(),
+                                GrainMode::Photon => "photon noise (ISO)".to_string(),
+                                GrainMode::Table if self.encode.settings.grain.table_diff => {
+                                    "grain table (difference mode)".to_string()
+                                }
+                                GrainMode::Table => "grain table (auto mode)".to_string(),
                             })
                             .show_ui(ui, |ui| {
                                 ui.selectable_value(
@@ -802,6 +1107,11 @@ impl EssenCoderApp {
                                     &mut self.encode.settings.grain.mode,
                                     GrainMode::Photon,
                                     "photon noise (ISO)",
+                                );
+                                ui.selectable_value(
+                                    &mut self.encode.settings.grain.mode,
+                                    GrainMode::Table,
+                                    "grain table (pre-analysis)",
                                 );
                             });
                         // The per-mode hint and the Faster warning are drawn
@@ -864,6 +1174,97 @@ impl EssenCoderApp {
                                 ui.label("Chroma noise");
                                 ui.checkbox(&mut self.encode.settings.grain.photon_chroma, "");
                                 ui.end_row();
+                            }
+                            GrainMode::Table => {
+                                ui.label("Table mode");
+                                ui.horizontal(|ui| {
+                                    ui.radio_value(
+                                        &mut self.encode.settings.grain.table_diff,
+                                        false,
+                                        "Auto from source",
+                                    )
+                                    .on_hover_text(
+                                        "SvtFgEssential measures the grain of every frame and\n\
+                                         writes the matching table (recommended default).",
+                                    );
+                                    ui.radio_value(
+                                        &mut self.encode.settings.grain.table_diff,
+                                        true,
+                                        "Difference (experimental)",
+                                    )
+                                    .on_hover_text(
+                                        "Grain = original - a denoised copy you provide. Use it\n\
+                                         when a denoise pass already removed the grain: the\n\
+                                         encoder re-adds exactly what was removed.",
+                                    );
+                                });
+                                ui.end_row();
+                                if self.encode.settings.grain.table_diff {
+                                    ui.label("Grainy original");
+                                    ui.horizontal(|ui| {
+                                        let label = self
+                                            .encode
+                                            .settings
+                                            .grain
+                                            .table_reference
+                                            .as_deref()
+                                            .map(|p| {
+                                                Path::new(p).file_name().map_or_else(
+                                                    || p.to_string(),
+                                                    |n| n.to_string_lossy().into_owned(),
+                                                )
+                                            })
+                                            .unwrap_or_else(|| "(not set)".to_string());
+                                        ui.add_sized(
+                                            [180.0, 0.0],
+                                            egui::Button::new(egui::RichText::new(label).small()),
+                                        );
+                                        if ui
+                                            .button("Browse...")
+                                            .on_hover_text(
+                                                "Encode the DENOISED video here, and select the\n\
+                                                 original grainy file as the comparison: the\n\
+                                                 table models what the denoise removed, and the\n\
+                                                 encoder adds it back.",
+                                            )
+                                            .clicked()
+                                        {
+                                            if let Some(path) = rfd::FileDialog::new()
+                                                .add_filter("Video", &["mkv", "mp4", "avi", "m2ts", "y4m", "webm"])
+                                                .pick_file()
+                                            {
+                                                self.encode.settings.grain.table_reference =
+                                                    Some(path.display().to_string());
+                                            }
+                                        }
+                                    });
+                                    ui.end_row();
+                                } else {
+                                    ui.label("Scene-cut detection");
+                                    ui.checkbox(
+                                        &mut self.encode.settings.grain.table_scene_cuts,
+                                        "reset estimation per scene",
+                                    )
+                                    .on_hover_text(
+                                        "Runs SvtScdEssential first (a fast pre-analysis) so the\n\
+                                         grain estimate restarts on every scene cut instead of\n\
+                                         bleeding across it. Slightly longer, more accurate.",
+                                    );
+                                    ui.end_row();
+                                    ui.label("Amplitude");
+                                    ui.add(
+                                        egui::Slider::new(
+                                            &mut self.encode.settings.grain.fgs_multiplier,
+                                            0.0..=2.0,
+                                        )
+                                        .step_by(0.05),
+                                    )
+                                    .on_hover_text(
+                                        "1.0 keeps the measured grain level; lower or higher\n\
+                                         scales it for the whole video.",
+                                    );
+                                    ui.end_row();
+                                }
                             }
                         }
 
@@ -967,6 +1368,9 @@ impl EssenCoderApp {
                     }
                     GrainMode::Photon => {
                         "Synthetic sensor noise built from an ISO value: higher = more grain (800-6400 is a realistic range). Uses the source's transfer characteristics."
+                    }
+                    GrainMode::Table => {
+                        "A separate fast pass (SvtFgEssential, ~250 fps at 720p) writes a grain table the encoder embeds as-is - identical grain at any speed. Install 'SVT-FG / SCD-Essential' on the Tools tab. With filters enabled the analysis reads the filtered frames, exactly like the encode."
                     }
                 };
                 if !grain_hint.is_empty() {
@@ -2142,6 +2546,18 @@ impl EssenCoderApp {
                 "hdr10plus_tool",
                 "",
             ),
+            svt_fg: essencoder_tools::binary_path(
+                &self.manifest,
+                &essencoder_tools::paths::tools_dir(),
+                "svt-fg",
+                "SvtFgEssential.exe",
+            ),
+            svt_scd: essencoder_tools::binary_path(
+                &self.manifest,
+                &essencoder_tools::paths::tools_dir(),
+                "svt-fg",
+                "SvtScdEssential.exe",
+            ),
             job_id: None,
             cancel: self.encode.cancel.clone(),
             pids: self.encode.pids.clone(),
@@ -2181,6 +2597,8 @@ pub(crate) fn spawn_worker(
             ffprobe,
             dovi_tool,
             hdr10plus_tool,
+            svt_fg,
+            svt_scd,
             job_id,
             cancel,
             pids: pid_slot,
@@ -2417,12 +2835,13 @@ pub(crate) fn spawn_worker(
             ));
         }
         // Any early failure from here on must not leave the extracted
-        // metadata files behind.
-        let clean_dyn_temps = || {
-            for p in &dyn_temps {
+        // metadata files behind (a function, not a closure: the grain
+        // table pass pushes more temp files while these stays usable).
+        fn clean_dyn_temps(temps: &[PathBuf]) {
+            for p in temps {
                 let _ = std::fs::remove_file(p);
             }
-        };
+        }
 
         // Auto-Boost-Essential: run the analysis stages (fast pass,
         // metrics, zone maths) before the real encode, then hand the zones
@@ -2463,7 +2882,7 @@ pub(crate) fn spawn_worker(
                     settings.zones = zones;
                 }
                 Err(why) => {
-                    clean_dyn_temps();
+                    clean_dyn_temps(&dyn_temps);
                     let cancelled = why == super::boost_passes::CANCELLED;
                     let why = if cancelled {
                         "cancelled during the Auto-Boost stages".to_string()
@@ -2486,6 +2905,53 @@ pub(crate) fn spawn_worker(
             }
         }
 
+        // Grain table pre-analysis (Table mode): SvtFgEssential writes an
+        // AV1 grain table that the encoder embeds with `--fgs-table`. It
+        // analyses every frame, so test encodes (with --skip) skip it, and
+        // any problem just drops the grain, never the encode.
+        let grain_table = if settings.grain.mode == GrainMode::Table && sample.is_none() {
+            match svt_fg.as_ref() {
+                Some(fg) => {
+                    let ffmpeg = ffprobe
+                        .as_ref()
+                        .map(|p| p.with_file_name("ffmpeg.exe"))
+                        .filter(|p| p.is_file());
+                    let dims_wh = dims.unwrap_or((0, 0));
+                    grain_table_pass(&mut GrainPass {
+                        svt_fg: fg,
+                        svt_scd: svt_scd.as_deref(),
+                        ffmpeg: ffmpeg.as_deref(),
+                        pipeline: pipeline.as_ref().map(|(e, v)| (e.as_path(), v.as_path())),
+                        crop_vf: crop_arg.as_deref(),
+                        source: &source,
+                        grain: &settings.grain,
+                        frame_count,
+                        dims: dims_wh,
+                        encode_out: &encode_out,
+                        dyn_temps: &mut dyn_temps,
+                        cancel: &cancel,
+                        pids: &pid_slot,
+                        send: &send,
+                    })
+                }
+                None => {
+                    send(WorkerEvent::EncodeLine(
+                        "grain table mode needs SvtFgEssential (install it on the Tools tab): encoding without grain"
+                            .to_string(),
+                    ));
+                    None
+                }
+            }
+        } else if settings.grain.mode == GrainMode::Table {
+            send(WorkerEvent::EncodeLine(
+                "test encode: the grain table pre-analysis is skipped (it reads the whole source)"
+                    .to_string(),
+            ));
+            None
+        } else {
+            None
+        };
+
         let args = build_encode_args(
             &settings,
             &encode_input,
@@ -2496,6 +2962,16 @@ pub(crate) fn spawn_worker(
             (!dyn_hdr.is_empty()).then_some(&dyn_hdr),
             crop_arg.as_deref(),
         );
+        // Splice `--fgs-table` into the argument list (build_encode_args
+        // stays grain-path agnostic - the table is only known here).
+        let args = match &grain_table {
+            Some(tbl) => {
+                let mut a = args;
+                a.extend(essencoder_core::fgtable::fgs_table_arg(tbl));
+                a
+            }
+            None => args,
+        };
 
         // Progress fallback: the encoder reports no total for piped
         // input, so estimate from the probed frame count.
@@ -2572,12 +3048,12 @@ pub(crate) fn spawn_worker(
                                  other encode is still writing that file, then try again",
                         );
                     }
-                    clean_dyn_temps();
+                    clean_dyn_temps(&dyn_temps);
                     fail(why, &output);
                     return;
                 }
                 Err(err) => {
-                    clean_dyn_temps();
+                    clean_dyn_temps(&dyn_temps);
                     fail(format!("could not run vspipe --info: {err}"), &output);
                     return;
                 }
@@ -2630,7 +3106,7 @@ pub(crate) fn spawn_worker(
                     let _ = vp.kill();
                     let _ = vp.wait();
                 }
-                clean_dyn_temps();
+                clean_dyn_temps(&dyn_temps);
                 fail(format!("could not start the encoder: {err}"), &output);
                 return;
             }

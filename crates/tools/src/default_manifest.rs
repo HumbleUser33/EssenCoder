@@ -19,6 +19,16 @@ pub const DEFAULT_MANIFEST_JSON: &str = r#"{
       "install_dir": "svt-av1",
       "version_args": ["--version"]
     },
+    "svt-fg": {
+      "display_name": "SVT-FG / SCD-Essential (grain table + scene cuts)",
+      "repo": "nekotrix/SVT-AV1-Essential",
+      "binaries": ["SvtFgEssential.exe", "SvtScdEssential.exe"],
+      "optional": true,
+      "asset_glob": "SVT-AV1-*-Windows_Optimized.zip",
+      "variant_hints": [],
+      "install_dir": "svt-av1-companion",
+      "version_args": ["--version"]
+    },
     "ffmpeg": {
       "display_name": "FFmpeg / ffprobe",
       "repo": "BtbN/FFmpeg-Builds",
@@ -63,14 +73,47 @@ pub const DEFAULT_MANIFEST_JSON: &str = r#"{
 }
 "#;
 
-/// Writes the default manifest only if none exists.
-/// Never overwrites a manifest the user may have edited.
+/// Writes the default manifest only if none exists. Never overwrites a
+/// manifest the user may have edited, but does append default tools that
+/// appeared in a newer app version (existing entries are left untouched).
 pub fn ensure_default_manifest(path: &Path) -> anyhow::Result<()> {
     if !path.exists() {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         std::fs::write(path, DEFAULT_MANIFEST_JSON)?;
+        return Ok(());
+    }
+    let current = essencoder_core::ToolManifest::load(path)?;
+    let defaults: essencoder_core::ToolManifest = serde_json::from_str(DEFAULT_MANIFEST_JSON)?;
+    let mut tools = current.tools.clone();
+    let mut added = false;
+    for (id, info) in defaults.tools {
+        if let std::collections::btree_map::Entry::Vacant(vac) = tools.entry(id) {
+            vac.insert(info);
+            added = true;
+        }
+    }
+    if added {
+        let merged = essencoder_core::ToolManifest {
+            schema_version: current.schema_version,
+            tools,
+        };
+        std::fs::write(path, merged.to_json_pretty()?)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_json_parses_and_has_the_companion_tools() {
+        let m: essencoder_core::ToolManifest = serde_json::from_str(DEFAULT_MANIFEST_JSON).unwrap();
+        let fg = m.tools.get("svt-fg").expect("svt-fg entry");
+        assert_eq!(fg.repo, "nekotrix/SVT-AV1-Essential");
+        assert_eq!(fg.binaries, ["SvtFgEssential.exe", "SvtScdEssential.exe"]);
+        assert!(fg.optional);
+    }
 }
