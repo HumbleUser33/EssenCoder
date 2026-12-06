@@ -286,15 +286,33 @@ pub enum FilterOrder {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FilterSettings {
+    /// Black-bar crop. When nothing else in the pipeline is active the
+    /// crop runs encoder-native (`--crop`) instead of through VapourSynth.
+    pub crop: crate::crop::CropSettings,
     pub denoise: DenoiseSettings,
     pub resize: ResizeSettings,
     pub order: FilterOrder,
 }
 
 impl FilterSettings {
-    /// True when at least one filter would run (=> use the VapourSynth pipe).
+    /// True when at least one VapourSynth filter would run (=> use the
+    /// VapourSynth pipe). A crop alone does not force the pipe.
     pub fn active(&self) -> bool {
         self.denoise.enabled || self.resize.enabled
+    }
+
+    /// Frame size after the crop (unchanged when disabled/invalid).
+    pub fn post_crop_size(&self, src_width: u32, src_height: u32) -> (u32, u32) {
+        self.crop
+            .apply(src_width, src_height)
+            .map(|(w, h, _, _)| (w, h))
+            .unwrap_or((src_width, src_height))
+    }
+
+    /// Final frame size after the whole pipeline (info card + previews).
+    pub fn output_size(&self, src_width: u32, src_height: u32) -> (u32, u32) {
+        let (w, h) = self.post_crop_size(src_width, src_height);
+        self.resize_target(w, h)
     }
 
     /// Final resize target: keeps the source aspect (even dimensions) when
@@ -353,6 +371,9 @@ pub fn render_vpy(
             py_path(source)
         ),
     ];
+    // The crop always runs first: denoise, resize and the Auto-Boost
+    // metrics then all see the same cropped frame as the final encode.
+    push_crop(settings, &mut lines);
     match settings.order {
         FilterOrder::DenoiseFirst => {
             push_denoise(settings, &mut lines);
@@ -401,6 +422,9 @@ pub fn render_boost_vpy(
             py_path(source)
         ),
     ];
+    // The crop always runs first: denoise, resize and the Auto-Boost
+    // metrics then all see the same cropped frame as the final encode.
+    push_crop(settings, &mut lines);
     match settings.order {
         FilterOrder::DenoiseFirst => {
             push_denoise(settings, &mut lines);
@@ -428,6 +452,17 @@ pub fn render_boost_vpy(
     lines.join("\n")
 }
 
+fn push_crop(settings: &FilterSettings, lines: &mut Vec<String>) {
+    let crop = settings.crop;
+    if !crop.is_active() {
+        return;
+    }
+    lines.push(format!(
+        "clip = core.std.Crop(clip, left={}, top={}, right={}, bottom={})",
+        crop.left, crop.top, crop.right, crop.bottom
+    ));
+}
+
 fn push_denoise(settings: &FilterSettings, lines: &mut Vec<String>) {
     if !settings.denoise.enabled {
         return;
@@ -449,7 +484,9 @@ fn push_resize(
     if !settings.resize.enabled {
         return;
     }
-    let (w, h) = settings.resize_target(src_width, src_height);
+    // Aspect and target are derived from the *cropped* frame.
+    let (cw, ch) = settings.post_crop_size(src_width, src_height);
+    let (w, h) = settings.resize_target(cw, ch);
     lines.push(format!(
         "clip = core.resize.{}(clip, width={w}, height={h})",
         kernel_name(settings.resize.kernel)
@@ -496,6 +533,75 @@ mod tests {
         s.denoise.enabled = true;
         let vpy = render_vpy(&source(), &s, 3840, 2160);
         assert!(vpy.contains("clip = core.fft3dneocl.FFT3D(clip)"), "{vpy}");
+    }
+
+    #[test]
+    fn crop_is_the_first_filter() {
+        let mut s = FilterSettings {
+            crop: crate::crop::CropSettings {
+                left: 0,
+                top: 140,
+                right: 0,
+                bottom: 140,
+            },
+            ..Default::default()
+        };
+        s.denoise.enabled = true;
+        let vpy = render_vpy(&source(), &s, 1920, 1080);
+        let crop_at = vpy
+            .find("core.std.Crop(clip, left=0, top=140, right=0, bottom=140)")
+            .unwrap();
+        let fft_at = vpy.find("FFT3D").unwrap();
+        assert!(crop_at < fft_at, "Crop must run before denoise:\n{vpy}");
+    }
+
+    #[test]
+    fn resize_uses_post_crop_dimensions() {
+        let mut s = FilterSettings {
+            crop: crate::crop::CropSettings {
+                top: 140,
+                bottom: 140,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        s.resize.enabled = true;
+        s.resize.width = 1280;
+        s.resize.keep_aspect = true;
+        // 1920x1080 -> crop to 1920x800 -> aspect keeps 1280x532 (even).
+        let vpy = render_vpy(&source(), &s, 1920, 1080);
+        assert!(vpy.contains("width=1280, height=532"), "{vpy}");
+        assert_eq!(s.output_size(1920, 1080), (1280, 532));
+        // Without resize the output is just the cropped frame.
+        s.resize.enabled = false;
+        assert_eq!(s.output_size(1920, 1080), (1920, 800));
+    }
+
+    #[test]
+    fn boost_vpy_crops_the_reference() {
+        let s = FilterSettings {
+            crop: crate::crop::CropSettings {
+                left: 8,
+                right: 8,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let vpy = render_boost_vpy(
+            &source(),
+            Path::new(r"C:\tmp\fastpass.ivf"),
+            &s,
+            1920,
+            1080,
+            crate::boost::BoostMetric::Xpsnr,
+            3,
+        );
+        assert!(
+            vpy.contains("core.std.Crop(clip, left=8, top=0, right=8, bottom=0)"),
+            "{vpy}"
+        );
+        // The crop must come before the metric reference loads the fast pass.
+        assert!(vpy.find("std.Crop").unwrap() < vpy.find("rec = ").unwrap());
     }
 
     #[test]

@@ -33,6 +33,10 @@ pub enum WorkerEvent {
     },
     Info(String),
     Probe(Result<Box<VideoInfo>, String>),
+    /// Black bar detection result (None = nothing detected).
+    CropDetect(Result<Option<essencoder_core::crop::CropSettings>, String>),
+    /// Path of a freshly written cropped-frame JPEG.
+    CropPreview(Result<std::path::PathBuf, String>),
     EncodeLine(String),
     EncodeProgress(EncodeProgress),
     /// Frame-count fallback for the progress bar (piped input).
@@ -248,6 +252,8 @@ impl EssenCoderApp {
                 }
                 WorkerEvent::Info(text) => self.push_log(text),
                 WorkerEvent::Probe(result) => self.handle_probe(result),
+                WorkerEvent::CropDetect(result) => self.handle_crop_detect(result),
+                WorkerEvent::CropPreview(result) => self.handle_crop_preview(result),
                 WorkerEvent::EncodeLine(line) => self.encode.push_line(line),
                 WorkerEvent::EncodeProgress(progress) => {
                     self.encode.progress = Some(progress);

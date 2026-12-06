@@ -519,6 +519,11 @@ pub fn zones_to_arg(zones: &[Zone]) -> Option<String> {
 /// `sample` is set for a test encode (`--skip`/`--frames`).
 /// `color` is only passed for piped (y4m) input, where the stream itself
 /// carries no color metadata.
+/// `crop` is the `--crop` value (`W:H:X:Y`, see `crate::crop`): only for
+/// direct file input, the piped path crops inside the `.vpy` instead.
+// One flat list per optional flag keeps the builder dead simple to read
+// and test; a per-flag struct here would only add ceremony.
+#[allow(clippy::too_many_arguments)]
 pub fn build_encode_args(
     settings: &EncodeSettings,
     input: &std::path::Path,
@@ -527,6 +532,7 @@ pub fn build_encode_args(
     color: Option<&ColorMeta>,
     hdr: Option<&HdrMeta>,
     dyn_hdr: Option<&DynamicHdr>,
+    crop: Option<&str>,
 ) -> Vec<String> {
     let mut args = vec![
         "-i".to_string(),
@@ -547,6 +553,9 @@ pub fn build_encode_args(
     }
     if let Some(dyn_hdr) = dyn_hdr {
         args.extend(dyn_hdr.build_args());
+    }
+    if let Some(crop) = crop {
+        args.extend(["--crop".into(), crop.to_string()]);
     }
     match settings.rate_control {
         RateControl::Crf => {
@@ -658,6 +667,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         assert_eq!(args[0], "-i");
         assert_eq!(args[1], "in.mkv");
@@ -681,6 +691,7 @@ mod tests {
             &s,
             std::path::Path::new("in.mkv"),
             std::path::Path::new("out.webm"),
+            None,
             None,
             None,
             None,
@@ -719,6 +730,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .join(" ");
         assert!(joined.contains("--crf 33.25"), "{joined}");
@@ -742,6 +754,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .join(" ");
         assert!(joined.contains("--film-grain 12"), "{joined}");
@@ -756,6 +769,7 @@ mod tests {
             &s2,
             std::path::Path::new("in.mkv"),
             std::path::Path::new("out.webm"),
+            None,
             None,
             None,
             None,
@@ -782,6 +796,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .join(" ");
         assert!(anti.contains("--fgs-seed -1"), "{anti}");
@@ -791,6 +806,7 @@ mod tests {
             &s,
             std::path::Path::new("in.mkv"),
             std::path::Path::new("out.webm"),
+            None,
             None,
             None,
             None,
@@ -808,9 +824,40 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .join(" ");
         assert!(hi.contains("--fgs-seed 65535"), "{hi}");
+    }
+
+    #[test]
+    fn crop_flag_only_for_direct_input() {
+        // Direct file input with a crop: the encoder's own --crop.
+        let joined = build_encode_args(
+            &settings(),
+            std::path::Path::new("in.mkv"),
+            std::path::Path::new("out.webm"),
+            None,
+            None,
+            None,
+            None,
+            Some("1920:800:0:140"),
+        )
+        .join(" ");
+        assert!(joined.contains("--crop 1920:800:0:140"), "{joined}");
+        // Without a crop value nothing is emitted (piped path crops in the .vpy).
+        let joined = build_encode_args(
+            &settings(),
+            std::path::Path::new("-"),
+            std::path::Path::new("out.webm"),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .join(" ");
+        assert!(!joined.contains("--crop"), "{joined}");
     }
 
     #[test]
@@ -825,6 +872,7 @@ mod tests {
             std::path::Path::new("in.mkv"),
             std::path::Path::new("test.webm"),
             Some(sample),
+            None,
             None,
             None,
             None,
@@ -940,6 +988,7 @@ mod tests {
             Some(&meta),
             None,
             None,
+            None,
         )
         .join(" ");
         assert!(joined.contains("--color-primaries 9"), "{joined}");
@@ -1009,6 +1058,7 @@ mod tests {
             None,
             None,
             Some(&dyn_hdr),
+            None,
         )
         .join(" ");
         assert!(

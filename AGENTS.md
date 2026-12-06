@@ -34,6 +34,7 @@ A light, fast, portable Windows application in Rust with a simple GUI that:
 3. ✅ VapourSynth filters: `.vpy` generation, vspipe to encoder piping, filter profiles.
 4. ✅ Auto-Boost pipeline: fast pass, metrics (vs-zip), zone generation in Rust, final pass, resume. See `crates/core/src/boost.rs` and `scripts/test-boost.ps1`.
 5. ✅ Grain UI (photon noise / film grain) based on findings from real test encodes.
+5b. ✅ Crop module: encoder-native `--crop` (direct) / `std.Crop` (`.vpy`, Auto-Boost aligned), ffmpeg cropdetect + image preview - see `crates/core/src/crop.rs` and `scripts/test-crop.ps1`.
 6. Portable packaging script and release zip (still to do).
 
 ## Environment

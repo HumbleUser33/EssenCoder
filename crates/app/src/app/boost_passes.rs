@@ -171,6 +171,17 @@ fn run_fast_pass(ctx: &BoostContext, fastpass: &Path) -> Result<(), String> {
         ctx.source.to_path_buf()
     };
 
+    // Direct file input applies the crop with the encoder's own flag;
+    // the piped fast pass receives an already-cropped vspipe stream
+    // (the metrics `.vpy` uses the same std.Crop, so both sides match).
+    let crop = if ctx.encode_vpy.is_some() {
+        None
+    } else {
+        ctx.settings
+            .filters
+            .crop
+            .encoder_arg(ctx.dims.0, ctx.dims.1)
+    };
     let args = build_encode_args(
         &fast_settings,
         &input,
@@ -179,6 +190,7 @@ fn run_fast_pass(ctx: &BoostContext, fastpass: &Path) -> Result<(), String> {
         ctx.color.filter(|c| !c.is_empty()),
         ctx.hdr.filter(|h| !h.is_empty()),
         None, // the analysis pass needs no HDR metadata
+        crop.as_deref(),
     );
     (ctx.send)(WorkerEvent::EncodeLine(args.join(" ")));
     let mut child = match essencoder_runner::StreamedChild::spawn_with_stdin(
