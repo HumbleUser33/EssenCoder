@@ -4,6 +4,7 @@
 
 pub mod boost;
 pub mod crop;
+pub mod dovi_guard;
 pub mod encode;
 pub mod filters;
 pub mod job;

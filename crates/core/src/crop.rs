@@ -131,9 +131,110 @@ pub fn merge_cropdetect(
     crop.is_active().then_some(crop)
 }
 
+/// One preview frame: raw RGB24 pixels, as produced by ffmpeg's binary
+/// PPM muxer. egui's `file://` image loader proved unreliable here, and
+/// JPEG would hide color corruption behind a "working" decode - PPM is a
+/// header plus raw bytes, so this parse is exact and fully testable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CroppedFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgb: Vec<u8>,
+}
+
+/// Whitespace-separated PPM header token; `#` comments are skipped.
+fn ppm_token<'a>(bytes: &'a [u8], i: &mut usize) -> Option<&'a [u8]> {
+    loop {
+        while *i < bytes.len() && (bytes[*i] as char).is_ascii_whitespace() {
+            *i += 1;
+        }
+        if *i < bytes.len() && bytes[*i] == b'#' {
+            while *i < bytes.len() && bytes[*i] != b'\n' {
+                *i += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    let start = *i;
+    while *i < bytes.len() && !(bytes[*i] as char).is_ascii_whitespace() {
+        *i += 1;
+    }
+    if *i == start {
+        None
+    } else {
+        Some(&bytes[start..*i])
+    }
+}
+
+/// Read a binary PPM ("P6") image: `P6 <width> <height> 255` then
+/// `width*height*3` raw RGB bytes, separated from the header by exactly
+/// one whitespace byte. 8-bit only (a 16-bit max value is rejected).
+pub fn parse_ppm(bytes: &[u8]) -> Option<CroppedFrame> {
+    let mut i = 0usize;
+    if ppm_token(bytes, &mut i)? != b"P6" {
+        return None;
+    }
+    let num = |tok: &[u8]| -> Option<u32> { std::str::from_utf8(tok).ok()?.parse().ok() };
+    let width = num(ppm_token(bytes, &mut i)?)?;
+    let height = num(ppm_token(bytes, &mut i)?)?;
+    let maxval = num(ppm_token(bytes, &mut i)?)?;
+    if width == 0 || height == 0 || maxval != 255 {
+        return None;
+    }
+    // The format mandates a single delimiter byte after maxval (a `\r`
+    // of a CRLF pair is consumed here too, then the real whitespace).
+    if i >= bytes.len() || !(bytes[i] as char).is_ascii_whitespace() {
+        return None;
+    }
+    if bytes[i] == b'\r' {
+        i += 1;
+    }
+    if i >= bytes.len() || !(bytes[i] as char).is_ascii_whitespace() {
+        return None;
+    }
+    i += 1;
+    let expected = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(3)?;
+    let end = i.checked_add(expected)?;
+    if bytes.len() < end {
+        return None;
+    }
+    Some(CroppedFrame {
+        width,
+        height,
+        rgb: bytes[i..end].to_vec(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_ppm_reads_a_frame() {
+        let ppm = b"P6\n2 1\n255\n\xFF\x00\x00\x00\xFF\x00";
+        let f = parse_ppm(ppm).expect("parses");
+        assert_eq!((f.width, f.height), (2, 1));
+        assert_eq!(f.rgb, vec![255, 0, 0, 0, 255, 0]);
+    }
+
+    #[test]
+    fn parse_ppm_skips_comments_and_crlf() {
+        let ppm = b"P6\n# written by ffmpeg\n2 1\r\n255\r\n\x01\x02\x03\x04\x05\x06";
+        let f = parse_ppm(ppm).expect("parses");
+        assert_eq!(f.rgb, vec![1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn parse_ppm_rejects_garbage() {
+        assert!(parse_ppm(b"P5\n2 1\n255\n\x00\x00").is_none()); // grayscale
+        assert!(parse_ppm(b"P6\n2 1\n65535\n").is_none()); // 16-bit
+        assert!(parse_ppm(b"P6\n2 1\n255\n\xFF\x00\x00").is_none()); // truncated
+        assert!(parse_ppm(b"not an image").is_none());
+        assert!(parse_ppm(b"P6\n0 1\n255\n").is_none()); // zero size
+    }
 
     #[test]
     fn parse_real_cropdetect_line() {

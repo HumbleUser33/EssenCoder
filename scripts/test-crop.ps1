@@ -10,6 +10,10 @@
 #   3. crop + Auto-Boost-> fast pass, metrics and final pass all agree on
 #                          the cropped geometry;
 #   4. invalid crop     -> the job must fail with "invalid crop".
+#   5. Dolby Vision L5  -> (needs Test-samples\Ghostbusters-ORIG.mkv) the
+#                          active-area metadata is re-computed for a crop
+#                          on a patched segment, verified, and the DV
+#                          layer survives the encode.
 #
 # Needs VapourSynth + vs-zip installed (scripts\install-vapoursynth.ps1).
 # Report -> Test-samples\bench\crop-report.md ; exit code = failures.
@@ -202,6 +206,109 @@ Check ($r.code -ne 0) 'invalid crop fails' "exit=$($r.code)"
 Check ($r.text -match 'invalid crop') 'failure reason mentions the crop'
 Check (-not (Test-Path $out4)) 'no output file written'
 Log ""
+
+# ---------------------------------------------------------------------------
+# 5. Dolby Vision L5 crop guard (needs the Ghostbusters P8 sample).
+#    A 2s segment gets fake L5 letterbox bars (L100 R100 T140 B140)
+#    injected with dovi_tool; cropping 40 top/bottom must leave the
+#    active area at L100 T100 R100 B100, verified by the worker before
+#    the encode, and the DV layer must survive into the MKV.
+#    5b runs the un-patched segment (offsets all zero): no change needed.
+# ---------------------------------------------------------------------------
+$gb = Join-Path $root 'Test-samples\Ghostbusters-ORIG.mkv'
+$dovi = Join-Path $root 'target\debug\tools\dovi_tool\dovi_tool.exe'
+if (-not (Test-Path $gb)) {
+    Log "## 5. Dolby Vision L5 guard: SKIPPED (Test-samples\Ghostbusters-ORIG.mkv absent)"
+    Log ""
+}
+elseif (-not (Test-Path $dovi)) {
+    Log "## 5. Dolby Vision L5 guard: SKIPPED (dovi_tool not installed)"
+    Log ""
+}
+else {
+    Log "## 5. Dolby Vision L5 crop guard"
+    # ffmpeg/dovi_tool chatter on stderr is normal here; judge by file checks.
+    $ErrorActionPreference = 'Continue'
+    $seg = Join-Path $work 'gb-seg.hevc'
+    & $ffmpeg -hide_banner -loglevel error -y -ss 40 -t 2 -i $gb -c copy -bsf:v hevc_mp4toannexb $seg 2>&1 |
+        ForEach-Object { Log "  ffmpeg: $_" }
+    $rpu = Join-Path $work 'gb-seg.rpu'
+    & $dovi extract-rpu -i $seg -o $rpu | Out-Null
+    $cfg = Join-Path $work 'gb-l5.json'
+    '{"active_area":{"crop":false,"presets":[{"id":0,"left":100,"right":100,"top":140,"bottom":140}],"edits":{"all":0}}}' |
+        Set-Content -Encoding ascii $cfg
+    $mod = Join-Path $work 'gb-seg-mod.rpu'
+    & $dovi editor -i $rpu -j $cfg -o $mod | Out-Null
+    $fixed = Join-Path $work 'gb-seg-fixed.hevc'
+    & $dovi inject-rpu -i $seg -r $mod -o $fixed | Out-Null
+    Check ((Test-Path $fixed) -and ((Get-Item $fixed).Length -gt 10000)) 'patched DV segment built' $fixed
+    Log ""
+
+    # 5a. patched bars + a 40px crop -> offsets recomputed, encoded patched.
+    Log "### 5a. non-zero L5 rewritten for the crop"
+    $out5 = Join-Path $work 'dv-guard.mkv'
+    $job5 = @"
+{
+  "schema_version": 1,
+  "jobs": [
+    {
+      "id": 950,
+      "source": "$($fixed -replace '\\', '\\')",
+      "output": "$($out5 -replace '\\', '\\')",
+      "settings": {
+        "speed": "Fast",
+        "container": "Mkv",
+        "rate_control": "Crf",
+        "crf": 40.0,
+        "filters": { "crop": { "left": 0, "top": 40, "right": 0, "bottom": 40 } }
+      },
+      "state": { "state": "queued" }
+    }
+  ]
+}
+"@
+    $r = Run-Job 'dv-guard' $job5 $out5
+    Check ($r.code -eq 0 -and $r.text -match 'FINAL ok=true') 'DV + crop encode ok' "exit=$($r.code)"
+    Check ($r.text -match 'rewritten for the crop and verified \(target L100 T100 R100 B100\)') `
+        'L5 rewritten and verified (L100 T100 R100 B100)'
+    Check ($r.text -match 'dvtemp-crop\.rpu') 'encoder got the patched RPU'
+    Check ($r.text -notmatch 'encoding WITHOUT the DV layer') 'DV layer not dropped'
+    $size5 = Probe-Size $out5
+    Check ($size5 -eq '3840,1526') 'output is 3840x1526 (cropped)' "ffprobe: $size5"
+    $side5 = (& $ffprobe -v error -select_streams v:0 -show_entries stream_side_data_list -print_format json $out5 2>$null) -join ''
+    Check ($side5 -match 'DOVI configuration record') 'DOVI config record in the output MKV'
+    Log ""
+
+    # 5b. un-patched segment: L5 offsets are zero, so any crop is consistent.
+    Log "### 5b. zero-offset L5 passes through unchanged"
+    $out5b = Join-Path $work 'dv-zero.mkv'
+    $job5b = @"
+{
+  "schema_version": 1,
+  "jobs": [
+    {
+      "id": 951,
+      "source": "$($seg -replace '\\', '\\')",
+      "output": "$($out5b -replace '\\', '\\')",
+      "settings": {
+        "speed": "Fast",
+        "container": "Mkv",
+        "rate_control": "Crf",
+        "crf": 40.0,
+        "filters": { "crop": { "left": 0, "top": 40, "right": 0, "bottom": 40 } }
+      },
+      "state": { "state": "queued" }
+    }
+  ]
+}
+"@
+    $r = Run-Job 'dv-zero' $job5b $out5b
+    Check ($r.code -eq 0 -and $r.text -match 'FINAL ok=true') 'zero-offset encode ok' "exit=$($r.code)"
+    Check ($r.text -match 'already describes a full frame') 'no-change path logged'
+    Check ($r.text -notmatch 'dvtemp-crop\.rpu') 'encoder got the plain RPU'
+    $ErrorActionPreference = 'Stop'
+    Log ""
+}
 
 if (-not $Keep -and (Test-Path $work)) { Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue }
 

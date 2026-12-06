@@ -47,10 +47,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "EssenCoder",
         options,
-        Box::new(|cc| {
-            // Lets egui display image files (crop preview JPEGs).
-            egui_extras::install_image_loaders(&cc.egui_ctx);
-            Ok(Box::<app::EssenCoderApp>::default())
-        }),
+        Box::new(|_cc| Ok(Box::<app::EssenCoderApp>::default())),
     )
 }

@@ -35,8 +35,8 @@ pub enum WorkerEvent {
     Probe(Result<Box<VideoInfo>, String>),
     /// Black bar detection result (None = nothing detected).
     CropDetect(Result<Option<essencoder_core::crop::CropSettings>, String>),
-    /// Path of a freshly written cropped-frame JPEG.
-    CropPreview(Result<std::path::PathBuf, String>),
+    /// One decoded cropped preview frame.
+    CropPreview(Result<essencoder_core::crop::CroppedFrame, String>),
     EncodeLine(String),
     EncodeProgress(EncodeProgress),
     /// Frame-count fallback for the progress bar (piped input).
@@ -89,6 +89,18 @@ impl Default for EssenCoderApp {
         let settings = AppSettings::load_or_default(&essencoder_tools::paths::settings_path());
         let encode = EncodeState::new(settings.encode.clone());
         let queue = QueueState::load();
+        // Crop previews are transient captures: drop leftovers from earlier runs.
+        if let Ok(entries) = std::fs::read_dir(essencoder_tools::paths::data_dir()) {
+            for entry in entries.flatten() {
+                if entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("crop-preview-")
+                {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
         Self {
             manifest,
             manifest_error,

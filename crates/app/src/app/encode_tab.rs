@@ -130,12 +130,14 @@ pub struct EncodeState {
     pub last_log: Option<PathBuf>,
     /// A crop detection or crop preview child process is running.
     pub crop_busy: bool,
-    /// JPEG of one cropped frame shown in the Filters tab.
-    pub crop_preview: Option<PathBuf>,
+    /// Cropped preview frame, once decoded from ffmpeg's PPM output.
+    pub crop_preview_frame: Option<essencoder_core::crop::CroppedFrame>,
+    /// The preview as a GPU texture (built in the Filters tab).
+    pub crop_preview: Option<egui::TextureHandle>,
     pub crop_preview_error: Option<String>,
     /// Inline one-line status under the crop buttons (text, is_error).
     pub crop_msg: Option<(String, bool)>,
-    /// Counter giving each preview file a fresh name (egui caches by URI).
+    /// Counter giving each preview temp file a fresh name.
     pub crop_preview_seq: u64,
 }
 
@@ -251,6 +253,120 @@ fn extract_dyn_hdr_layer(
             None
         }
     }
+}
+
+/// Re-compute the Dolby Vision L5 active-area metadata for a cropped
+/// encode and verify the result (see `essencoder_core::dovi_guard`).
+/// Returns the RPU to hand to the encoder, or `None` to drop the DV
+/// layer: metadata that would mislabel the cropped picture is never
+/// shipped. Temp files are appended to `dyn_temps` for cleanup.
+fn guard_dovi_crop(
+    dovi_tool: &Path,
+    rpu: &Path,
+    crop: &CropSettings,
+    encode_out: &Path,
+    dyn_temps: &mut Vec<PathBuf>,
+    send: &impl Fn(WorkerEvent),
+) -> Option<PathBuf> {
+    let run = |args: &[&str]| -> Result<String, String> {
+        match essencoder_runner::run_capture(std::process::Command::new(dovi_tool).args(args)) {
+            Ok(o) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout).into_owned()),
+            Ok(o) => Err(String::from_utf8_lossy(&o.stderr)
+                .lines()
+                .next()
+                .unwrap_or("failed")
+                .to_string()),
+            Err(err) => Err(format!("could not start dovi_tool: {err}")),
+        }
+    };
+    let drop_layer = |why: &str| {
+        send(WorkerEvent::EncodeLine(format!(
+            "Dolby Vision L5 check: {why} - encoding WITHOUT the DV layer \
+             (wrong metadata would mislabel the cropped picture)"
+        )));
+        None
+    };
+    send(WorkerEvent::EncodeLine(
+        "crop + Dolby Vision: checking the L5 active-area metadata...".to_string(),
+    ));
+    // 1. Read the current offsets.
+    let l5_path = dyn_meta_temp_path(encode_out, "dvl5-temp.json");
+    dyn_temps.push(l5_path.clone());
+    let level5_arg = format!("level5={}", l5_path.display());
+    if let Err(why) = run(&[
+        "export",
+        "-i",
+        &rpu.display().to_string(),
+        "-d",
+        &level5_arg,
+    ]) {
+        return drop_layer(&format!("could not read the L5 metadata ({why})"));
+    }
+    use essencoder_core::dovi_guard::{self, L5Plan};
+    let export = match std::fs::read_to_string(&l5_path)
+        .ok()
+        .and_then(|s| dovi_guard::parse_l5_export(&s))
+    {
+        Some(v) => v,
+        None => return drop_layer("the L5 export could not be parsed"),
+    };
+    // 2. Decide the fix.
+    let patch = match dovi_guard::plan_l5_for_crop(&export, crop) {
+        L5Plan::NoMetadata => {
+            send(WorkerEvent::EncodeLine(
+                "DV metadata carries no L5 geometry - the crop cannot break it".to_string(),
+            ));
+            return Some(rpu.to_path_buf());
+        }
+        L5Plan::NoChange => {
+            send(WorkerEvent::EncodeLine(
+                "DV L5 active area already describes a full frame - crop consistent".to_string(),
+            ));
+            return Some(rpu.to_path_buf());
+        }
+        L5Plan::Malformed => return drop_layer("unexpected L5 export structure"),
+        L5Plan::Patch(config) => config,
+    };
+    // 3. Rewrite the RPU.
+    let cfg_path = dyn_meta_temp_path(encode_out, "dvl5-edit-temp.json");
+    let patched = dyn_meta_temp_path(encode_out, "dvtemp-crop.rpu");
+    dyn_temps.push(cfg_path.clone());
+    dyn_temps.push(patched.clone());
+    if std::fs::write(&cfg_path, patch.to_string()).is_err() {
+        return drop_layer("could not write the editor config");
+    }
+    if let Err(why) = run(&[
+        "editor",
+        "-i",
+        &rpu.display().to_string(),
+        "-j",
+        &cfg_path.display().to_string(),
+        "-o",
+        &patched.display().to_string(),
+    ]) {
+        return drop_layer(&format!("dovi_tool editor failed ({why})"));
+    }
+    if !patched.is_file() {
+        return drop_layer("dovi_tool editor wrote no output");
+    }
+    // 4. Verify frame 0 of the patched file before trusting it.
+    let Some(expected) = dovi_guard::expected_frame0(&export, crop) else {
+        return drop_layer("the L5 export has no usable frame-0 mapping");
+    };
+    let info = match run(&["info", "-f", "0", &patched.display().to_string()]) {
+        Ok(stdout) => stdout,
+        Err(why) => return drop_layer(&format!("verification failed to run ({why})")),
+    };
+    if dovi_guard::parse_active_area_info_text(&info) != Some(expected) {
+        return drop_layer(
+            "the patched RPU did not verify (frame 0 differs from the expected offsets)",
+        );
+    }
+    send(WorkerEvent::EncodeLine(format!(
+        "DV L5 active area rewritten for the crop and verified (target L{} T{} R{} B{})",
+        expected.left, expected.top, expected.right, expected.bottom
+    )));
+    Some(patched)
 }
 
 /// VapourSynth install root (`tools/vapoursynth`, holds python312.dll).
@@ -1242,6 +1358,7 @@ impl EssenCoderApp {
                     if f.crop.is_active() && ui.button("Clear").clicked() {
                         f.crop = Default::default();
                         self.encode.crop_preview = None;
+                        self.encode.crop_preview_frame = None;
                         self.encode.crop_msg = None;
                     }
                     if self.encode.crop_busy {
@@ -1258,12 +1375,18 @@ impl EssenCoderApp {
                 }
                 if f.crop.is_active() {
                     if let Some(info) = &self.encode.info {
-                        if info.hdr.hdr10_plus || info.dovi_label().is_some() {
+                        if info.dovi_label().is_some() {
                             ui.colored_label(
                                 egui::Color32::from_rgb(255, 190, 90),
-                                "note: this source carries dynamic HDR metadata (HDR10+ / Dolby \
-                                 Vision) written for the original frame size - cropping may make \
-                                 it inaccurate.",
+                                "Dolby Vision detected: the encode re-computes the L5 active-area \
+                                 metadata for the cropped frame and verifies it first (see \
+                                 docs/hdr-crop-accuracy.md) - if that ever fails, the DV layer is \
+                                 dropped rather than left wrong.",
+                            );
+                        } else if info.hdr.hdr10_plus {
+                            ui.weak(
+                                "HDR10+ dynamic metadata is luminance-only: cropping does not \
+                                 affect it.",
                             );
                         }
                     }
@@ -1271,17 +1394,24 @@ impl EssenCoderApp {
                 if let Some(err) = &self.encode.crop_preview_error {
                     ui.colored_label(egui::Color32::from_rgb(235, 120, 100), err);
                 }
-                if let Some(preview) = &self.encode.crop_preview {
-                    // egui's file loader needs a file:// URI (Windows slashes).
-                    let uri = format!(
-                        "file:///{}",
-                        preview.display().to_string().replace('\\', "/")
+                if let Some(frame) = self.encode.crop_preview_frame.take() {
+                    let image = egui::ColorImage::from_rgb(
+                        [frame.width as usize, frame.height as usize],
+                        &frame.rgb,
                     );
-                    ui.add(
-                        egui::Image::new(&uri)
-                            .max_width(560.0)
-                            .show_loading_spinner(false),
-                    );
+                    self.encode.crop_preview = Some(ui.ctx().load_texture(
+                        "essencoder-crop-preview",
+                        image,
+                        egui::TextureOptions::LINEAR,
+                    ));
+                }
+                if let Some(texture) = &self.encode.crop_preview {
+                    ui.add(egui::Image::from_texture(texture).max_width(560.0))
+                        .on_hover_text(
+                            "one cropped frame from the middle of the video.\n\
+                         HDR sources are shown without tone-mapping, so the colors can\n\
+                         look pale or dark - what matters here is the crop geometry.",
+                        );
                 }
 
                 // ---- denoise --------------------------------------------------
@@ -1842,27 +1972,37 @@ impl EssenCoderApp {
                 Some("ffmpeg not installed - use the Tools tab".to_string());
             return;
         };
-        // egui caches textures by URI: every preview gets a fresh filename.
+        // PPM (binary P6): ffmpeg writes the decoded pixels raw, so the
+        // preview shows exactly what the crop selects - no JPEG encoder
+        // or egui file loader in between. Fresh name per preview keeps
+        // concurrent captures apart.
         self.encode.crop_preview_seq += 1;
         let out = essencoder_tools::paths::data_dir()
-            .join(format!("crop-preview-{}.jpg", self.encode.crop_preview_seq));
+            .join(format!("crop-preview-{}.ppm", self.encode.crop_preview_seq));
         let t = (info.duration_secs / 2.0).max(0.0);
         self.encode.crop_busy = true;
         self.encode.crop_preview_error = None;
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let vf = format!("crop={w}:{h}:{x}:{y}");
+            let vf = format!("crop={w}:{h}:{x}:{y},format=rgb24");
             let event = match Command::new(&ffmpeg)
                 .args(["-hide_banner", "-loglevel", "error", "-y"])
                 .arg("-ss")
                 .arg(t.to_string())
                 .arg("-i")
                 .arg(&source)
-                .args(["-vf", &vf, "-frames:v", "1", "-q:v", "3"])
+                .args(["-vf", &vf, "-frames:v", "1"])
                 .arg(&out)
                 .output()
             {
-                Ok(o) if o.status.success() => WorkerEvent::CropPreview(Ok(out)),
+                Ok(o) if o.status.success() => {
+                    let frame = std::fs::read(&out)
+                        .ok()
+                        .and_then(|bytes| essencoder_core::crop::parse_ppm(&bytes))
+                        .ok_or_else(|| "could not decode the preview frame".to_string());
+                    let _ = std::fs::remove_file(&out);
+                    WorkerEvent::CropPreview(frame)
+                }
                 Ok(o) => WorkerEvent::CropPreview(Err(String::from_utf8_lossy(&o.stderr)
                     .trim()
                     .to_string())),
@@ -1873,16 +2013,15 @@ impl EssenCoderApp {
         ctx.request_repaint();
     }
 
-    pub(super) fn handle_crop_preview(&mut self, result: Result<PathBuf, String>) {
+    pub(super) fn handle_crop_preview(
+        &mut self,
+        frame: Result<essencoder_core::crop::CroppedFrame, String>,
+    ) {
         self.encode.crop_busy = false;
-        match result {
-            Ok(path) => {
-                // Drop the previous preview file (fresh name every time).
-                if let Some(old) = self.encode.crop_preview.replace(path.clone()) {
-                    if old != path {
-                        let _ = std::fs::remove_file(old);
-                    }
-                }
+        match frame {
+            Ok(frame) => {
+                self.encode.crop_preview_frame = Some(frame);
+                self.encode.crop_preview = None; // rebuilt on next paint
                 self.encode.crop_preview_error = None;
             }
             Err(why) => self.encode.crop_preview_error = Some(format!("preview failed: {why}")),
@@ -2230,6 +2369,27 @@ pub(crate) fn spawn_worker(
             ) {
                 dyn_hdr.rpu = Some(p.clone());
                 dyn_temps.push(p);
+            }
+        }
+        // Crop guard: the encoder copies RPUs verbatim, so a cropped
+        // frame needs the L5 active-area metadata rewritten (and
+        // verified) or it would describe the old, uncropped picture.
+        // HDR10+ metadata is luminance-only: cropping does not affect it.
+        if let Some(rpu) = dyn_hdr.rpu.clone() {
+            if settings.filters.crop.is_active() {
+                if let Some(tool) = dovi_tool.as_ref() {
+                    match guard_dovi_crop(
+                        tool,
+                        &rpu,
+                        &settings.filters.crop,
+                        &encode_out,
+                        &mut dyn_temps,
+                        &send,
+                    ) {
+                        Some(updated) => dyn_hdr.rpu = Some(updated),
+                        None => dyn_hdr.rpu = None,
+                    }
+                }
             }
         }
         if plan.extract_hdr10plus {
