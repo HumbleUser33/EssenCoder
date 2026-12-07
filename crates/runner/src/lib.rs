@@ -81,6 +81,33 @@ impl StreamedChild {
         self.stdout.take()
     }
 
+    /// Spawns the child with a stdin the **caller** writes to:
+    /// `(child, stdin)`. Used to forward a stream (y4m) while framing and
+    /// counting it, which a plain producer-to-child pipe cannot report.
+    pub fn spawn_with_writable_stdin(
+        cmd: &mut Command,
+    ) -> io::Result<(Self, std::process::ChildStdin)> {
+        configure(cmd);
+        let mut child = cmd
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        assign_child(&child);
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| io::Error::other("the child has no stdin"))?;
+        Ok((
+            Self {
+                stdout: child.stdout.take(),
+                stderr: child.stderr.take(),
+                inner: child,
+            },
+            stdin,
+        ))
+    }
+
     pub fn take_stderr(&mut self) -> Option<std::process::ChildStderr> {
         self.stderr.take()
     }

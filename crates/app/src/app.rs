@@ -367,18 +367,6 @@ impl eframe::App for EssenCoderApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        egui::Panel::bottom("status").show(ui, |ui| {
-            let ready = self
-                .statuses
-                .iter()
-                .filter(|s| !s.optional && s.installed)
-                .count();
-            let required = self.statuses.iter().filter(|s| !s.optional).count();
-            ui.label(format!(
-                "{ready}/{required} required tools ready    |    {}",
-                essencoder_tools::paths::tools_dir().display()
-            ));
-        });
         egui::Panel::left("nav")
             .resizable(false)
             .exact_size(124.0)

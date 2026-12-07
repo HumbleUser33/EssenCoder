@@ -16,6 +16,7 @@ pub mod profiles;
 pub mod progress;
 pub mod settings;
 pub mod version;
+pub mod y4m;
 
 pub use manifest::{ToolInfo, ToolManifest};
 pub use settings::AppSettings;

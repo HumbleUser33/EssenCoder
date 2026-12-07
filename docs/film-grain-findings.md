@@ -125,13 +125,18 @@ Key facts the implementation relies on:
     '-strict -1'` then "Conversion failed!". Every feed of a HDR/10-bit file
     (crop, filters, difference mode) needs `-strict -1`, or the analysis
     silently produces no table.
- 9. Progress: `SvtFgEssential` writes nothing before its summary, so the bar
-    is fed by the **producer's** counter - ffmpeg `frame=  199` (needs
-    `-stats`, still printed at `-loglevel error`) or vspipe `Frame: n/N`.
-    Measured on a 4K HDR sample, 300 frames: 10.2s through the pipe versus
-    ~10s with the tool's own FFMS2 reader, and the table is **byte-identical**
-    (48762 bytes both ways at 120 frames, `--seed -1`), so counting is free.
-    The FFMS2 file read only remains when ffmpeg is missing.
+ 9. Progress: `SvtFgEssential` writes nothing before its summary, and the
+    producers' stderr counters are untrustworthy: vspipe only prints
+    `Frame: n/N` with `-p`, and redirected stderr of both tools is
+    block-buffered (the exact reason the Auto-Boost scoring pass reads
+    `props.json`). The app therefore **pumps the y4m stream itself**
+    (`core::y4m::pump_frames`): frames are framed by the header's W/H/C
+    size and counted as they flow to the tool, which works identically for
+    ffmpeg and vspipe. Measured on a 4K HDR sample, 300 frames: 10.2s
+    through the pipe versus ~10s with the tool's own FFMS2 reader, and the
+    table is **byte-identical** (48762 bytes both ways at 120 frames,
+    `--seed -1`), so counting is free. The FFMS2 file read only remains
+    when ffmpeg is missing.
 
 App behavior: `GrainMode::Table` runs SCD + FG before the final pass,
 passes `--fgs-table <temp>` (never `--film-grain`), removes the temps with

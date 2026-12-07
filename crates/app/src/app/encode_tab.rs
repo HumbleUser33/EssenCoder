@@ -398,7 +398,7 @@ struct GrainPass<'a> {
     dyn_temps: &'a mut Vec<PathBuf>,
     cancel: &'a std::sync::atomic::AtomicBool,
     pids: &'a std::sync::Mutex<Vec<u32>>,
-    send: &'a dyn Fn(WorkerEvent),
+    send: &'a (dyn Fn(WorkerEvent) + Send + Sync),
 }
 
 /// Runs the `SvtFgEssential` pre-analysis pass before the encode.
@@ -510,7 +510,7 @@ fn grain_table_pass(g: &mut GrainPass) -> Option<PathBuf> {
         );
         let r = essencoder_runner::run_capture(
             std::process::Command::new(ffmpeg)
-                .args(fgt::reference_y4m_args(g.source, &out, g.crop_vf, false)),
+                .args(fgt::reference_y4m_args(g.source, &out, g.crop_vf)),
         );
         match &r {
             Ok(o) if o.status.success() && out.is_file() => {}
@@ -557,31 +557,26 @@ fn grain_table_pass(g: &mut GrainPass) -> Option<PathBuf> {
         fg_args.join(" ")
     ));
 
-    // The analysis proper begins now: restart the bar with a real total when
-    // the feed can report one.
+    // The analysis proper begins now: restart the bar with a real total
+    // whenever the frames are piped - they are then counted as they flow
+    // through (core::y4m), because neither tool reports reliably per frame:
+    // `SvtFgEssential` prints nothing before its summary, vspipe prints
+    // only with -p, and both stderr counters sit in block buffers.
+    let feed_total = g.frame_count.unwrap_or(0);
     (g.send)(WorkerEvent::EncodeProgress(
         essencoder_core::progress::stage_start(
-            if use_pipe {
-                g.frame_count.unwrap_or(0)
-            } else {
-                0
-            },
+            if use_pipe { feed_total } else { 0 },
             essencoder_core::progress::ProgressStage::GrainTable,
         ),
     ));
-    // Two producers, two counter formats: vspipe prints "Frame: n/N",
-    // ffmpeg prints "frame= n".
-    let vspipe_producer = grainy.is_none() && g.pipeline.is_some();
 
     // Producer of the stdin y4m stream. Diff mode: the grainy original
     // (`--source -`; SvtFgEssential allows only one pipe reader, and the
     // denoised side already went to a file). Auto + filters: the exact
     // frames the encoder will see, straight from the pipeline.
     let mut producer: Option<essencoder_runner::StreamedChild> = None;
-    // The feed's stderr carries its frame counter, read on this thread once
-    // the analysis child is running (see below).
-    let mut feed_stderr: Option<std::process::ChildStderr> = None;
-    let stdin = if use_pipe {
+    let mut feed_stdout: Option<std::process::ChildStdout> = None;
+    if use_pipe {
         let spawned = match (&grainy, g.pipeline) {
             (None, Some((vspipe, vpy))) => {
                 let mut c = std::process::Command::new(vspipe);
@@ -599,7 +594,6 @@ fn grain_table_pass(g: &mut GrainPass) -> Option<PathBuf> {
                         grainy.as_deref().unwrap_or(g.source),
                         Path::new("-"),
                         g.crop_vf,
-                        true,
                     ));
                     essencoder_runner::StreamedChild::spawn(&mut c)
                 }
@@ -619,18 +613,27 @@ fn grain_table_pass(g: &mut GrainPass) -> Option<PathBuf> {
             }
         };
         g.pids.lock().unwrap().push(prod.pid());
-        feed_stderr = prod.take_stderr();
-        let out = prod.take_stdout();
+        feed_stdout = prod.take_stdout();
         producer = Some(prod);
-        out
-    } else {
-        None
-    };
+    }
 
-    let mut child = match essencoder_runner::StreamedChild::spawn_with_stdin(
-        std::process::Command::new(g.svt_fg).args(&fg_args),
-        stdin,
-    ) {
+    // The tool runs with a stdin the app writes to (not the raw producer
+    // pipe) so the frames can be framed and counted on their way through.
+    let mut fg_stdin: Option<std::process::ChildStdin> = None;
+    let mut child = match if use_pipe {
+        essencoder_runner::StreamedChild::spawn_with_writable_stdin(
+            std::process::Command::new(g.svt_fg).args(&fg_args),
+        )
+        .map(|(c, stdin)| {
+            fg_stdin = Some(stdin);
+            c
+        })
+    } else {
+        essencoder_runner::StreamedChild::spawn_with_stdin(
+            std::process::Command::new(g.svt_fg).args(&fg_args),
+            None,
+        )
+    } {
         Ok(c) => c,
         Err(err) => {
             line(format!(
@@ -643,64 +646,78 @@ fn grain_table_pass(g: &mut GrainPass) -> Option<PathBuf> {
         }
     };
     g.pids.lock().unwrap().push(child.pid());
-    // SvtFgEssential writes its progress and the completion line to
-    // stderr; collect it for the verdict.
-    let err_buf = Arc::new(std::sync::Mutex::new(String::new()));
-    if let Some(err) = child.take_stderr() {
-        let buf = err_buf.clone();
-        std::thread::spawn(move || {
-            essencoder_core::lineio::for_each_line(err, |l| {
-                buf.lock().unwrap().push_str(l);
-                buf.lock().unwrap().push('\n');
-            });
-        });
-    }
     // stdout is not used by SvtFgEssential here - drain so it cannot block.
-    if let Some(out) = child.take_stdout() {
-        std::thread::spawn(move || {
-            essencoder_core::lineio::for_each_line(out, |_| {});
-        });
-    }
-    // The feed's counter is the only live progress this stage has, so read it
-    // here: the loop ends by itself (the producer exits as soon as the
-    // analysis closes the pipe), which is why `wait` below cannot hang.
+    let mut feed_stdout_unused = child.take_stdout();
+
+    // All four pipes in one scoped block: the y4m pump (with the frame
+    // counter feeding the progress bar) on its own thread, the feed's
+    // stderr drained on another, and the analysis' stderr read here -
+    // that is what its verdict is built from.
+    let send = g.send;
     let began = std::time::Instant::now();
-    let mut feed_total = g.frame_count.unwrap_or(0);
-    if let Some(err) = feed_stderr.take() {
-        essencoder_core::lineio::for_each_line(err, |fed| {
-            let counts = if vspipe_producer {
-                essencoder_core::boost::parse_vspipe_progress(fed)
-            } else {
-                fgt::parse_ffmpeg_frame(fed).map(|done| (done, feed_total))
-            };
-            let Some((done, total_now)) = counts else {
-                let trimmed = fed.trim();
-                if !trimmed.is_empty()
-                    && !trimmed.starts_with("frame=")
-                    && !trimmed.starts_with("Frame:")
-                {
-                    line(format!("analysis feed: {trimmed}"));
-                }
-                return;
-            };
-            if total_now > 0 {
-                feed_total = total_now;
+    let mut pumped = essencoder_core::y4m::Pumped::default();
+    let mut feed_error: Option<String> = None;
+    let mut err_text = String::new();
+    let status = std::thread::scope(|scope| {
+        let counter = match (feed_stdout.take(), fg_stdin.take()) {
+            (Some(out), Some(stdin)) => Some(scope.spawn(move || {
+                let mut out = out;
+                let mut stdin = stdin;
+                essencoder_core::y4m::pump_frames(&mut out, &mut stdin, |n| {
+                    let secs = began.elapsed().as_secs_f64().max(0.05);
+                    (send)(WorkerEvent::EncodeProgress(
+                        essencoder_core::progress::EncodeProgress {
+                            frames_done: n,
+                            frames_total: feed_total,
+                            fps: n as f64 / secs,
+                            kbps: 0.0,
+                            size_mb: 0.0,
+                            is_analysis: true,
+                            stage: essencoder_core::progress::ProgressStage::GrainTable,
+                        },
+                    ));
+                })
+            })),
+            _ => None,
+        };
+        // Producer stderr: chatter (and errors the tool itself reports
+        // better), drained only so a full pipe buffer cannot stall it.
+        if let Some(prod) = producer.as_mut() {
+            if let Some(err) = prod.take_stderr() {
+                scope.spawn(move || {
+                    essencoder_core::lineio::for_each_line(err, |_| {});
+                });
             }
-            let secs = began.elapsed().as_secs_f64().max(0.05);
-            (g.send)(WorkerEvent::EncodeProgress(
-                essencoder_core::progress::EncodeProgress {
-                    frames_done: done,
-                    frames_total: feed_total,
-                    fps: done as f64 / secs,
-                    kbps: 0.0,
-                    size_mb: 0.0,
-                    is_analysis: true,
-                    stage: essencoder_core::progress::ProgressStage::GrainTable,
-                },
-            ));
-        });
+        }
+        if let Some(out) = feed_stdout_unused.take() {
+            scope.spawn(move || {
+                essencoder_core::lineio::for_each_line(out, |_| {});
+            });
+        }
+        // SvtFgEssential writes its progress and the completion line to
+        // stderr; collect it for the verdict.
+        if let Some(err) = child.take_stderr() {
+            essencoder_core::lineio::for_each_line(err, |l| {
+                err_text.push_str(l);
+                err_text.push('\n');
+            });
+        }
+        let status = child.wait();
+        if let Some(counter) = counter {
+            match counter.join() {
+                Ok(Ok(p)) => pumped = p,
+                Ok(Err(err)) => feed_error = Some(err.to_string()),
+                Err(_) => feed_error = Some("the frame counter panicked".to_string()),
+            }
+        }
+        status
+    });
+    if use_pipe && !pumped.counted {
+        line(
+            "grain table: the y4m layout is unknown to the counter - the bar may not move"
+                .to_string(),
+        );
     }
-    let status = child.wait();
     if use_pipe && feed_total > 0 {
         // The counter is a live guess until the end: close the stage at
         // exactly 100% with the measured average speed.
@@ -721,9 +738,11 @@ fn grain_table_pass(g: &mut GrainPass) -> Option<PathBuf> {
     // Drop the producer handle explicitly (its process ends with the pipe).
     drop(producer);
 
-    let err_text = err_buf.lock().unwrap().clone();
     let ok = matches!(&status, Ok(s) if s.success()) && table.is_file();
     if !ok {
+        if let Some(err) = &feed_error {
+            line(format!("grain table feed error: {err}"));
+        }
         let why = err_text
             .lines()
             .rev()
@@ -1126,6 +1145,10 @@ impl EssenCoderApp {
         // two bodies share it evenly (each minus its own header line).
         let header_line = 24.0;
         let rest = ui.available_height();
+        // App log closed: the encoder output fills everything left. Open: the
+        // encoder output takes at most half and shrinks to its content, and
+        // the app log body (drawn last) gets the exact remaining height -
+        // the two areas always end at the window's bottom edge, never above.
         let encoder_log_h = if app_log_open {
             ((rest - header_line * 2.0) * 0.5).max(60.0)
         } else {
@@ -1136,7 +1159,7 @@ impl EssenCoderApp {
             .id_salt("encoder_log_area")
             .stick_to_bottom(true)
             .max_height(encoder_log_h)
-            .auto_shrink([false, false])
+            .auto_shrink([false, app_log_open])
             .show(ui, |ui| {
                 for line in &self.encode.encoder_log {
                     ui.monospace(egui::RichText::new(line).small());

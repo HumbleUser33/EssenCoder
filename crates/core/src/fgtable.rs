@@ -103,17 +103,7 @@ pub fn fg_diff_args(target_y4m: &Path, table_out: &Path) -> Vec<String> {
 /// `-strict -1` is not optional: the y4m muxer refuses a 10-bit source
 /// (`yuv420p10le`) without it and the conversion fails outright, measured
 /// with the bundled ffmpeg on a 4K HDR sample.
-///
-/// `stats` adds ffmpeg's own frame counter on stderr (`frame= 199 ...`),
-/// which is what drives the progress bar while the analysis runs: the
-/// counter belongs to the producer, `SvtFgEssential` prints nothing until
-/// its final summary.
-pub fn reference_y4m_args(
-    input: &Path,
-    out: &Path,
-    crop: Option<&str>,
-    stats: bool,
-) -> Vec<String> {
+pub fn reference_y4m_args(input: &Path, out: &Path, crop: Option<&str>) -> Vec<String> {
     let mut args = vec![
         "-hide_banner".to_string(),
         "-loglevel".to_string(),
@@ -125,15 +115,6 @@ pub fn reference_y4m_args(
     if let Some(crop) = crop {
         args.extend(["-vf".to_string(), format!("crop={crop}")]);
     }
-    if stats {
-        // Still printed at `-loglevel error`; 0.4 s keeps the bar smooth
-        // without spamming the encoder-output view.
-        args.extend([
-            "-stats".to_string(),
-            "-stats_period".to_string(),
-            "0.4".to_string(),
-        ]);
-    }
     args.extend([
         "-strict".to_string(),
         "-1".to_string(),
@@ -142,29 +123,6 @@ pub fn reference_y4m_args(
         out.display().to_string(),
     ]);
     args
-}
-
-/// The `frame=` counter of an ffmpeg stats line (`frame=  199 fps=0.9 ...`),
-/// space padding included. `None` for any other line.
-///
-/// ```
-/// use essencoder_core::fgtable::parse_ffmpeg_frame;
-/// assert_eq!(
-///     parse_ffmpeg_frame("frame=  199 fps=0.9 q=-0.0 size= 3577366KiB"),
-///     Some(199)
-/// );
-/// assert_eq!(parse_ffmpeg_frame("frame=1234"), Some(1234));
-/// assert_eq!(parse_ffmpeg_frame("frame="), None);
-/// ```
-pub fn parse_ffmpeg_frame(line: &str) -> Option<u64> {
-    let digits = line
-        .split("frame=")
-        .nth(1)?
-        .trim_start()
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect::<String>();
-    digits.parse().ok()
 }
 
 /// The encoder-side flag: `--fgs-table` alone enables synthesis from an
@@ -249,29 +207,13 @@ mod tests {
     }
 
     #[test]
-    fn y4m_reference_needs_strict_and_counts_on_demand() {
-        let file = reference_y4m_args(&p("in.mkv"), &p("out.y4m"), None, false).join(" ");
+    fn y4m_reference_always_uses_strict() {
+        let file = reference_y4m_args(&p("in.mkv"), &p("out.y4m"), None).join(" ");
         // Without `-strict -1` ffmpeg refuses yuv420p10le: measured on a 4K
         // HDR sample, the whole conversion failed with "Conversion failed!".
         assert!(file.contains("-strict -1"), "{file}");
-        assert!(!file.contains("-stats"), "{file}");
-        let pipe = reference_y4m_args(&p("in.mkv"), &p("-"), Some("1920:1080:0:0"), true).join(" ");
-        assert!(pipe.contains("-stats -stats_period 0.4"), "{pipe}");
+        let pipe = reference_y4m_args(&p("in.mkv"), &p("-"), Some("1920:1080:0:0")).join(" ");
         assert!(pipe.contains("-vf crop=1920:1080:0:0"), "{pipe}");
-    }
-
-    #[test]
-    fn parses_the_ffmpeg_frame_counter() {
-        // Captured from the bundled ffmpeg (`-stats -stats_period 0.4`).
-        assert_eq!(
-            parse_ffmpeg_frame("frame=  199 fps=0.9 q=-0.0 size= 3577366KiB time=N/A"),
-            Some(199)
-        );
-        assert_eq!(parse_ffmpeg_frame("frame=1507 fps= 31"), Some(1507));
-        assert_eq!(parse_ffmpeg_frame("frame= 0"), Some(0));
-        // No counter, or an unfinished one.
-        assert_eq!(parse_ffmpeg_frame("[yuv4mpegpipe] some error"), None);
-        assert_eq!(parse_ffmpeg_frame("frame="), None);
     }
 
     #[test]
