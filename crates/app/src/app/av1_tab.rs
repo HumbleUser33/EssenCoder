@@ -1,7 +1,7 @@
 //! AV1 page: codec-wide settings - speed, tune, container and rate control,
 //! plus an escape hatch for the encoder options the app does not expose.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use eframe::egui;
@@ -234,19 +234,35 @@ impl EssenCoderApp {
 
     /// Asks the installed encoder for its own `--full-help`, writes it under
     /// `data/` and opens it in Notepad. Generated rather than shipped as a
-    /// file so the text always matches the installed encoder build.
+    /// file so the text always matches the installed encoder build - and
+    /// always relative to the executable, which is what makes it portable.
+    /// Without an encoder, falls back to the reference text that ships in
+    /// `docs/` of the portable package.
     fn open_encoder_help(&mut self) {
-        let Some(encoder) = essencoder_tools::binary_path(
+        let encoder = essencoder_tools::binary_path(
             &self.manifest,
             &essencoder_tools::paths::tools_dir(),
             "svt-av1",
             "",
-        ) else {
-            self.av1.msg = Some((
-                "SvtAv1EncApp.exe not found - install the encoder on the Tools page first"
-                    .to_string(),
-                true,
-            ));
+        );
+        let Some(encoder) = encoder else {
+            match shipped_help() {
+                Some(path) => {
+                    let shown = path.display().to_string();
+                    self.av1.msg = match Command::new("notepad.exe").arg(&path).spawn() {
+                        Ok(_) => Some((format!("packaged help opened - {shown}"), false)),
+                        Err(why) => Some((format!("could not open Notepad: {why}"), true)),
+                    };
+                }
+                None => {
+                    self.av1.msg = Some((
+                        "SvtAv1EncApp.exe not found - install the encoder on the Tools page \
+                         to read its exact option list"
+                            .to_string(),
+                        true,
+                    ));
+                }
+            }
             return;
         };
         match essencoder_runner::run_capture(Command::new(&encoder).arg("--full-help")) {
@@ -280,5 +296,55 @@ impl EssenCoderApp {
                 self.push_log(format!("ERROR: {msg}"));
             }
         }
+    }
+}
+
+/// The packaged option list, in `docs/` next to the executable.
+fn shipped_help() -> Option<PathBuf> {
+    packaged_help_in(&essencoder_tools::paths::app_dir().join("docs"))
+}
+
+/// Newest `SvtAv1EncApp-full-help-*.txt` of a folder, `None` when absent.
+fn packaged_help_in(dir: &Path) -> Option<PathBuf> {
+    let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            name.starts_with("SvtAv1EncApp-full-help-") && name.ends_with(".txt")
+        })
+        .collect();
+    found.sort();
+    found.pop()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::packaged_help_in;
+
+    #[test]
+    fn packaged_help_is_the_newest_text_of_the_docs_folder() {
+        let dir = std::env::temp_dir().join(format!(
+            "essencoder-help-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(packaged_help_in(&dir.join("nope")), None);
+        std::fs::write(dir.join("SvtAv1EncApp-full-help-v4.3.0.txt"), "old").unwrap();
+        std::fs::write(dir.join("SvtAv1EncApp-full-help-v4.3.1-fast.txt"), "new").unwrap();
+        // Anything else in the folder is ignored.
+        std::fs::write(dir.join("film-grain-findings.md"), "notes").unwrap();
+        let got = packaged_help_in(&dir).unwrap();
+        assert!(
+            got.file_name().unwrap() == "SvtAv1EncApp-full-help-v4.3.1-fast.txt",
+            "{got:?}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -62,6 +62,16 @@ foreach ($f in @("LICENSE", "NOTICE.md")) {
     Copy-Item $src $appDir
 }
 
+# The AV1 screen normally regenerates the encoder option list from the
+# installed SvtAv1EncApp; this copy is the fallback for a folder where no
+# encoder has been installed yet.
+$helpDir = Join-Path $appDir "docs"
+New-Item -ItemType Directory -Force -Path $helpDir | Out-Null
+$helpTxt = Get-ChildItem (Join-Path $root "docs") -Filter "SvtAv1EncApp-full-help-*.txt" |
+    Sort-Object Name | Select-Object -Last 1
+if (-not $helpTxt) { throw "no docs\SvtAv1EncApp-full-help-*.txt to ship" }
+Copy-Item $helpTxt.FullName $helpDir
+
 @"
 EssenCoder v$version - portable AV1 encoder front end for SVT-AV1-Essential
 
@@ -71,6 +81,8 @@ EssenCoder v$version - portable AV1 encoder front end for SVT-AV1-Essential
   * All helper tools are bundled in tools\. The in-app Tools screen checks
     them and can download official updates (or fetch them yourself and drop
     them into tools\, see NOTICE.md for the sources).
+  * The AV1 screen opens the encoder's full option list: generated from the
+    installed encoder, or from docs\ when none is installed yet.
 
 Requires 64-bit Windows 10/11 on an x86-64 CPU.
 Third-party licenses: NOTICE.md.
