@@ -13,7 +13,8 @@ use std::time::Instant;
 use eframe::egui;
 use essencoder_core::crop::CropSettings;
 use essencoder_core::encode::{
-    build_encode_args, build_mux_args, Container, GrainMode, RateControl, SampleRange,
+    build_encode_args, build_mux_args, custom_args_problem, parse_custom_args, Container,
+    GrainMode, RateControl, SampleRange,
 };
 use essencoder_core::filters::{render_vpy, FilterOrder, FilterSettings};
 use essencoder_core::probe::VideoInfo;
@@ -122,6 +123,9 @@ pub struct EncodeState {
     pub total_hint: Option<u64>,
     pub done_msg: Option<(String, bool)>, // (text, is_error)
     pub encoder_log: Vec<String>,
+    /// The command line the worker actually started the final pass with
+    /// (shown in the "Command line" block; empty until an encode ran).
+    pub command_line: Option<String>,
     pub started_at: Option<Instant>,
     /// Cancel plumbing shared with the encode worker.
     pub cancel: Arc<AtomicBool>,
@@ -878,9 +882,10 @@ fn describe_filters(f: &FilterSettings, src: Option<(u32, u32)>) -> String {
 }
 
 impl EssenCoderApp {
-    /// Encode page: single encode actions, the queue, and a bottom strip
-    /// with the progress bar right above the command-line preview and the
-    /// encoder output.
+    /// Encode page: the encode actions, the queue, then a bottom strip with
+    /// the command line, the encoder output and the app log. The queue and
+    /// the two log areas split the window height, so a taller window shows
+    /// more log instead of empty space.
     pub(super) fn encode_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         // Deferred actions (executed after the widgets, no borrow conflicts).
         let mut want_encode = false;
@@ -949,9 +954,39 @@ impl EssenCoderApp {
         });
         ui.separator();
 
-        // ---- queue (scrolls; the bottom strip keeps its place) ---------------
-        let reserve = if running { 300.0 } else { 240.0 };
-        let queue_h = (ui.available_height() - reserve).max(140.0);
+        // ---- how the rest of the window is shared -----------------------------
+        // The queue gets a little under half of what is left, the log areas the
+        // rest, split half and half once the app log is expanded (its open
+        // state is read before drawing so both areas can be sized).
+        let app_log_id = ui.make_persistent_id("encode_app_log");
+        let app_log_open = egui::collapsing_header::CollapsingState::load_with_default_open(
+            ui.ctx(),
+            app_log_id,
+            false,
+        )
+        .is_open();
+        let mut fixed_rows = 48.0; // command line header + "Encoder output" label
+        if self.encode.running {
+            fixed_rows += 30.0; // progress bar (a queued job shows its own in its row)
+        }
+        if self.encode.done_msg.is_some() {
+            fixed_rows += 22.0;
+        }
+        if self.encode.last_log.is_some() {
+            fixed_rows += 22.0;
+        }
+        let available = (ui.available_height() - fixed_rows).max(280.0);
+        let logs_h = (available * 0.55).max(150.0);
+        let log_body = (logs_h - 24.0).max(70.0);
+        let encoder_log_h = if app_log_open {
+            log_body * 0.5
+        } else {
+            log_body
+        };
+        let app_log_h = log_body * 0.5;
+        let queue_h = (available - logs_h).max(120.0);
+
+        // ---- queue ----------------------------------------------------------
         egui::ScrollArea::vertical()
             .id_salt("queue_area")
             .max_height(queue_h)
@@ -960,9 +995,10 @@ impl EssenCoderApp {
                 self.queue_section(ui, ctx);
             });
 
-        // ---- progress ----------------------------------------------------------
-        ui.separator();
-        if running {
+        // ---- progress -------------------------------------------------------
+        // Only a one-off encode needs it here: a queued job carries its bar
+        // in its own row, and drawing both was a duplicate.
+        if self.encode.running {
             self.progress_ui(ui);
         }
         if let Some((msg, is_error)) = &self.encode.done_msg {
@@ -992,109 +1028,70 @@ impl EssenCoderApp {
             });
         }
 
-        // ---- command preview + encoder log -------------------------------------
-        if let (Some(source), false) = (&self.encode.source, running) {
-            let filters = self.encode.settings.filters.active();
-            let input = if filters {
-                "-".to_string()
-            } else {
-                source.display().to_string()
+        // ---- command line ---------------------------------------------------
+        // Available at any time, and while a run is going it shows what the
+        // worker actually started (the encoder log scrolls it away quickly).
+        let real = self.encode.command_line.clone();
+        if let Some(command) = real.clone().or_else(|| self.command_line_preview()) {
+            let title = match &real {
+                Some(_) if running => "Command line (this run)",
+                Some(_) => "Command line (last run)",
+                None => "Command line (what would run now)",
             };
-            let preview_color = if filters {
-                self.encode
-                    .info
-                    .as_ref()
-                    .map(essencoder_core::encode::color_meta)
-            } else {
-                None
-            };
-            let preview_hdr = if filters {
-                self.encode
-                    .info
-                    .as_ref()
-                    .map(essencoder_core::encode::hdr_meta)
-            } else {
-                None
-            };
-            let preview_final = Path::new(&self.encode.output);
-            let preview_out = if self.encode.settings.container == Container::Mkv {
-                mux_temp_path(preview_final)
-            } else {
-                preview_final.to_path_buf()
-            };
-            // Direct input shows the encoder-native crop; the piped
-            // path crops inside the .vpy (not visible in this command).
-            let preview_crop = if filters {
-                None
-            } else {
-                self.encode.info.as_ref().and_then(|i| {
-                    self.encode
-                        .settings
-                        .filters
-                        .crop
-                        .encoder_arg(i.width, i.height)
-                })
-            };
-            let mut preview = build_encode_args(
-                &self.encode.settings,
-                Path::new(&input),
-                &preview_out,
-                None,
-                preview_color.as_ref(),
-                preview_hdr.as_ref(),
-                // The dynamic layer (DV/HDR10+) is extracted at run
-                // time in the worker; shown in its log, not here.
-                None,
-                preview_crop.as_deref(),
-            )
-            .join(" ");
-            if self.encode.settings.container == Container::Mkv {
-                preview.push_str("\nffmpeg ");
-                preview.push_str(&build_mux_args(&preview_out, source, preview_final).join(" "));
-            }
-            let preview = if filters {
-                let vpy = vpy_path_for(Path::new(&self.encode.output));
-                format!(
-                    "vspipe -c y4m {} -  |  {preview}",
-                    vpy.file_name()
-                        .map(|s| s.to_string_lossy().to_string())
-                        .unwrap_or_default()
-                )
-            } else {
-                preview
-            };
-            ui.collapsing("Command line (advanced)", |ui| {
-                ui.monospace(egui::RichText::new(preview).small());
-                if filters {
-                    let (w, h) = self
-                        .encode
-                        .info
-                        .as_ref()
-                        .map(|i| (i.width, i.height))
-                        .unwrap_or((0, 0));
-                    let script = render_vpy(source, &self.encode.settings.filters, w, h);
-                    ui.label("VapourSynth script:");
-                    ui.monospace(egui::RichText::new(script).small());
+            ui.collapsing(title, |ui| {
+                ui.monospace(egui::RichText::new(command).small());
+                // Only the preview can promise the script matches: during a
+                // queued run the job may use a different filter chain.
+                if real.is_none() && self.encode.settings.filters.active() {
+                    if let Some(source) = &self.encode.source {
+                        let (w, h) = self
+                            .encode
+                            .info
+                            .as_ref()
+                            .map(|i| (i.width, i.height))
+                            .unwrap_or((0, 0));
+                        ui.label("VapourSynth script:");
+                        ui.monospace(
+                            egui::RichText::new(render_vpy(
+                                source,
+                                &self.encode.settings.filters,
+                                w,
+                                h,
+                            ))
+                            .small(),
+                        );
+                    }
                 }
             });
         }
 
+        // ---- logs -----------------------------------------------------------
         ui.strong("Encoder output");
         egui::ScrollArea::vertical()
             .id_salt("encoder_log_area")
             .stick_to_bottom(true)
-            .max_height(180.0)
+            .max_height(encoder_log_h)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for line in &self.encode.encoder_log {
                     ui.monospace(egui::RichText::new(line).small());
                 }
             });
-        ui.collapsing("App log", |ui| {
+        egui::collapsing_header::CollapsingState::load_with_default_open(
+            ui.ctx(),
+            app_log_id,
+            false,
+        )
+        .show_header(ui, |ui| {
+            ui.label("App log");
+            ui.weak(format!("({})", self.log.len()));
+        })
+        .body(|ui| {
             egui::ScrollArea::vertical()
                 .id_salt("app_log_scroll")
-                .max_height(120.0)
+                .max_height(app_log_h)
                 .stick_to_bottom(true)
+                .auto_shrink([false, false])
                 .show(ui, |ui| {
                     for line in &self.log {
                         ui.monospace(line);
@@ -1159,6 +1156,87 @@ impl EssenCoderApp {
         }
     }
 
+    /// The command line the current settings would produce, before starting
+    /// anything (encoder arguments, plus the mux step and the vspipe prefix
+    /// when they apply). `None` until a source and an output are set.
+    fn command_line_preview(&self) -> Option<String> {
+        if self.encode.running {
+            return None;
+        }
+        let source = self.encode.source.as_ref()?;
+        if self.encode.output.trim().is_empty() {
+            return None;
+        }
+        let filters = self.encode.settings.filters.active();
+        let input = if filters {
+            "-".to_string()
+        } else {
+            source.display().to_string()
+        };
+        // The color/HDR flags only matter for a piped input, and the crop is
+        // done by the encoder directly or inside the .vpy, never both.
+        let color = if filters {
+            self.encode
+                .info
+                .as_ref()
+                .map(essencoder_core::encode::color_meta)
+        } else {
+            None
+        };
+        let hdr = if filters {
+            self.encode
+                .info
+                .as_ref()
+                .map(essencoder_core::encode::hdr_meta)
+        } else {
+            None
+        };
+        let final_out = Path::new(&self.encode.output);
+        let encoder_out = if self.encode.settings.container == Container::Mkv {
+            mux_temp_path(final_out)
+        } else {
+            final_out.to_path_buf()
+        };
+        let crop = if filters {
+            None
+        } else {
+            self.encode.info.as_ref().and_then(|i| {
+                self.encode
+                    .settings
+                    .filters
+                    .crop
+                    .encoder_arg(i.width, i.height)
+            })
+        };
+        let mut preview = build_encode_args(
+            &self.encode.settings,
+            Path::new(&input),
+            &encoder_out,
+            None,
+            color.as_ref(),
+            hdr.as_ref(),
+            // The dynamic layer (DV/HDR10+) is extracted at run time in the
+            // worker; it shows in its log, not here.
+            None,
+            crop.as_deref(),
+        )
+        .join(" ");
+        if self.encode.settings.container == Container::Mkv {
+            preview.push_str("\nffmpeg ");
+            preview.push_str(&build_mux_args(&encoder_out, source, final_out).join(" "));
+        }
+        if filters {
+            let vpy = vpy_path_for(Path::new(&self.encode.output));
+            preview = format!(
+                "vspipe -c y4m {} -  |  {preview}",
+                vpy.file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default()
+            );
+        }
+        Some(preview)
+    }
+
     fn progress_ui(&self, ui: &mut egui::Ui) {
         let total = self
             .encode
@@ -1200,6 +1278,14 @@ impl EssenCoderApp {
         }
         if self.queue.running_id.is_some() {
             self.push_log("the queue is running an encode - use Cancel to stop it");
+            return;
+        }
+        // A custom option the app must own (input, output, progress) would
+        // silently change what runs: refuse instead of filtering it away here.
+        if let Some(problem) =
+            custom_args_problem(&parse_custom_args(&self.encode.settings.custom_args))
+        {
+            self.push_log(format!("ERROR: {problem}"));
             return;
         }
         let Some(source) = self.encode.source.clone() else {
@@ -1262,6 +1348,7 @@ impl EssenCoderApp {
         self.encode.done_msg = None;
         self.encode.started_at = Some(Instant::now());
         self.encode.encoder_log.clear();
+        self.encode.command_line = None;
         self.encode.cancel = Arc::new(AtomicBool::new(false));
         self.encode.pids = Arc::new(Mutex::new(Vec::new()));
 
@@ -1769,6 +1856,9 @@ pub(crate) fn spawn_worker(
             )));
         }
         send(WorkerEvent::EncodeLine(args.join(" ")));
+        // Also kept apart so the Encode page can show the exact command the
+        // run uses (the log area scrolls it away).
+        send(WorkerEvent::CommandLine(args.clone()));
 
         // Start vspipe first when the filter pipeline is active.
         let mut vspipe: Option<essencoder_runner::StreamedChild> = None;

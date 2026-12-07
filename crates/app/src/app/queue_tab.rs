@@ -88,41 +88,45 @@ impl EssenCoderApp {
         }
 
         ui.horizontal(|ui| {
-                            let can_add = self.encode.source.is_some()
-                                && !self.encode.output.trim().is_empty()
-                                && !something_running;
-                            ui.add_enabled_ui(can_add, |ui| {
-                                if ui
-                                    .button("Add current setup")
-                                    .on_hover_text("Snapshots the source (Video page), this output and every setting (Crop / Denoise / Resize / AV1 / Grain / Auto-Boost)")
-                                    .clicked()
-                                {
-                                    want_add = true;
-                                }
-                            });
-                        let has_queued = self.queue.jobs.iter().any(|j| j.state == JobState::Queued);
-                        ui.add_enabled_ui(has_queued && !something_running, |ui| {
-                            if ui.button("Start queue").clicked() {
-                                want_start = true;
-                            }
-                        });
-                        ui.add_enabled_ui(self.queue.running_id.is_some(), |ui| {
-                            if ui.button("Cancel current job").clicked() {
-                                want_cancel = true;
-                            }
-                        });
-                        ui.add_enabled_ui(!something_running, |ui| {
-                            if ui
-                                .add_enabled(self.queue.selected.is_some(), egui::Button::new("Remove selected"))
-                                .clicked()
-                            {
-                                want_remove = true;
-                            }
-                            if ui.button("Clear finished").clicked() {
-                                want_clear = true;
-                            }
-                        });
-                    });
+            let can_add = self.encode.source.is_some()
+                && !self.encode.output.trim().is_empty()
+                && !something_running;
+            ui.add_enabled_ui(can_add, |ui| {
+                if ui
+                    .add(egui::Button::new(
+                        egui::RichText::new("Add current job").strong(),
+                    ))
+                    .on_hover_text(
+                        "Snapshots the source (Video page), this output and every setting \
+                         (Crop / Denoise / Resize / AV1 / Grain / Auto-Boost)",
+                    )
+                    .clicked()
+                {
+                    want_add = true;
+                }
+            });
+            let has_queued = self.queue.jobs.iter().any(|j| j.state == JobState::Queued);
+            ui.add_enabled_ui(has_queued && !something_running, |ui| {
+                if ui.button("Start queue").clicked() {
+                    want_start = true;
+                }
+            });
+            ui.add_enabled_ui(self.queue.running_id.is_some(), |ui| {
+                if ui.button("Cancel current job").clicked() {
+                    want_cancel = true;
+                }
+            });
+            ui.add_enabled_ui(!something_running, |ui| {
+                ui.add_enabled_ui(self.queue.selected.is_some(), |ui| {
+                    if ui.button("Remove selected").clicked() {
+                        want_remove = true;
+                    }
+                });
+                if ui.button("Clear finished").clicked() {
+                    want_clear = true;
+                }
+            });
+        });
         if let Some(err) = self.queue.persist_error.take() {
             ui.colored_label(egui::Color32::from_rgb(230, 140, 90), err);
         }
@@ -131,18 +135,20 @@ impl EssenCoderApp {
         if self.queue.jobs.is_empty() {
             ui.weak(
                 "No jobs yet. Pick a file on the Video page, set the options on their own \
-                 pages, then click \"Add current setup\" above. Jobs run one after the other, \
+                 pages, then click \"Add current job\" above. Jobs run one after the other, \
                  and the list is saved between runs.",
             );
         }
         for job in &self.queue.jobs {
-            if ui
-                .selectable_label(self.queue.selected == Some(job.id), format!("#{}", job.id))
-                .clicked()
-            {
-                want_select = Some(job.id);
-            }
+            let selected = self.queue.selected == Some(job.id);
+            // One line per job: id, files, then the state on the same row.
             ui.horizontal(|ui| {
+                if ui
+                    .selectable_label(selected, format!("#{}", job.id))
+                    .clicked()
+                {
+                    want_select = Some(job.id);
+                }
                 ui.label(format!(
                     "{}  ->  {}",
                     job.source
@@ -191,13 +197,15 @@ impl EssenCoderApp {
                                 )
                             }
                         };
-                        ui.add(egui::ProgressBar::new(frac).text(text));
-                        // Show the latest encoder output so the
-                        // startup phase is not a black hole.
-                        if let Some(line) = self.encode.encoder_log.iter().last() {
-                            let short: String = line.chars().take(100).collect();
-                            ui.monospace(egui::RichText::new(short).weak());
-                        }
+                        // The bar is the last widget on the row and takes
+                        // exactly what is left: a wider bar (or the default
+                        // one) spills over the separator below.
+                        let bar_width = (ui.available_width() - 6.0).max(140.0);
+                        ui.add(
+                            egui::ProgressBar::new(frac)
+                                .desired_width(bar_width)
+                                .text(text),
+                        );
                     }
                     JobState::Done { size_bytes, secs } => {
                         ui.colored_label(
@@ -221,6 +229,17 @@ impl EssenCoderApp {
                     }
                 }
             });
+            // Running job: the newest encoder line, so the startup phase is
+            // not a black hole (its own line, never crowding the bar).
+            if matches!(job.state, JobState::Running) {
+                if let Some(line) = self.encode.encoder_log.iter().last() {
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(line).weak().small())
+                            .truncate()
+                            .selectable(false),
+                    );
+                }
+            }
             ui.separator();
         }
 
@@ -364,6 +383,7 @@ impl EssenCoderApp {
             self.encode.total_hint = None;
             self.encode.started_at = Some(std::time::Instant::now());
             self.encode.encoder_log.clear();
+            self.encode.command_line = None;
             self.push_log(format!("job #{id} started: {}", output.display()));
             self.persist_queue();
 

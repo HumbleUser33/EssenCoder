@@ -281,6 +281,12 @@ pub struct EncodeSettings {
     pub filters: FilterSettings,
     /// Auto-Boost-Essential quality consistency (Phase 4).
     pub boost: crate::boost::AutoBoostSettings,
+    /// Extra encoder options typed by the user on the AV1 page. They are
+    /// appended last: measured with the bundled v4.3.1-fast, when an option
+    /// appears twice the encoder keeps the *last* value (`--crf 20 --crf 45`
+    /// encodes at 45), so a custom flag overrides whatever the app set.
+    /// Quoted parts stay in one piece: `--film-grain "3 - 5"`.
+    pub custom_args: String,
 }
 
 /// `--skip` / `--frames` for a short test encode of part of the source.
@@ -591,6 +597,93 @@ pub fn zones_to_arg(zones: &[Zone]) -> Option<String> {
 /// carries no color metadata.
 /// `crop` is the `--crop` value (`W:H:X:Y`, see `crate::crop`): only for
 /// direct file input, the piped path crops inside the `.vpy` instead.
+/// Options the app must keep control of: (flag, why). Input, output, the
+/// progress reporting the progress bar parses, and the switches that would
+/// make the encoder print and exit instead of encoding.
+const BANNED_FLAGS: &[(&str, &str)] = &[
+    ("-i", "the source is chosen on the Video page"),
+    ("--input", "the source is chosen on the Video page"),
+    ("-b", "the output is chosen on the Encode page"),
+    ("--output", "the output is chosen on the Encode page"),
+    (
+        "-o",
+        "it dumps the raw reconstructed video next to the encode",
+    ),
+    (
+        "--recon",
+        "it dumps the raw reconstructed video next to the encode",
+    ),
+    ("--progress", "the progress bar reads the encoder's output"),
+    (
+        "--no-progress",
+        "the progress bar reads the encoder's output",
+    ),
+    ("--help", "the encoder would only print its help and exit"),
+    (
+        "--version",
+        "the encoder would only print its version and exit",
+    ),
+];
+
+/// Splits the free-text "custom options" field into encoder arguments:
+/// whitespace separated, double quotes keep one value together.
+pub fn parse_custom_args(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    for c in text.chars() {
+        match c {
+            '"' => in_quotes = !in_quotes,
+            c if c.is_whitespace() && !in_quotes => {
+                if !current.is_empty() {
+                    out.push(std::mem::take(&mut current));
+                }
+            }
+            c => current.push(c),
+        }
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out
+}
+
+/// Explains the first option the custom field must not contain, if any.
+pub fn custom_args_problem(args: &[String]) -> Option<String> {
+    for arg in args {
+        let name = arg.split('=').next().unwrap_or(arg);
+        if let Some((flag, why)) = BANNED_FLAGS.iter().find(|(f, _)| *f == name) {
+            return Some(format!("{flag} cannot be set here: {why}"));
+        }
+    }
+    None
+}
+
+/// The custom field as arguments to append, with anything the app owns
+/// dropped. A dropped flag also swallows its value, recognisable because a
+/// value never starts with `-` (which also means a boolean flag like
+/// `--no-progress` does not eat the flag coming after it).
+pub fn custom_args_filtered(text: &str) -> Vec<String> {
+    let parsed = parse_custom_args(text);
+    let mut out = Vec::new();
+    let mut skip_value = false;
+    for (i, arg) in parsed.iter().enumerate() {
+        if skip_value {
+            skip_value = false;
+            continue;
+        }
+        let name = arg.split('=').next().unwrap_or(arg);
+        if BANNED_FLAGS.iter().any(|(f, _)| *f == name) {
+            let has_value =
+                !arg.contains('=') && parsed.get(i + 1).is_some_and(|next| !next.starts_with('-'));
+            skip_value = has_value;
+            continue;
+        }
+        out.push(arg.clone());
+    }
+    out
+}
+
 // One flat list per optional flag keeps the builder dead simple to read
 // and test; a per-flag struct here would only add ceremony.
 #[allow(clippy::too_many_arguments)]
@@ -665,6 +758,10 @@ pub fn build_encode_args(
         }
         args.extend(["--frames".into(), frames.to_string()]);
     }
+    // Custom options last: the encoder keeps the last value it sees for a
+    // duplicated option (measured with the bundled v4.3.1-fast), so what the
+    // user typed wins over the defaults above without breaking anything else.
+    args.extend(custom_args_filtered(&settings.custom_args));
     args
 }
 
@@ -716,10 +813,118 @@ mod tests {
             max_bitrate: None,
             two_pass: false,
             zones: Vec::new(),
+            custom_args: String::new(),
             grain: GrainSettings::default(),
             filters: Default::default(),
             boost: Default::default(),
         }
+    }
+
+    #[test]
+    fn custom_args_are_appended_last_so_they_win() {
+        let mut s = settings();
+        s.custom_args = "--hierarchical-tier 2 --crf 24".to_string();
+        let args = build_encode_args(
+            &s,
+            std::path::Path::new("in.y4m"),
+            std::path::Path::new("out.webm"),
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(
+            args[args.len() - 4..],
+            ["--hierarchical-tier", "2", "--crf", "24"]
+        );
+        // The app's own CRF is still there, just earlier: the encoder keeps
+        // the last occurrence (verified against the bundled binary).
+        let crf_positions: Vec<usize> = args
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.as_str() == "--crf")
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(crf_positions.len(), 2);
+        assert_eq!(args[crf_positions[0] + 1], "32");
+        assert_eq!(args[crf_positions[1] + 1], "24");
+    }
+
+    #[test]
+    fn custom_args_quoted_value_stays_one_argument() {
+        assert_eq!(
+            parse_custom_args(r#"  --film-grain   "3 - 5"  --fgs-seed 7 "#),
+            vec!["--film-grain", "3 - 5", "--fgs-seed", "7"]
+        );
+        assert_eq!(parse_custom_args("   "), Vec::<String>::new());
+        assert_eq!(parse_custom_args(""), Vec::<String>::new());
+    }
+
+    #[test]
+    fn custom_args_cannot_take_over_the_app_plumbing() {
+        let mut s = settings();
+        s.custom_args = "-i other.mkv -b wrong.webm --no-progress --crf=27".to_string();
+        assert!(custom_args_problem(&parse_custom_args(&s.custom_args)).is_some());
+        let args = build_encode_args(
+            &s,
+            std::path::Path::new("in.y4m"),
+            std::path::Path::new("out.webm"),
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        // The app's own input/output survive untouched...
+        assert_eq!(args.iter().filter(|a| a.as_str() == "-i").count(), 1);
+        assert_eq!(args.iter().filter(|a| a.as_str() == "-b").count(), 1);
+        assert!(!args.iter().any(|a| a.contains("wrong.webm")));
+        assert!(!args.iter().any(|a| a == "--no-progress"));
+        // ...and the = form of an allowed flag still gets through.
+        assert!(args.iter().any(|a| a == "--crf=27"));
+    }
+
+    #[test]
+    fn filtering_drops_a_flag_with_its_value_but_not_the_next_flag() {
+        // "-i" owns a value, "--no-progress" does not: the flag after it
+        // must survive.
+        assert_eq!(
+            custom_args_filtered("-i other.mkv --mbr 5000"),
+            vec!["--mbr", "5000"]
+        );
+        assert_eq!(
+            custom_args_filtered("--no-progress --crf=27"),
+            vec!["--crf=27"]
+        );
+        assert_eq!(custom_args_filtered("-b"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn empty_custom_args_change_nothing() {
+        let base = build_encode_args(
+            &settings(),
+            std::path::Path::new("in.y4m"),
+            std::path::Path::new("out.webm"),
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        let mut s = settings();
+        s.custom_args = "  ".to_string();
+        let padded = build_encode_args(
+            &s,
+            std::path::Path::new("in.y4m"),
+            std::path::Path::new("out.webm"),
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(base, padded);
     }
 
     #[test]

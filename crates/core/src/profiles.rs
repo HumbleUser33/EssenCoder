@@ -131,6 +131,12 @@ pub fn summary(settings: &EncodeSettings) -> String {
     if settings.boost.enabled {
         parts.push(format!("boost {}", settings.boost.metric.as_str()));
     }
+    if !settings.custom_args.trim().is_empty() {
+        // Truncated: the point is to see that a profile carries options the
+        // sliders do not, not to read them all here.
+        let custom: String = settings.custom_args.trim().chars().take(40).collect();
+        parts.push(format!("custom {custom}"));
+    }
     parts.join(" - ")
 }
 
@@ -258,6 +264,20 @@ mod tests {
         assert_eq!(back.settings.crf, 22.5);
         assert_eq!(back.settings.grain.mode, GrainMode::Photon);
         assert!(back.settings.zones.is_empty());
+    }
+
+    #[test]
+    fn custom_args_survive_and_show_in_the_summary() {
+        let dir = TempDir::new("custom");
+        let mut s = sample();
+        s.custom_args = "  --hierarchical-tier 2  ".to_string();
+        save_profile(&dir.0, "Custom", &s).unwrap();
+        let back = load_profile(&dir.0, "Custom").unwrap();
+        // Raw text, spaces included.
+        assert_eq!(back.settings.custom_args, s.custom_args);
+        let line = summary(&s);
+        assert!(line.contains("custom --hierarchical-tier 2"), "{line}");
+        assert!(!summary(&sample()).contains("custom"), "{line}");
     }
 
     #[test]

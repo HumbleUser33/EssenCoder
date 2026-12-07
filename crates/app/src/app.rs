@@ -20,6 +20,7 @@ use essencoder_tools::discover::ToolStatus;
 use essencoder_tools::install::InstallReport;
 use essencoder_tools::update::UpdatePlan;
 
+use av1_tab::Av1State;
 pub use encode_tab::EncodeDoneReport;
 use encode_tab::EncodeState;
 pub(crate) use encode_tab::{spawn_worker, EncodeRun};
@@ -47,6 +48,8 @@ pub enum WorkerEvent {
     /// One decoded cropped preview frame.
     CropPreview(Result<essencoder_core::crop::CroppedFrame, String>),
     EncodeLine(String),
+    /// Exact command line of the final pass (for the "Command line" block).
+    CommandLine(Vec<String>),
     EncodeProgress(EncodeProgress),
     /// Frame-count fallback for the progress bar (piped input).
     EncodeTotalHint(u64),
@@ -115,6 +118,7 @@ pub struct EssenCoderApp {
     encode: EncodeState,
     queue: QueueState,
     profiles: ProfilesState,
+    av1: Av1State,
     rx: Receiver<WorkerEvent>,
     tx: Sender<WorkerEvent>,
 }
@@ -164,6 +168,7 @@ impl Default for EssenCoderApp {
             encode,
             queue,
             profiles: ProfilesState::default(),
+            av1: Av1State::default(),
             rx,
             tx,
         }
@@ -317,6 +322,9 @@ impl EssenCoderApp {
                 WorkerEvent::CropDetect(result) => self.handle_crop_detect(result),
                 WorkerEvent::CropPreview(result) => self.handle_crop_preview(result),
                 WorkerEvent::EncodeLine(line) => self.encode.push_line(line),
+                WorkerEvent::CommandLine(args) => {
+                    self.encode.command_line = Some(args.join(" "));
+                }
                 WorkerEvent::EncodeProgress(progress) => {
                     self.encode.progress = Some(progress);
                 }
