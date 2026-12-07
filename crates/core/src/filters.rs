@@ -330,6 +330,19 @@ impl FilterSettings {
             (r.width.max(2), r.height.max(2))
         }
     }
+
+    /// The frame size the GPU denoiser actually receives: the cropped
+    /// frame with `DenoiseFirst`, the resize target with `ResizeFirst`.
+    /// This drives FFT3dNeoCL's cost: its buffers and its time scale
+    /// with these pixels (measured 2026-12-07: 25.7 ms/frame at
+    /// 3840x1600 vs 2.8 ms at 1920x800, ~2.1 GiB of device buffers for
+    /// the 4K case - `docs/fft3d-performance.md`).
+    pub fn denoise_resolution(&self, src_width: u32, src_height: u32) -> (u32, u32) {
+        match self.order {
+            FilterOrder::DenoiseFirst => self.post_crop_size(src_width, src_height),
+            FilterOrder::ResizeFirst => self.output_size(src_width, src_height),
+        }
+    }
 }
 
 /// Formats floats the way the plugin manual writes them (1 -> 1.0).
@@ -786,6 +799,22 @@ mod tests {
             vpy.contains("core.vszip.SSIMULACRA2(clip[::3], rec[::3]).set_output()"),
             "{vpy}"
         );
+    }
+
+    #[test]
+    fn denoise_resolution_follows_the_order() {
+        // The VRAM/speed sizing needs the resolution the GPU denoiser
+        // receives: cropped frame first, resize target when resizing
+        // first.
+        let mut s = FilterSettings::default();
+        s.crop.top = 280;
+        s.crop.bottom = 280;
+        s.resize.enabled = true;
+        s.resize.width = 1920;
+        s.resize.keep_aspect = true;
+        assert_eq!(s.denoise_resolution(3840, 2160), (3840, 1600));
+        s.order = FilterOrder::ResizeFirst;
+        assert_eq!(s.denoise_resolution(3840, 2160), (1920, 800));
     }
 
     #[test]

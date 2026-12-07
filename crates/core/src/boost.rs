@@ -113,20 +113,55 @@ impl AutoBoostSettings {
 
     /// Effective number of scoring worker processes: `detected_cores`
     /// for auto (0), user values clamped to 1..`MAX_SCORING_JOBS`, and
-    /// always 1 for the GPU metric (VShip runs its own GPU streams) or
-    /// when a GPU filter is in the chain (`gpu_filter`, i.e. the FFT3D
-    /// denoiser): each worker would load its own ~1.6 GB of OpenCL
-    /// device buffers and they all fight for one GPU - measured to
-    /// exhaust VRAM and crash at 8 workers.
-    pub fn scoring_jobs_resolved(self, detected_cores: usize, gpu_filter: bool) -> usize {
-        if gpu_filter || self.metric == BoostMetric::Ssimulacra2Gpu {
+    /// always 1 for the GPU metric (VShip runs its own GPU streams).
+    /// A GPU denoiser in the chain is sized separately, by
+    /// [`AutoBoostSettings::gpu_denoise_scoring_jobs`].
+    pub fn scoring_jobs_resolved(self, detected_cores: usize) -> usize {
+        if self.metric == BoostMetric::Ssimulacra2Gpu {
             return 1;
         }
-        let wanted = match self.scoring_jobs {
+        self.wanted_scoring_jobs(detected_cores)
+    }
+
+    fn wanted_scoring_jobs(self, detected_cores: usize) -> usize {
+        match self.scoring_jobs {
             0 => detected_cores,
             n => n as usize,
+        }
+        .clamp(1, MAX_SCORING_JOBS)
+    }
+
+    /// Scoring workers when a GPU denoiser (FFT3D) is in the chain.
+    /// Measured 2026-12-07 (RTX 4080 SUPER, Riddick 4K->1080p,
+    /// `docs/fft3d-performance.md`): FFT3dNeoCL serializes frames
+    /// inside a process (one OpenCL queue, `num_streams` fixed at 1)
+    /// and waits on CPU<->GPU transfers, so one worker keeps the card
+    /// at ~14%. Separate vspipe processes own separate contexts and
+    /// overlap on the card (1/2/3/4 workers: 30/43/51/59 fps
+    /// aggregate) - but each loads ~2.1 GiB of device buffers at
+    /// 4K (measured 1269+323+323 MiB), so the count is capped by the
+    /// free VRAM instead of forced to 1. `vram_free_mib = None`
+    /// (unknown, or no DXGI) keeps the old safe single worker.
+    pub fn gpu_denoise_scoring_jobs(
+        self,
+        detected_cores: usize,
+        vram_free_mib: Option<u64>,
+        denoise_pixels: u64,
+    ) -> usize {
+        let wanted = self.wanted_scoring_jobs(detected_cores);
+        if self.metric == BoostMetric::Ssimulacra2Gpu {
+            return 1; // VShip itself owns the GPU streams.
+        }
+        let Some(free) = vram_free_mib.filter(|f| *f >= 1536) else {
+            return 1;
         };
-        wanted.clamp(1, MAX_SCORING_JOBS)
+        // Conservative VRAM cost per worker: 400 MiB per megapixel of
+        // the frames the denoiser receives (measured ~2.1 GiB at
+        // 6.1 MP with three planes, bt=5, plus per-process overhead),
+        // with 512 MiB of free VRAM kept in reserve for the desktop.
+        let per_worker_mib = (denoise_pixels / 1_000_000).max(2) * 400;
+        let by_vram = (free.saturating_sub(512) / per_worker_mib).max(1) as usize;
+        wanted.min(by_vram)
     }
 }
 
@@ -696,20 +731,20 @@ mod tests {
         // Old job files without the field stay on auto.
         let legacy: AutoBoostSettings = serde_json::from_str("{}").unwrap();
         assert_eq!(legacy.scoring_jobs, 0);
-        assert_eq!(auto.scoring_jobs_resolved(16, false), 8); // capped
-        assert_eq!(auto.scoring_jobs_resolved(3, false), 3);
-        assert_eq!(auto.scoring_jobs_resolved(0, false), 1); // never 0 workers
+        assert_eq!(auto.scoring_jobs_resolved(16), 8); // capped
+        assert_eq!(auto.scoring_jobs_resolved(3), 3);
+        assert_eq!(auto.scoring_jobs_resolved(0), 1); // never 0 workers
         let two = AutoBoostSettings {
             scoring_jobs: 2,
             ..Default::default()
         };
-        assert_eq!(two.scoring_jobs_resolved(16, false), 2);
+        assert_eq!(two.scoring_jobs_resolved(16), 2);
         assert_eq!(
             AutoBoostSettings {
                 scoring_jobs: 99,
                 ..Default::default()
             }
-            .scoring_jobs_resolved(16, false),
+            .scoring_jobs_resolved(16),
             MAX_SCORING_JOBS
         );
         // GPU metric: always one process, whatever the setting says.
@@ -718,10 +753,56 @@ mod tests {
             scoring_jobs: 8,
             ..Default::default()
         };
-        assert_eq!(gpu.scoring_jobs_resolved(16, false), 1);
-        // FFT3D (GPU denoiser) in the chain: also one process for CPU metrics.
-        assert_eq!(auto.scoring_jobs_resolved(16, true), 1);
-        assert_eq!(two.scoring_jobs_resolved(16, true), 1);
+        assert_eq!(gpu.scoring_jobs_resolved(16), 1);
+    }
+
+    #[test]
+    fn gpu_denoise_jobs_scale_with_free_vram() {
+        let auto = AutoBoostSettings::default();
+        // 4K denoised frames (3840x1600 = 6.14 MP): 400 MiB/MP -> ~2.6 GiB
+        // per worker. A 16 GB card with ~11.5 GiB free therefore fits 4,
+        // exactly the measured throughput sweet spot.
+        assert_eq!(
+            auto.gpu_denoise_scoring_jobs(16, Some(11_776), 3840 * 1600),
+            4
+        );
+        // Unknown VRAM or a nearly-full card: the old crash-proof single worker.
+        assert_eq!(auto.gpu_denoise_scoring_jobs(16, None, 3840 * 1600), 1);
+        assert_eq!(
+            auto.gpu_denoise_scoring_jobs(16, Some(1_200), 3840 * 1600),
+            1
+        );
+        // Small denoiser frames (1080p): cheap workers, capped by MAX.
+        assert_eq!(
+            auto.gpu_denoise_scoring_jobs(16, Some(11_776), 1920 * 1080),
+            MAX_SCORING_JOBS
+        );
+        // A user-set count is a request, never more than VRAM fits.
+        let many = AutoBoostSettings {
+            scoring_jobs: 8,
+            ..Default::default()
+        };
+        assert_eq!(
+            many.gpu_denoise_scoring_jobs(16, Some(6_000), 3840 * 1600),
+            2
+        );
+        let one = AutoBoostSettings {
+            scoring_jobs: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            one.gpu_denoise_scoring_jobs(16, Some(11_776), 3840 * 1600),
+            1
+        );
+        // The GPU metric still wins: one process whatever the VRAM.
+        let both = AutoBoostSettings {
+            metric: BoostMetric::Ssimulacra2Gpu,
+            ..Default::default()
+        };
+        assert_eq!(
+            both.gpu_denoise_scoring_jobs(16, Some(24_000), 1920 * 1080),
+            1
+        );
     }
 
     #[test]

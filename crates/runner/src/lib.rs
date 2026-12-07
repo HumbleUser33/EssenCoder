@@ -264,6 +264,68 @@ pub fn installed_ram_mib() -> Option<u64> {
     }
 }
 
+/// Free dedicated VRAM on the largest adapter, as DXGI sees it (local
+/// memory budget minus current usage). Used to size the Auto-Boost
+/// scoring workers when FFT3D occupies the GPU: the plugin serializes
+/// frames per process, so several vspipe workers pay off, but each one
+/// costs gigabytes of VRAM (see `docs/fft3d-performance.md`). `None`
+/// when DXGI is unavailable, has no adapter with dedicated memory, or
+/// predates `IDXGIAdapter3` - callers then keep their safest fallback.
+pub fn dedicated_gpu_free_mib() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Dxgi::{
+            CreateDXGIFactory2, IDXGIAdapter3, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
+            DXGI_CREATE_FACTORY_FLAGS, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+            DXGI_QUERY_VIDEO_MEMORY_INFO,
+        };
+        // SAFETY: plain COM factory creation, no arguments to get wrong.
+        let factory: IDXGIFactory1 =
+            unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }.ok()?;
+        let mut best: Option<(u64, u64)> = None;
+        for i in 0.. {
+            // EnumAdapters1 errors past the last adapter.
+            let Ok(adapter) = (unsafe { factory.EnumAdapters1(i) }) else {
+                break;
+            };
+            let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+                continue;
+            };
+            if desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+                continue;
+            }
+            // The FFT3D plugin picks the biggest OpenCL device; match it.
+            if desc.DedicatedVideoMemory < 512 * 1024 * 1024 {
+                continue;
+            }
+            let Ok(adapter3) = adapter.cast::<IDXGIAdapter3>() else {
+                continue; // pre-Windows 10: no budget info
+            };
+            let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            let q = unsafe {
+                adapter3.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info)
+            };
+            if q.is_err() || info.Budget == 0 {
+                continue;
+            }
+            let free = info.Budget.saturating_sub(info.CurrentUsage) / (1024 * 1024);
+            // Track the largest dedicated adapter (what OpenCL picks),
+            // not the emptiest one: a free small GPU must not mask a
+            // busy discrete card.
+            let dedicated = (desc.DedicatedVideoMemory / (1024 * 1024)) as u64;
+            if best.is_none_or(|(_, d)| dedicated > d) {
+                best = Some((free, dedicated));
+            }
+        }
+        best.map(|(free, _)| free)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -275,6 +337,18 @@ mod tests {
         if cfg!(windows) {
             let mib = installed_ram_mib().expect("Win32 probe returned None on Windows");
             assert!(mib >= 512, "implausible RAM: {mib} MiB");
+        }
+    }
+
+    #[test]
+    fn gpu_free_vram_probe_is_sane() {
+        // None is acceptable (no DXGI / no dedicated GPU), a number must
+        // be plausible and never exceed the physical VRAM of a desktop.
+        if let Some(free) = dedicated_gpu_free_mib() {
+            assert!(
+                (128..200 * 1024).contains(&free),
+                "implausible free VRAM: {free} MiB"
+            );
         }
     }
 

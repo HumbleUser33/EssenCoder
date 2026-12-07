@@ -625,13 +625,28 @@ pub fn run_stages(ctx: &BoostContext) -> Result<Vec<Zone>, String> {
             .map(|n| n.get())
             .unwrap_or(1);
         let ram_mib = essencoder_runner::installed_ram_mib().unwrap_or(16 * 1024);
-        // FFT3D denoise runs on the GPU (OpenCL): each vspipe would load
-        // its own ~1.6 GB of device buffers and they all fight for one
-        // card, so scoring falls back to a single worker (crash-proof,
-        // measured with 8 workers exhausting VRAM).
+        // FFT3D denoise runs on the GPU and serializes frames per
+        // process, so several workers pay off (separate OpenCL contexts
+        // overlap on the idle card) - but each one loads gigabytes of
+        // device buffers, so the count is capped by the measured free
+        // VRAM instead of forced to 1 (2026-12-07, the measurements
+        // are in docs/fft3d-performance.md).
         let gpu_filter = ctx.settings.filters.denoise.enabled;
         let gpu_metric = boost.metric == BoostMetric::Ssimulacra2Gpu;
-        let jobs = boost.scoring_jobs_resolved(cores, gpu_filter);
+        let vram_free_mib = if gpu_filter && !gpu_metric {
+            essencoder_runner::dedicated_gpu_free_mib()
+        } else {
+            None
+        };
+        let jobs = if gpu_filter {
+            let (dw, dh) = ctx
+                .settings
+                .filters
+                .denoise_resolution(ctx.dims.0, ctx.dims.1);
+            boost.gpu_denoise_scoring_jobs(cores, vram_free_mib, dw as u64 * dh as u64)
+        } else {
+            boost.scoring_jobs_resolved(cores)
+        };
         let budget = scoring_worker_budget(cores, jobs, ram_mib);
         let threads = budget.threads;
         let cache_mib = budget.cache_mib;
@@ -654,7 +669,14 @@ pub fn run_stages(ctx: &BoostContext) -> Result<Vec<Zone>, String> {
         let worker_words = if gpu_metric {
             " (GPU streams)".to_string()
         } else if gpu_filter {
-            format!(", {jobs} worker, {threads} threads (GPU denoiser)")
+            let vram = match vram_free_mib {
+                Some(v) => format!("VRAM {v} MiB free"),
+                None => "VRAM unknown".to_string(),
+            };
+            format!(
+                ", {jobs} worker{}, {threads} threads (GPU denoiser, {vram})",
+                if jobs == 1 { "" } else { "s" }
+            )
         } else if jobs > 1 {
             format!(", {jobs} parallel workers, {threads} threads each")
         } else {

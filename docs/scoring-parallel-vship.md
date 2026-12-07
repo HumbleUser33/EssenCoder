@@ -37,15 +37,18 @@ wheel, vs-zip wheel, ffmpeg BtbN) and VShip 5.1.2.
   **not** exist (AttributeError - verified), only `core.num_threads`.
   Installed RAM is read with `GetPhysicallyInstalledSystemMemory`
   (`runner::installed_ram_mib`).
-- **GPU filters force a single worker.** The metrics `.vpy` runs the same
-  filter chain as the encode, so FFT3D (OpenCL) is in it too. Each vspipe
-  would load its own ~1.6 GB of OpenCL device buffers and all of them
-  contend for one GPU; 8 workers exhaust VRAM and crash (measured). With
-  `filters.denoise` enabled the worker count therefore falls to 1 for
-  every metric (`scoring_jobs_resolved`'s `gpu_filter` argument), and the
-  log says so. This also explains GPU load during the grain-table
-  pre-analysis when FFT3D is on: that pass reads the filtered frames, so
-  FFT3D runs there too (SvtFgEssential itself is CPU-only).
+- **GPU filters and worker count.** A GPU metric (VShip) always scores
+  in a single process. A GPU denoiser (FFT3D) no longer does: its frames
+  are serialized per process while the card idles, so several workers
+  pay off - the count comes from free VRAM (measured ~2.1 GiB of OpenCL
+  buffers per process at 4K). Numbers and reasoning:
+  `docs/fft3d-performance.md`. The metrics `.vpy` runs the same
+  filter chain as the encode, so FFT3D (OpenCL) is in it too: each
+  vspipe loads its own device buffers (~1.9 GiB at 4K with three
+  planes), and over-filling VRAM is what crashed 8 workers back then -
+  hence the free-VRAM cap rather than the old hard 1. The grain-table
+  pre-analysis never runs the denoiser at all (`filters::render_grain_vpy`,
+  see `docs/film-grain-findings.md` item 10).
 - The GPU metric always runs a single process (VShip parallelises on the
   GPU itself).
 

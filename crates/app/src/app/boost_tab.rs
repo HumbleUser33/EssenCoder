@@ -27,13 +27,13 @@ fn available_cores() -> usize {
 }
 
 /// Label for the scoring-workers combo: shows what "auto" means right
-/// now, and what the GPU metric or the GPU denoiser force.
+/// now, and what the GPU metric forces or the GPU denoiser caps.
 fn scoring_jobs_label(jobs: u32, cores: usize, gpu_metric: bool, gpu_denoise: bool) -> String {
     if gpu_metric {
         return "1 (the GPU does the work)".to_string();
     }
     if gpu_denoise {
-        return "1 (FFT3D denoise uses the GPU)".to_string();
+        return "auto (FFT3D: capped by free VRAM)".to_string();
     }
     match jobs {
         0 => format!(
@@ -139,8 +139,10 @@ impl EssenCoderApp {
                                      unaffected. Each worker re-decodes the source, so they\n\
                                      share the cores and their memory budget is split; the cap\n\
                                      is 8 because past that decoding and RAM stop paying off.\n\
-                                     Forced to 1 for the GPU metric, and when FFT3D denoise is\n\
-                                     on (that filter already runs on the graphics card).",
+                                     Forced to 1 for the GPU metric. With FFT3D denoise on, the\n\
+                                     workers are sized by free VRAM (each loads ~2 GB of\n\
+                                     OpenCL buffers at 4K) - several still pay off, because\n\
+                                     FFT3D keeps the card mostly idle.",
                                 );
                             let gpu_metric =
                                 self.encode.settings.boost.metric == BoostMetric::Ssimulacra2Gpu;

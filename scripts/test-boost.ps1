@@ -228,24 +228,30 @@ if (Test-Path $libvship) {
 Log ""
 
 # ---------------------------------------------------------------------------
-# 7. GPU denoiser forces a single scoring worker (FFT3D runs on the GPU:
-#    several workers would each load their own OpenCL buffers and fight).
+# 7. GPU denoiser sizes the scoring workers by free VRAM (FFT3D serializes
+#    frames per process and keeps the card mostly idle, so several workers
+#    pay off - but each loads ~2 GB of OpenCL buffers at 4K).
 #    Skipped when fft3dneocl.dll is not installed.
 # ---------------------------------------------------------------------------
-Log "## 7. GPU denoiser forces 1 worker"
+Log "## 7. GPU denoiser workers sized by VRAM"
 $fft3d = Join-Path $root 'target\debug\tools\vapoursynth\lib\site-packages\vapoursynth\plugins\fft3dneocl.dll'
 if (Test-Path $fft3d) {
     $outGpuDen = Join-Path $work 'gpuden.webm'
     $jobGpuDenFile = Join-Path $work 'gpuden.job.json'
-    # Ask for 4 workers + CPU metric, but enable FFT3D: the count must fall to 1.
+    # Ask for 4 workers + CPU metric with FFT3D on: the count must stay
+    # within the request AND the VRAM cap, and the run must not crash.
     [IO.File]::WriteAllText($jobGpuDenFile, (New-BoostJob 994 $outGpuDen $true 'Xpsnr' 4 $true), $utf8NoBom)
     cmd /c "`"$exe`" --headless `"$jobGpuDenFile`"" 1> (Join-Path $work 'run6.out.txt') 2> (Join-Path $work 'run6.err.txt')
     $code6 = $LASTEXITCODE
     $encText6 = ((Get-Content (Join-Path $work 'run6.out.txt') -ErrorAction SilentlyContinue) -join "`n")
     Check ($code6 -eq 0 -and $encText6 -match 'FINAL ok=true') 'GPU-denoise job ok' "exit=$code6"
-    Check ($encText6 -match '\(GPU denoiser\)') 'log reports the GPU-denoiser clamp'
-    Check ($encText6 -match '1 worker, \d+ threads \(GPU denoiser\)') 'forced to a single worker'
-    Check ($encText6 -notmatch '4 parallel workers') 'no multi-worker split with FFT3D'
+    Check ($encText6 -match '\(GPU denoiser, VRAM') 'log reports the VRAM-based sizing'
+    $mJobs = [regex]::Match($encText6, '(\d+) workers?, \d+ threads \(GPU denoiser')
+    $nJobs = if ($mJobs.Success) { [int]$mJobs.Groups[1].Value } else { 0 }
+    Check ($nJobs -ge 1 -and $nJobs -le 4) 'worker count within the request and VRAM' "workers=$nJobs"
+    if ($nJobs -gt 1) {
+        Check ($encText6 -match 'vspipe#\d+: Output') 'multiple vspipe workers ran'
+    }
     Check ($encText6 -match 'VapourSynth budget \d+ threads, \d+ MiB cache') 'per-worker budget logged'
     Check ($encText6 -match '--zones [\d]+,[\d]+,') 'GPU-denoise run produced zones'
 } else {
