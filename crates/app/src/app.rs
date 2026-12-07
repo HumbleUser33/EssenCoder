@@ -154,7 +154,10 @@ impl Default for EssenCoderApp {
                 }
             }
         }
-        Self {
+        #[cfg(not(test))]
+        rotate_app_log();
+        #[cfg_attr(test, allow(unused_mut))]
+        let mut app = Self {
             manifest,
             manifest_error,
             statuses,
@@ -171,14 +174,52 @@ impl Default for EssenCoderApp {
             av1: Av1State::default(),
             rx,
             tx,
-        }
+        };
+        #[cfg(not(test))]
+        app.push_log(format!(
+            "EssenCoder {} session started",
+            env!("CARGO_PKG_VERSION")
+        ));
+        app
+    }
+}
+
+/// The app-level log persists in `data/logs/app.log` (the in-UI log holds
+/// only 200 lines and dies with the window). One generation is kept: the
+/// previous session moves to `app-previous.log`.
+#[cfg(not(test))]
+fn rotate_app_log() {
+    let path = essencoder_tools::paths::data_dir()
+        .join("logs")
+        .join("app.log");
+    if path.is_file() {
+        let _ = std::fs::rename(&path, path.with_file_name("app-previous.log"));
+    }
+}
+
+/// Append one app-log line to `data/logs/app.log`. Never fatal: a failed
+/// write just means the line is only in the UI (same policy as JobLog).
+fn persist_app_log(line: &str) {
+    use std::io::Write;
+    let dir = essencoder_tools::paths::data_dir().join("logs");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("app.log"))
+    {
+        let _ = writeln!(f, "{line}");
     }
 }
 
 impl EssenCoderApp {
     fn push_log(&mut self, line: impl Into<String>) {
         let stamp = essencoder_tools::install::now_utc_ish();
-        self.log.push(format!("[{stamp}] {}", line.into()));
+        let line = format!("[{stamp}] {}", line.into());
+        persist_app_log(&line);
+        self.log.push(line);
         let overflow = self.log.len().saturating_sub(200);
         if overflow > 0 {
             self.log.drain(..overflow);

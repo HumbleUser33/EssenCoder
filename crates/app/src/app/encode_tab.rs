@@ -382,10 +382,15 @@ struct GrainPass<'a> {
     svt_fg: &'a Path,
     svt_scd: Option<&'a Path>,
     ffmpeg: Option<&'a Path>,
-    /// (vspipe, .vpy) when the filter pipeline is active: the analysed
-    /// frames must be the encoded ones, so the analysis reads the same
-    /// y4m stream.
+    /// (vspipe, encode .vpy) when the filter pipeline is active. Auto
+    /// mode does NOT read this script - it analyses a dedicated
+    /// geometry-only one (see `render_grain_vpy`: grain must be measured
+    /// before the denoiser). Diff mode runs it: its `--target` must be
+    /// the denoised copy the encoder will see.
     pipeline: Option<(&'a Path, &'a Path)>,
+    /// The encode's filter settings: used to render the analysis-only
+    /// `.vpy` (crop + resize, never the denoiser).
+    filters: &'a FilterSettings,
     /// Encoder `--crop` value (`W:H:X:Y`) when a crop is active: ffmpeg
     /// applies it to the analysis stream, so the grain model matches the
     /// coded resolution (grain amplitude scales with resolution).
@@ -437,6 +442,10 @@ fn grain_table_pass(g: &mut GrainPass) -> Option<PathBuf> {
                 let cfg = dyn_meta_temp_path(g.encode_out, "grain-scenes-temp.cfg");
                 g.dyn_temps.push(cfg.clone());
                 line("grain table: detecting scene cuts (SvtScdEssential)...".to_string());
+                line(format!(
+                    "grain feed: SvtScdEssential {}",
+                    fgt::scd_args(g.source, &cfg).join(" ")
+                ));
                 let r = essencoder_runner::run_capture(
                     std::process::Command::new(scd).args(fgt::scd_args(g.source, &cfg)),
                 );
@@ -498,20 +507,39 @@ fn grain_table_pass(g: &mut GrainPass) -> Option<PathBuf> {
                 return None;
             }
         }
-        let Some(ffmpeg) = g.ffmpeg else {
-            line("grain table (difference): ffmpeg is needed to convert the denoised video - encoding without the table".to_string());
-            return None;
-        };
         let out = dyn_meta_temp_path(g.encode_out, "grain-dn-temp.y4m");
         g.dyn_temps.push(out.clone());
-        line(
-            "grain table (difference): converting the denoised video to a raw stream..."
-                .to_string(),
-        );
-        let r = essencoder_runner::run_capture(
-            std::process::Command::new(ffmpeg)
-                .args(fgt::reference_y4m_args(g.source, &out, g.crop_vf)),
-        );
+        // The denoised copy only exists as the filtered stream while the
+        // pipeline is active; with plain settings ffmpeg converts it.
+        let r = match g.pipeline {
+            Some((vspipe, vpy)) => {
+                line(
+                    "grain table (difference): writing the filtered copy (vspipe) to a raw stream..."
+                        .to_string(),
+                );
+                let mut c = std::process::Command::new(vspipe);
+                c.args(["-c", "y4m"]).arg(vpy).arg(&out);
+                let mut path_env = OsString::from(vapoursynth_root());
+                path_env.push(";");
+                path_env.push(std::env::var_os("PATH").unwrap_or_default());
+                c.env("PATH", path_env);
+                essencoder_runner::run_capture(&mut c)
+            }
+            None => {
+                let Some(ffmpeg) = g.ffmpeg else {
+                    line("grain table (difference): ffmpeg is needed to convert the denoised video - encoding without the table".to_string());
+                    return None;
+                };
+                line(
+                    "grain table (difference): converting the denoised video to a raw stream..."
+                        .to_string(),
+                );
+                essencoder_runner::run_capture(
+                    std::process::Command::new(ffmpeg)
+                        .args(fgt::reference_y4m_args(g.source, &out, g.crop_vf)),
+                )
+            }
+        };
         match &r {
             Ok(o) if o.status.success() && out.is_file() => {}
             Ok(o) => {
@@ -572,29 +600,55 @@ fn grain_table_pass(g: &mut GrainPass) -> Option<PathBuf> {
 
     // Producer of the stdin y4m stream. Diff mode: the grainy original
     // (`--source -`; SvtFgEssential allows only one pipe reader, and the
-    // denoised side already went to a file). Auto + filters: the exact
-    // frames the encoder will see, straight from the pipeline.
+    // denoised side already went to a file). Auto + filters: the frames
+    // at coded resolution, straight from a geometry-only pipeline.
     let mut producer: Option<essencoder_runner::StreamedChild> = None;
     let mut feed_stdout: Option<std::process::ChildStdout> = None;
     if use_pipe {
         let spawned = match (&grainy, g.pipeline) {
-            (None, Some((vspipe, vpy))) => {
+            (None, Some((vspipe, _))) => {
+                // Analysis-only chain: crop/resize, but never the
+                // denoiser - the grain has to be measured before it is
+                // removed (and the GPU detour costs ~4x the time,
+                // measured 31.6 vs 124 fps at 1080p, 2026-12-07).
+                let vpy = dyn_meta_temp_path(g.encode_out, "grain-analysis-temp.vpy");
+                g.dyn_temps.push(vpy.clone());
+                let script = essencoder_core::filters::render_grain_vpy(
+                    g.source, g.filters, g.dims.0, g.dims.1,
+                );
+                if let Err(err) = std::fs::write(&vpy, &script) {
+                    line(format!(
+                        "grain table: could not write the analysis script ({err}) - encoding without the table"
+                    ));
+                    return None;
+                }
                 let mut c = std::process::Command::new(vspipe);
-                c.args(["-c", "y4m"]).arg(vpy).arg("-");
+                c.args(["-c", "y4m"]).arg(&vpy).arg("-");
                 let mut path_env = OsString::from(vapoursynth_root());
                 path_env.push(";");
                 path_env.push(std::env::var_os("PATH").unwrap_or_default());
                 c.env("PATH", path_env);
+                line(format!(
+                    "grain feed: vspipe -c y4m {} -{}",
+                    vpy.display(),
+                    if g.filters.denoise.enabled {
+                        "  (the denoiser is excluded on purpose: grain is measured before it)"
+                    } else {
+                        ""
+                    }
+                ));
                 essencoder_runner::StreamedChild::spawn(&mut c)
             }
             _ => match g.ffmpeg {
                 Some(ffmpeg) => {
-                    let mut c = std::process::Command::new(ffmpeg);
-                    c.args(fgt::reference_y4m_args(
+                    let args = fgt::reference_y4m_args(
                         grainy.as_deref().unwrap_or(g.source),
                         Path::new("-"),
                         g.crop_vf,
-                    ));
+                    );
+                    line(format!("grain feed: ffmpeg {}", args.join(" ")));
+                    let mut c = std::process::Command::new(ffmpeg);
+                    c.args(&args);
                     essencoder_runner::StreamedChild::spawn(&mut c)
                 }
                 None => {
@@ -763,8 +817,17 @@ fn grain_table_pass(g: &mut GrainPass) -> Option<PathBuf> {
             None
         }
         Some((frames, produced)) => {
+            // The pipe saw every frame: the elapsed time of the stage is
+            // real throughput data - keep it in the log (it is what made
+            // a wrong analysis chain visible at all).
+            let speed = if use_pipe && feed_total > 0 {
+                let secs = began.elapsed().as_secs_f64().max(0.05);
+                format!(" ({secs:.1} s, {:.1} fps)", feed_total as f64 / secs)
+            } else {
+                String::new()
+            };
             line(format!(
-                "grain table ready: {produced}/{frames} frames carry grain parameters"
+                "grain table ready: {produced}/{frames} frames carry grain parameters{speed}"
             ));
             Some(table)
         }
@@ -1892,6 +1955,7 @@ pub(crate) fn spawn_worker(
                         svt_scd: svt_scd.as_deref(),
                         ffmpeg: ffmpeg.as_deref(),
                         pipeline: pipeline.as_ref().map(|(e, v)| (e.as_path(), v.as_path())),
+                        filters: &settings.filters,
                         crop_vf: crop_arg.as_deref(),
                         source: &source,
                         grain: &settings.grain,

@@ -104,13 +104,14 @@ Key facts the implementation relies on:
    disk guard (`DIFF_REFERENCE_MAX_BYTES`).
 3. Grain amplitude **scales with the coded resolution** (maintainer,
    discussion #43): a 4K table on a 1080p encode is too strong. The app
-   therefore analyses exactly the frames the encoder will see: the
-   VapourSynth pipeline when filters are on, and an ffmpeg `crop=` stream
-   when only a crop is active.
+   therefore analyses at the coded resolution: geometry (crop/resize) is
+   applied, **the denoiser never is** (see 10), and an ffmpeg `crop=`
+   stream is used when only a crop is active.
 4. Feeding a table on top of an encode that already keeps the original
    grain stacks grain ("could look ugly", discussion #43). Table mode is
-   thus most useful on denoised encodes; the Auto mode re-estimates from
-   whatever is piped, so filtered sources are analysed post-filter.
+   thus most useful on denoised encodes: the analysis measures the
+   ORIGINAL grain (before the denoiser removes it) so the table re-adds
+   what the film had.
 5. `--photon-noise` overrides `--fgs-table` (encoder warning) - the modes
    stay mutually exclusive in the UI.
 6. Analysis verdict parsing: the tool's line "Processed N frame(s) in
@@ -137,6 +138,22 @@ Key facts the implementation relies on:
     table is **byte-identical** (48762 bytes both ways at 120 frames,
     `--seed -1`), so counting is free. The FFMS2 file read only remains
     when ffmpeg is missing.
+10. **The denoiser is excluded from the analysis (2026-12-07).** Auto +
+    filters used to feed the *encode* `.vpy`, so FFT3D (OpenCL) ran during
+    the grain pre-analysis: it capped the stage at the FFT3D throughput
+    (measured 31.2 fps on Riddick 1080p vs 124 fps for the same chain
+    without FFT3D; `--filter-time`: FFT3D = 81% of the time, mode
+    "parreq", GPU barely 25% used, `max_cache_size` 2048 changed
+    nothing - plugin-side limits). That is also wrong in principle: FFT3D
+    removes grain, so the analysis was estimating the denoiser's leftovers
+    instead of the film grain to re-synthesize. Auto now feeds a
+    dedicated `.vpy` (`filters::render_grain_vpy`: crop + resize, never
+    the denoiser). Diff mode: the `--target` "denoised copy" only exists
+    as the filtered stream when filters are on, so it is now written from
+    the pipeline's `.vpy` (before, ffmpeg converted the *un-denoised*
+    source - a wrong target). Both feed commands and the analysis fps are
+    logged (`grain feed: ...`, `grain table ready: ... (s, fps)`), and
+    the app-level log persists to `data/logs/app.log`.
 
 App behavior: `GrainMode::Table` runs SCD + FG before the final pass,
 passes `--fgs-table <temp>` (never `--film-grain`), removes the temps with

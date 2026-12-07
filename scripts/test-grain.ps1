@@ -11,7 +11,12 @@
 #                             encoder gets --fgs-table, output grows (the
 #                             grain costs bits), temps cleaned up;
 #   3. grain table (diff)  -> denoised reference converted to .y4m, analysis
-#                             runs, encoder gets --fgs-table.
+#                             runs, encoder gets --fgs-table;
+#   4. auto + denoiser on  -> the analysis must NOT run FFT3D: it gets a
+#                             geometry-only .vpy while the encode still
+#                             denoises (needs fft3dneocl.dll);
+#   5. diff + denoiser on  -> the --target "denoised copy" is written from
+#                             the filter pipeline, not from the raw source.
 # Report -> Test-samples\bench\grain-report.md ; exit code = failures.
 # ============================================================================
 param([switch]$Keep)
@@ -183,6 +188,87 @@ Check ($r.text -match '--fgs-table \S+grain-temp\.tbl') 'encoder got --fgs-table
 $left = Get-ChildItem $work -Filter '*grain*temp*' -ErrorAction SilentlyContinue
 Check ($null -eq $left) 'diff temp files cleaned up' (($left | ForEach-Object Name) -join ', ')
 Log ""
+
+# ---------------------------------------------------------------------------
+# 4. Auto mode with the denoiser ON: the analysis must NOT run FFT3D. It
+#    gets a dedicated geometry-only .vpy (grain is measured before the
+#    denoiser removes it, 2026-12-07), while the encode itself still
+#    denoises. Skipped when fft3dneocl.dll is not installed.
+# ---------------------------------------------------------------------------
+Log "## 4. grain table - auto with denoiser on (analysis excludes it)"
+$fft3d = Join-Path $root 'target\debug\tools\vapoursynth\lib\site-packages\vapoursynth\plugins\fft3dneocl.dll'
+if (Test-Path $fft3d) {
+    $out4 = Join-Path $work 'fgs-auto-filters.webm'
+    $job4 = @"
+{
+  "schema_version": 1,
+  "jobs": [
+    {
+      "id": 953,
+      "source": "$(& $esc $source)",
+      "output": "$(& $esc $out4)",
+      "settings": {
+        "speed": "Fast", "container": "WebM", "rate_control": "Crf", "crf": 30.0,
+        "grain": { "mode": "Table", "table_diff": false },
+        "filters": { "denoise": { "enabled": true } }
+      },
+      "state": { "state": "queued" }
+    }
+  ]
+}
+"@
+    $r = Run-Job 'fgs-auto-filters' $job4
+    Check ($r.code -eq 0 -and $r.text -match 'FINAL ok=true') 'auto+filters encode ok' "exit=$($r.code)"
+    Check ($r.text -match 'grain feed: vspipe -c y4m .*grain-analysis-temp\.vpy') 'analysis fed by the geometry-only vpy'
+    Check ($r.text -notmatch 'grain feed: vspipe -c y4m .*essencoder\.vpy') 'the encode pipeline vpy is NOT fed to the analyser'
+    Check ($r.text -match 'denoiser is excluded on purpose') 'log says the denoiser is excluded'
+    $encodeVpy = $out4 -replace '\.webm$', '.essencoder.vpy'
+    Check ((Test-Path $encodeVpy) -and ((Get-Content $encodeVpy -Raw) -match 'fft3dneocl')) 'the encode itself still denoises' $encodeVpy
+    Check ($r.text -match 'grain table ready: [1-9]\d*/\d+ frames') 'auto+filters analysis produced grain parameters'
+    Check ($r.text -match '--fgs-table \S+grain-temp\.tbl') 'encoder got --fgs-table (auto+filters)'
+    $m = [regex]::Match($r.text, 'grain table ready: [^\r\n]*')
+    if ($m.Success) { Log "  $($m.Value)" }
+    $left = Get-ChildItem $work -Filter '*grain*temp*' -ErrorAction SilentlyContinue
+    Check ($null -eq $left) 'auto+filters temp files cleaned up' (($left | ForEach-Object Name) -join ', ')
+    Log ""
+
+    # -------------------------------------------------------------------------
+    # 5. Difference mode with the denoiser ON: the --target copy is the
+    #    filtered stream (pipeline vspipe), not an ffmpeg copy of the source.
+    # -------------------------------------------------------------------------
+    Log "## 5. grain table - difference with denoiser on"
+    $out5 = Join-Path $work 'fgs-diff-filters.webm'
+    $job5 = @"
+{
+  "schema_version": 1,
+  "jobs": [
+    {
+      "id": 954,
+      "source": "$(& $esc $source)",
+      "output": "$(& $esc $out5)",
+      "settings": {
+        "speed": "Fast", "container": "WebM", "rate_control": "Crf", "crf": 30.0,
+        "grain": { "mode": "Table", "table_diff": true, "table_reference": "$(& $esc $source)" },
+        "filters": { "denoise": { "enabled": true } }
+      },
+      "state": { "state": "queued" }
+    }
+  ]
+}
+"@
+    $r = Run-Job 'fgs-diff-filters' $job5
+    Check ($r.code -eq 0 -and $r.text -match 'FINAL ok=true') 'diff+filters encode ok' "exit=$($r.code)"
+    Check ($r.text -match 'writing the filtered copy \(vspipe\)') 'denoised target written from the pipeline'
+    Check ($r.text -match 'SvtFgEssential --source - --target .*grain-dn-temp\.y4m') 'diff args (grainy pipe + filtered target)'
+    Check ($r.text -match 'grain table ready: [1-9]\d*/\d+ frames') 'diff+filters analysis produced grain parameters'
+    Check ($r.text -match '--fgs-table \S+grain-temp\.tbl') 'encoder got --fgs-table (diff+filters)'
+    $left = Get-ChildItem $work -Filter '*grain*temp*' -ErrorAction SilentlyContinue
+    Check ($null -eq $left) 'diff+filters temp files cleaned up' (($left | ForEach-Object Name) -join ', ')
+    Log ""
+} else {
+    Log "- [SKIP] fft3dneocl.dll missing (install FFT3dNeoCL on the Tools page)"
+    Log ""
+}
 
 # ---------------------------------------------------------------------------
 # Summary.

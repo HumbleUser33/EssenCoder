@@ -8,9 +8,11 @@
 //!
 //! Two analysis modes, both verified end-to-end:
 //! - **Auto** (`--strength -1`): estimates grain from the source; the
-//!   source goes in as a file (FFMS2) or as a y4m pipe (the filtered
-//!   VapourSynth path), with `SvtScdEssential` scene cuts for clean
-//!   per-scene estimation (the recommended upstream combination).
+//!   source goes in as a file (FFMS2) or as a y4m pipe (the VapourSynth
+//!   geometry-only path - the denoiser is deliberately excluded, the
+//!   grain must be measured before it), with `SvtScdEssential` scene
+//!   cuts for clean per-scene estimation (the recommended upstream
+//!   combination).
 //! - **Diff** (`--target`, upstream WIP): grain = a grainy `--source`
 //!   minus an externally denoised copy (`--target`). FFMS2 and pipes
 //!   cannot be mixed between the two inputs ("Source and target bit
