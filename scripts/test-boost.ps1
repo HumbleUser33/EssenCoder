@@ -8,6 +8,8 @@
 #   1. fast pass runs, 2. vs-zip metrics run, 3. zones are generated,
 #   4. the final pass is given --zones. Then deletes only the final output
 #   and re-runs to prove the analysis stages are resumed (not redone).
+# Also checks parallel scoring (4 vspipe workers, merged props) and, when
+# libvship.dll is installed, GPU scoring (VShip SSIMULACRA2).
 #
 # Needs VapourSynth + vs-zip installed (scripts\install-vapoursynth.ps1).
 # Report -> Test-samples\bench\boost-report.md ; exit code = failures.
@@ -70,7 +72,8 @@ Log ""
 # 2. Boost job (XPSNR), run it, check every stage.
 # ---------------------------------------------------------------------------
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-function New-BoostJob([string]$id, [string]$outPath, [bool]$boostOn) {
+function New-BoostJob([string]$id, [string]$outPath, [bool]$boostOn,
+                      [string]$metric = 'Xpsnr', [int]$jobs = 0) {
     $escOut = $outPath -replace '\\', '\\'
     $escSrc = $source -replace '\\', '\\'
     $on = if ($boostOn) { 'true' } else { 'false' }
@@ -87,7 +90,7 @@ function New-BoostJob([string]$id, [string]$outPath, [bool]$boostOn) {
         "container": "WebM",
         "rate_control": "Crf",
         "crf": 30.0,
-        "boost": { "enabled": $on, "fast_speed": "Faster", "metric": "Xpsnr", "aggressive": false, "unshackle": false }
+        "boost": { "enabled": $on, "fast_speed": "Faster", "metric": "$metric", "scoring_jobs": $jobs, "aggressive": false, "unshackle": false }
       },
       "state": { "state": "queued" }
     }
@@ -148,6 +151,77 @@ $encText3 = ((Get-Content (Join-Path $work 'run3.out.txt') -ErrorAction Silently
 Check ($code3 -eq 0 -and $encText3 -match 'FINAL ok=true') 'plain encode ok' "exit=$code3"
 Check ($encText3 -notmatch 'Auto-Boost') 'no Auto-Boost stages when disabled'
 Check (-not (Test-Path (Join-Path $work 'plain.abtemp'))) 'no abtemp folder for a plain encode'
+Log ""
+
+# ---------------------------------------------------------------------------
+# 5. Parallel scoring: 4 vspipe workers over frame ranges; the merged
+#    props.json must hold exactly one entry per sample, and the per-worker
+#    files must be cleaned up afterwards.
+# ---------------------------------------------------------------------------
+Log "## 5. parallel scoring (4 workers)"
+$outPar = Join-Path $work 'parallel.webm'
+$jobParFile = Join-Path $work 'parallel.job.json'
+[IO.File]::WriteAllText($jobParFile, (New-BoostJob 992 $outPar $true 'Xpsnr' 4), $utf8NoBom)
+cmd /c "`"$exe`" --headless `"$jobParFile`"" 1> (Join-Path $work 'run4.out.txt') 2> (Join-Path $work 'run4.err.txt')
+$code4 = $LASTEXITCODE
+$encText4 = ((Get-Content (Join-Path $work 'run4.out.txt') -ErrorAction SilentlyContinue) -join "`n")
+Check ($code4 -eq 0 -and $encText4 -match 'FINAL ok=true') 'parallel job ok' "exit=$code4"
+Check ($encText4 -match '4 parallel workers') 'log reports the worker count'
+$abtempPar = Join-Path $work 'parallel.abtemp'
+$expectedSamples = [int][Math]::Ceiling([double]$srcFrames / 3)
+$propsPar = $null
+if (Test-Path (Join-Path $abtempPar 'props.json')) {
+    $propsPar = Get-Content (Join-Path $abtempPar 'props.json') -Raw | ConvertFrom-Json
+}
+Check ($propsPar -and @($propsPar).Count -eq $expectedSamples) 'merged props hold every sample' "got=$(if($propsPar){@($propsPar).Count}else{'-'}) expected=$expectedSamples"
+Check (-not (Test-Path (Join-Path $abtempPar 'props-0.json'))) 'worker props files cleaned up'
+Check ($encText4 -match '--zones [\d]+,[\d]+,') 'parallel run produced zones'
+# Chunked scoring must reproduce the single-process scores exactly (same
+# frames, deterministic encoder run twice at the same settings).
+$propsSingle = $null
+if (Test-Path (Join-Path $abtemp 'props.json')) {
+    $propsSingle = Get-Content (Join-Path $abtemp 'props.json') -Raw | ConvertFrom-Json
+}
+if ($propsSingle -and $propsPar -and @($propsSingle).Count -eq @($propsPar).Count) {
+    $same = $true
+    for ($i = 0; $i -lt @($propsSingle).Count; $i++) {
+        if (@($propsSingle)[$i].XPSNR_Y -ne @($propsPar)[$i].XPSNR_Y) { $same = $false; break }
+    }
+    Check $same 'parallel scores identical to single-process scores'
+}
+else {
+    Check $false 'parallel scores comparable' 'props missing or size mismatch'
+}
+Log ""
+
+# ---------------------------------------------------------------------------
+# 6. GPU scoring (VShip SSIMULACRA2). Skipped when libvship.dll is not
+#    installed; needs a Vulkan-capable GPU on the machine.
+# ---------------------------------------------------------------------------
+Log "## 6. GPU scoring (VShip SSIMULACRA2)"
+$libvship = Join-Path $root 'target\debug\tools\vapoursynth\lib\site-packages\vapoursynth\plugins\libvship.dll'
+if (Test-Path $libvship) {
+    $outGpu = Join-Path $work 'gpu.webm'
+    $jobGpuFile = Join-Path $work 'gpu.job.json'
+    [IO.File]::WriteAllText($jobGpuFile, (New-BoostJob 993 $outGpu $true 'Ssimulacra2Gpu' 0), $utf8NoBom)
+    cmd /c "`"$exe`" --headless `"$jobGpuFile`"" 1> (Join-Path $work 'run5.out.txt') 2> (Join-Path $work 'run5.err.txt')
+    $code5 = $LASTEXITCODE
+    $encText5 = ((Get-Content (Join-Path $work 'run5.out.txt') -ErrorAction SilentlyContinue) -join "`n")
+    Check ($code5 -eq 0 -and $encText5 -match 'FINAL ok=true') 'GPU job ok' "exit=$code5"
+    Check ($encText5 -match 'scoring with SSIMULACRA2 \(GPU\)') 'GPU metric logged'
+    $abtempGpu = Join-Path $work 'gpu.abtemp'
+    $propsGpu = $null
+    if (Test-Path (Join-Path $abtempGpu 'props.json')) {
+        $propsGpu = Get-Content (Join-Path $abtempGpu 'props.json') -Raw | ConvertFrom-Json
+    }
+    Check ($propsGpu -and @($propsGpu).Count -eq $expectedSamples) 'GPU props hold every sample' "got=$(if($propsGpu){@($propsGpu).Count}else{'-'}) expected=$expectedSamples"
+    if ($propsGpu) {
+        Check (@($propsGpu)[0].PSObject.Properties.Name -contains '_SSIMULACRA2') 'scores use the VShip property' "@($($propsGpu[0].'_SSIMULACRA2'))"
+    }
+    Check ($encText5 -match '--zones [\d]+,[\d]+,') 'GPU run produced zones'
+} else {
+    Log "- [SKIP] libvship.dll missing (run scripts\install-vapoursynth.ps1)"
+}
 Log ""
 
 if (-not $Keep -and (Test-Path $work)) { Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue }

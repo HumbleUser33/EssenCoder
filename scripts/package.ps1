@@ -1,10 +1,11 @@
 # EssenCoder - build the portable release: self-contained folder + zip.
 #
 # Assembles dist\stage\EssenCoder-vX.Y.Z\ with the release exe, the tools
-# folder (copied from the dev tools dir, minus ffplay.exe and __pycache__),
-# LICENSE, NOTICE.md and a README, then runs a headless smoke encode using
-# ONLY files inside the package, and finally zips it (the unzipped folder is
-# exactly what was smoke-tested, minus the data/ the smoke run created).
+# folder (copied from the dev tools dir, minus ffplay.exe, *.pdb debug
+# symbols and __pycache__), LICENSE, NOTICE.md and a README, then runs a
+# headless smoke encode using ONLY files inside the package, and finally
+# zips it (the unzipped folder is exactly what was smoke-tested, minus the
+# data/ the smoke run created).
 #
 # Usage: powershell -ExecutionPolicy Bypass -File scripts\package.ps1
 #          -ToolsDir <dir>   source tools (default ..\target\debug\tools)
@@ -88,13 +89,20 @@ Requires 64-bit Windows 10/11 on an x86-64 CPU.
 Third-party licenses: NOTICE.md.
 "@ | Set-Content -Path (Join-Path $appDir "README.txt") -Encoding ascii
 
-# Tools: verbatim copy except ffmpeg's ffplay (never used, 167 MB) and Python
-# caches. robocopy exit codes 0-7 are success, 8+ are failure.
+# Tools: verbatim copy except ffmpeg's ffplay (never used, 167 MB), the
+# VapourSynth .pdb debug symbols (~80 MB, never loaded at runtime) and
+# Python caches. robocopy exit codes 0-7 are success, 8+ are failure.
 $rc = @($ToolsDir, (Join-Path $appDir "tools"), "/E", "/XD", "__pycache__",
         "/R:1", "/W:1", "/NFL", "/NDL", "/NJH", "/NJS")
-if (-not $KeepPlay) { $rc += @("/XF", "ffplay.exe") }
+$xf = @("*.pdb")
+if (-not $KeepPlay) { $xf += "ffplay.exe" }
+$rc += @("/XF") + $xf
 & robocopy @rc | Out-Null
 if ($LASTEXITCODE -ge 8) { throw "robocopy failed with code $LASTEXITCODE" }
+# The svt-fg companion release also ships the encoder itself; the app uses
+# tools\svt-av1\SvtAv1EncApp.exe, so the duplicate goes.
+$dup = Join-Path $appDir "tools\svt-av1-companion\SvtAv1EncApp.exe"
+if (Test-Path $dup) { Remove-Item $dup -Force }
 
 # Hard requirements the app cannot run without.
 $required = @(
@@ -116,6 +124,7 @@ $optional = [ordered]@{
     "Dolby Vision tool" = "tools\dovi_tool\dovi_tool.exe"
     "HDR10+ tool"       = "tools\hdr10plus_tool\hdr10plus_tool.exe"
     "FFT3dNeoCL"        = "tools\vapoursynth\lib\site-packages\vapoursynth\plugins\fft3dneocl.dll"
+    "VShip (GPU metric)" = "tools\vapoursynth\lib\site-packages\vapoursynth\plugins\libvship.dll"
 }
 foreach ($k in $optional.Keys) {
     $state = if (Test-Path (Join-Path $appDir $optional[$k])) { "included" } else { "absent (optional)" }

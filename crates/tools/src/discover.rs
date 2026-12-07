@@ -83,7 +83,11 @@ fn bin_path(info: &ToolInfo, tools_root: &Path, bin: &str) -> PathBuf {
 
 /// Runs `<bin> <args...>` and extracts a version from stdout or stderr
 /// (tools are inconsistent about which stream `--version` goes to).
+/// Empty `args` means "not probeable" (e.g. a plugin DLL): no command.
 fn query_version(path: &Path, args: &[String]) -> (Option<String>, String) {
+    if args.is_empty() {
+        return (None, String::new());
+    }
     let mut cmd = std::process::Command::new(path);
     cmd.args(args);
     match run_capture(&mut cmd) {

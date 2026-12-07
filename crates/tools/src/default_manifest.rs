@@ -68,6 +68,16 @@ pub const DEFAULT_MANIFEST_JSON: &str = r#"{
       "variant_hints": [],
       "install_dir": "vapoursynth/plugins",
       "version_args": ["--version"]
+    },
+    "vship": {
+      "display_name": "VShip (GPU SSIMULACRA2, Auto-Boost scoring)",
+      "repo": "codeberg:Line-fr/Vship",
+      "binaries": ["libvship.dll"],
+      "optional": true,
+      "asset_glob": "FFVship_Vulkan.zip",
+      "variant_hints": [],
+      "install_dir": "vship",
+      "version_args": []
     }
   }
 }
@@ -115,5 +125,11 @@ mod tests {
         assert_eq!(fg.repo, "nekotrix/SVT-AV1-Essential");
         assert_eq!(fg.binaries, ["SvtFgEssential.exe", "SvtScdEssential.exe"]);
         assert!(fg.optional);
+        // VShip ships from Codeberg (Gitea API via the "codeberg:" prefix).
+        let vship = m.tools.get("vship").expect("vship entry");
+        assert_eq!(vship.repo, "codeberg:Line-fr/Vship");
+        assert_eq!(vship.binaries, ["libvship.dll"]);
+        assert_eq!(vship.asset_glob, "FFVship_Vulkan.zip");
+        assert!(vship.optional);
     }
 }

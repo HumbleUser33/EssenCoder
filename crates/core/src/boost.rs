@@ -30,18 +30,31 @@ pub enum BoostMetric {
     Xpsnr,
     /// vs-zip `SSIMULACRA2` (slower, finer on grainy content).
     Ssimulacra2,
+    /// VShip `SSIMULACRA2` (GPU, Vulkan; the upstream `--ssimu2 gpu`
+    /// path). Same metric as vs-zip, published as the `_SSIMULACRA2`
+    /// frame property.
+    Ssimulacra2Gpu,
 }
 
 impl BoostMetric {
-    pub const ALL: [BoostMetric; 2] = [BoostMetric::Xpsnr, BoostMetric::Ssimulacra2];
+    pub const ALL: [BoostMetric; 3] = [
+        BoostMetric::Xpsnr,
+        BoostMetric::Ssimulacra2,
+        BoostMetric::Ssimulacra2Gpu,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
             BoostMetric::Xpsnr => "XPSNR",
             BoostMetric::Ssimulacra2 => "SSIMULACRA2",
+            BoostMetric::Ssimulacra2Gpu => "SSIMULACRA2 (GPU)",
         }
     }
 }
+
+/// Upper bound on parallel scoring workers (each vspipe decodes the
+/// source and the fast pass itself; more is memory for no gain).
+pub const MAX_SCORING_JOBS: usize = 8;
 
 /// Auto-Boost options, persisted inside `EncodeSettings`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -55,6 +68,10 @@ pub struct AutoBoostSettings {
     /// Frames scored per metric sample (`clip[::N]`). Upstream uses 3;
     /// 2 or 1 are more precise (and slower) on short or mixed scenes.
     pub sample_step: u32,
+    /// Parallel scoring processes (vspipe workers over frame ranges).
+    /// 0 = auto: one per core, capped at `MAX_SCORING_JOBS`. The GPU
+    /// metric always runs a single process (the GPU is already parallel).
+    pub scoring_jobs: u32,
     /// Doubles the correction factor (stronger CRF swings).
     pub aggressive: bool,
     /// Allows CRF moves of +-10 instead of +-5.
@@ -68,6 +85,7 @@ impl Default for AutoBoostSettings {
             fast_speed: Speed::Faster,
             metric: BoostMetric::Xpsnr,
             sample_step: METRIC_SAMPLE_STEP as u32,
+            scoring_jobs: 0,
             aggressive: false,
             unshackle: false,
         }
@@ -92,6 +110,50 @@ impl AutoBoostSettings {
             _ => METRIC_SAMPLE_STEP,
         }
     }
+
+    /// Effective number of scoring worker processes: `detected_cores`
+    /// for auto (0), user values clamped to 1..`MAX_SCORING_JOBS`, and
+    /// always 1 for the GPU metric (VShip runs its own GPU streams;
+    /// several processes would just duplicate VRAM and decode work).
+    pub fn scoring_jobs_resolved(self, detected_cores: usize) -> usize {
+        if self.metric == BoostMetric::Ssimulacra2Gpu {
+            return 1;
+        }
+        let wanted = match self.scoring_jobs {
+            0 => detected_cores,
+            n => n as usize,
+        };
+        wanted.clamp(1, MAX_SCORING_JOBS)
+    }
+}
+
+/// Splits `samples` scored frames into up to `jobs` contiguous inclusive
+/// `[first, last]` sample ranges of equal size (what `vspipe -s/-e`
+/// expects, indexing the sampled clip). Never yields empty ranges, so
+/// with few samples there are fewer chunks than jobs.
+pub fn sample_chunks(samples: u64, jobs: usize) -> Vec<(u64, u64)> {
+    if samples == 0 {
+        return Vec::new();
+    }
+    let per = samples.div_ceil(jobs.max(1) as u64);
+    (0..samples)
+        .step_by(per as usize)
+        .map(|s| (s, (s + per - 1).min(samples - 1)))
+        .collect()
+}
+
+/// Concatenates the `vspipe -j` outputs of the parallel scoring workers
+/// (in chunk order) into one document with the shape the single-process
+/// props.json has, so stage 3 is unaware of the chunking.
+pub fn merge_props_json(texts: impl Iterator<Item = String>) -> Result<String, String> {
+    let mut all: Vec<serde_json::Value> = Vec::new();
+    for (i, text) in texts.enumerate() {
+        let mut frames: Vec<serde_json::Value> = serde_json::from_str(&text).map_err(|e| {
+            format!("scoring worker {i} wrote no valid props ({e}) - rerun the scoring stage")
+        })?;
+        all.append(&mut frames);
+    }
+    serde_json::to_string_pretty(&all).map_err(|e| format!("merging props: {e}"))
 }
 
 /// Counts the complete frame objects written so far into a `vspipe -j`
@@ -304,6 +366,8 @@ pub fn scores_from_props_json(json_text: &str, metric: BoostMetric) -> Result<Ve
                 scores.push(weighted_xpsnr(y, u, v));
             }
             BoostMetric::Ssimulacra2 => scores.push(number("SSIMULACRA2")?),
+            // VShip (GPU) uses the underscored property name.
+            BoostMetric::Ssimulacra2Gpu => scores.push(number("_SSIMULACRA2")?),
         }
     }
     Ok(scores)
@@ -596,6 +660,87 @@ mod tests {
             .sample_step_clamped(),
             3
         );
+    }
+
+    #[test]
+    fn scoring_jobs_resolves_auto_and_clamps() {
+        let auto = AutoBoostSettings::default();
+        assert_eq!(auto.scoring_jobs, 0);
+        // Old job files without the field stay on auto.
+        let legacy: AutoBoostSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.scoring_jobs, 0);
+        assert_eq!(auto.scoring_jobs_resolved(16), 8); // capped
+        assert_eq!(auto.scoring_jobs_resolved(3), 3);
+        assert_eq!(auto.scoring_jobs_resolved(0), 1); // never 0 workers
+        let two = AutoBoostSettings {
+            scoring_jobs: 2,
+            ..Default::default()
+        };
+        assert_eq!(two.scoring_jobs_resolved(16), 2);
+        assert_eq!(
+            AutoBoostSettings {
+                scoring_jobs: 99,
+                ..Default::default()
+            }
+            .scoring_jobs_resolved(16),
+            MAX_SCORING_JOBS
+        );
+        // GPU metric: always one process, whatever the setting says.
+        let gpu = AutoBoostSettings {
+            metric: BoostMetric::Ssimulacra2Gpu,
+            scoring_jobs: 8,
+            ..Default::default()
+        };
+        assert_eq!(gpu.scoring_jobs_resolved(16), 1);
+    }
+
+    #[test]
+    fn sample_chunks_cover_the_samples_in_order() {
+        assert_eq!(sample_chunks(0, 4), []);
+        assert_eq!(sample_chunks(100, 1), [(0, 99)]);
+        assert_eq!(
+            sample_chunks(100, 4),
+            [(0, 24), (25, 49), (50, 74), (75, 99)]
+        );
+        // Uneven split: last chunk shorter, no empty chunk.
+        assert_eq!(sample_chunks(10, 3), [(0, 3), (4, 7), (8, 9)]);
+        // Fewer samples than jobs: fewer chunks.
+        assert_eq!(sample_chunks(2, 8), [(0, 0), (1, 1)]);
+        // Exhaustive property: contiguous and complete.
+        let chunks = sample_chunks(97, 5);
+        assert_eq!(chunks[0].0, 0);
+        assert_eq!(*chunks.last().unwrap(), (80, 96));
+        for w in chunks.windows(2) {
+            assert_eq!(w[0].1 + 1, w[1].0);
+        }
+        let total: u64 = chunks.iter().map(|(a, b)| b - a + 1).sum();
+        assert_eq!(total, 97);
+    }
+
+    #[test]
+    fn merge_props_json_concatenates_in_order() {
+        let a = "[\n\t{\"XPSNR_Y\": 40.0, \"XPSNR_U\": 44.0, \"XPSNR_V\": 45.0},\n\t{\"XPSNR_Y\": 39.0, \"XPSNR_U\": 43.0, \"XPSNR_V\": 44.0}\n]";
+        let b = "[\n\t{\"XPSNR_Y\": 38.0, \"XPSNR_U\": 42.0, \"XPSNR_V\": 43.0}\n]";
+        let merged = merge_props_json(vec![a.to_string(), b.to_string()].into_iter()).unwrap();
+        let scores = scores_from_props_json(&merged, BoostMetric::Xpsnr).unwrap();
+        assert_eq!(scores.len(), 3);
+        // Chunk order preserved: scores strictly descend (a's frames are
+        // first, b's single worse frame last).
+        assert!(scores[0] > scores[1] && scores[1] > scores[2], "{scores:?}");
+        // A truncated worker file (cancelled hard) surfaces as an error.
+        assert!(merge_props_json(vec!["[\n\t{\"XPSNR_Y\": 40".to_string()].into_iter()).is_err());
+    }
+
+    #[test]
+    fn gpu_metric_reads_the_underscored_property() {
+        // Shape written by vship through vspipe -j (verified with the
+        // bundled plugin, v5.1.2 Vulkan).
+        let json = r#"[{"_SSIMULACRA2": -12.5}, {"_SSIMULACRA2": 80.0}]"#;
+        let scores = scores_from_props_json(json, BoostMetric::Ssimulacra2Gpu).unwrap();
+        assert_eq!(scores, [-12.5, 80.0]);
+        // The CPU name must not satisfy the GPU parse.
+        let cpu_json = r#"[{"SSIMULACRA2": 80.0}]"#;
+        assert!(scores_from_props_json(cpu_json, BoostMetric::Ssimulacra2Gpu).is_err());
     }
 
     #[test]

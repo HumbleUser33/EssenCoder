@@ -220,6 +220,7 @@ mod tests {
             GhRelease {
                 tag_name: "pgo-build-2026-12-03-2a341eb3a".to_string(),
                 prerelease: false,
+                draft: false,
                 published_at: None,
                 assets: names
                     .iter()
@@ -233,6 +234,7 @@ mod tests {
             GhRelease {
                 tag_name: "pgo-build-2026-11-21-360e2088d".to_string(),
                 prerelease: false,
+                draft: false,
                 published_at: None,
                 assets: vec![GhAsset {
                     name: "Windows_x86-64_ffms2_znver2.tar.xz".to_string(),

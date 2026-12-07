@@ -17,6 +17,7 @@ the same URLs apply to the copies shipped in a pre-filled `tools/` folder.
 | Python 3.12 embeddable | runs VapourSynth scripts | https://www.python.org/downloads/ | PSF-2.0 |
 | LSMASHSource (vapoursynth-lsmas wheel) | VapourSynth source filter | https://github.com/HomeOfAviSynthPlusEvolution/L-SMASH-Works | ISC AND LGPL-2.1-or-later |
 | vs-zip | SSIMULACRA2 / XPSNR metrics (Auto-Boost) | https://pypi.org/project/vapoursynth-vszip/ | MIT |
+| VShip (libvship.dll, Vulkan build) | GPU SSIMULACRA2 metric (Auto-Boost, optional) | https://codeberg.org/Line-fr/Vship | MIT |
 | FFT3dNeoCL | GPU denoise plugin (optional) | https://github.com/HumbleUser33/FFT3dNeoCL | GPL-2.0-only |
 | dovi_tool | Dolby Vision RPU handling (optional) | https://github.com/quietvoid/dovi_tool | MIT |
 | hdr10plus_tool | HDR10+ JSON handling (optional) | https://github.com/quietvoid/hdr10plus_tool | MIT |

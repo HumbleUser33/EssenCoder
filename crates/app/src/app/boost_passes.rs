@@ -14,8 +14,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use essencoder_core::boost::{
-    aggregate, generate_zones, parse_keyframe_pts, parse_vspipe_progress, samples_to_frames,
-    scores_from_props_json, zones_summary, BoostState,
+    aggregate, generate_zones, merge_props_json, parse_keyframe_pts, parse_vspipe_progress,
+    sample_chunks, samples_to_frames, scores_from_props_json, zones_summary, BoostMetric,
+    BoostState,
 };
 use essencoder_core::encode::{build_encode_args, ColorMeta, EncodeSettings, HdrMeta, Zone};
 use essencoder_core::filters::render_boost_vpy;
@@ -270,21 +271,75 @@ fn run_fast_pass(ctx: &BoostContext, fastpass: &Path) -> Result<(), String> {
     }
 }
 
-/// Stage 2: score every `sample_step`-th frame with vs-zip through
-/// vspipe; the per-frame properties land in `props.json` (`vspipe -j`).
-/// `vpy` is the generated metrics script. `expected_samples` is the
-/// number of scored frames (ceil(nframes/step)); 0 disables the props
-/// polling (fallback to the stderr lines only).
+/// Stage 2: score every `sample_step`-th frame through vspipe; the
+/// per-frame properties land in `props.json` (`vspipe -j`). `vpy` is the
+/// generated metrics script. `expected_samples` is the number of scored
+/// frames (ceil(nframes/step)); 0 disables the props polling (fallback to
+/// the stderr lines only). `jobs` > 1 splits the sampled frame range over
+/// that many vspipe processes (`-s`/`-e`); their props files are merged
+/// into `props.json` in chunk order.
 fn run_metrics(
     ctx: &BoostContext,
     vpy: &Path,
     props: &Path,
     expected_samples: u64,
+    jobs: usize,
 ) -> Result<(), String> {
     let exe_root = vapoursynth_paths().ok_or(METRICS_NO_VS_MSG)?;
-    let exe = exe_root.0;
-    let vs_root = exe_root.1;
-    let mut cmd = vspipe_command(&exe, &vs_root);
+    let (exe, vs_root) = exe_root;
+    if ctx.settings.boost.metric == BoostMetric::Ssimulacra2Gpu && !vship_plugin_installed(&vs_root)
+    {
+        return Err(METRICS_NO_VSHIP_MSG.to_string());
+    }
+    let chunks = sample_chunks(expected_samples, jobs);
+    if chunks.len() > 1 {
+        return run_metrics_parallel(ctx, &exe, &vs_root, vpy, props, expected_samples, &chunks);
+    }
+    run_metrics_single(ctx, &exe, &vs_root, vpy, props, expected_samples)
+}
+
+fn metric_plugin_hint(metric: BoostMetric) -> &'static str {
+    match metric {
+        BoostMetric::Ssimulacra2Gpu => {
+            "is the VShip plugin installed (Tools page) and is a Vulkan-capable GPU available?"
+        }
+        _ => "is the vs-zip plugin installed? (scripts\\install-vapoursynth.ps1)",
+    }
+}
+
+/// The VShip GPU metric needs `libvship.dll` in the runtime VapourSynth
+/// plugin folder (installed by `refresh_vapoursynth_plugins`).
+fn vship_plugin_installed(vs_root: &Path) -> bool {
+    vs_root
+        .join("lib")
+        .join("site-packages")
+        .join("vapoursynth")
+        .join("plugins")
+        .join("libvship.dll")
+        .is_file()
+}
+
+fn scoring_progress(done: u64, total: u64, started: &Instant) -> WorkerEvent {
+    WorkerEvent::EncodeProgress(essencoder_core::progress::EncodeProgress {
+        frames_done: done,
+        frames_total: total,
+        fps: done as f64 / started.elapsed().as_secs_f64().max(0.05),
+        kbps: 0.0,
+        size_mb: 0.0,
+        is_analysis: true,
+        stage: essencoder_core::progress::ProgressStage::Scoring,
+    })
+}
+
+fn run_metrics_single(
+    ctx: &BoostContext,
+    exe: &Path,
+    vs_root: &Path,
+    vpy: &Path,
+    props: &Path,
+    expected_samples: u64,
+) -> Result<(), String> {
+    let mut cmd = vspipe_command(exe, vs_root);
     cmd.args(["-j"]);
     cmd.arg(props);
     cmd.arg("-p");
@@ -323,18 +378,7 @@ fn run_metrics(
             let done = essencoder_core::boost::count_props_frames(&text)
                 .min(expected_samples - 1)
                 .max(1);
-            let fps = done as f64 / stage_start.elapsed().as_secs_f64().max(0.05);
-            (send)(WorkerEvent::EncodeProgress(
-                essencoder_core::progress::EncodeProgress {
-                    frames_done: done,
-                    frames_total: expected_samples,
-                    fps,
-                    kbps: 0.0,
-                    size_mb: 0.0,
-                    is_analysis: true,
-                    stage: essencoder_core::progress::ProgressStage::Scoring,
-                },
-            ));
+            (send)(scoring_progress(done, expected_samples, &stage_start));
         }))
     } else {
         None
@@ -346,18 +390,7 @@ fn run_metrics(
                 return; // props.json polling is the progress source
             }
             if last_emit.elapsed().as_secs_f64() >= 0.5 || done >= total {
-                let fps = done as f64 / stage_start.elapsed().as_secs_f64().max(0.05);
-                (ctx.send)(WorkerEvent::EncodeProgress(
-                    essencoder_core::progress::EncodeProgress {
-                        frames_done: done,
-                        frames_total: total,
-                        fps,
-                        kbps: 0.0,
-                        size_mb: 0.0,
-                        is_analysis: true,
-                        stage: essencoder_core::progress::ProgressStage::Scoring,
-                    },
-                ));
+                (ctx.send)(scoring_progress(done, total, &stage_start));
                 last_emit = Instant::now();
             }
         } else {
@@ -377,17 +410,10 @@ fn run_metrics(
     if props_driven {
         // The stage is over: whatever the buffering did to the bar, it
         // ends at exactly 100% with the measured average speed.
-        let secs = stage_start.elapsed().as_secs_f64().max(0.05);
-        (ctx.send)(WorkerEvent::EncodeProgress(
-            essencoder_core::progress::EncodeProgress {
-                frames_done: expected_samples,
-                frames_total: expected_samples,
-                fps: expected_samples as f64 / secs,
-                kbps: 0.0,
-                size_mb: 0.0,
-                is_analysis: true,
-                stage: essencoder_core::progress::ProgressStage::Scoring,
-            },
+        (ctx.send)(scoring_progress(
+            expected_samples,
+            expected_samples,
+            &stage_start,
         ));
     }
     ctx.pids.lock().unwrap().clear();
@@ -397,11 +423,165 @@ fn run_metrics(
     match status {
         Ok(s) if s.success() => Ok(()),
         Ok(s) => Err(format!(
-            "metrics pass exited with {s} - is the vs-zip plugin installed? \
-             (scripts\\install-vapoursynth.ps1)"
+            "metrics pass exited with {s} - {}",
+            metric_plugin_hint(ctx.settings.boost.metric)
         )),
         Err(err) => Err(format!("waiting for the metrics pass: {err}")),
     }
+}
+
+/// The parallel flavour of the scoring stage: worker `i` scores its
+/// inclusive sample range into `props-<i>.json`; the files merge into
+/// `props.json` so stage 3 cannot tell the difference. Concurrent LSMAS
+/// reads of one source are safe (verified with the bundled build: three
+/// simultaneous vspipes, no pre-existing index, identical scores).
+fn run_metrics_parallel(
+    ctx: &BoostContext,
+    exe: &Path,
+    vs_root: &Path,
+    vpy: &Path,
+    props: &Path,
+    expected_samples: u64,
+    chunks: &[(u64, u64)],
+) -> Result<(), String> {
+    let stage_start = Instant::now();
+    let dir = props.parent().unwrap_or_else(|| Path::new("."));
+    let chunk_files: Vec<PathBuf> = (0..chunks.len())
+        .map(|i| dir.join(format!("props-{i}.json")))
+        .collect();
+    for f in &chunk_files {
+        let _ = std::fs::remove_file(f);
+    }
+
+    let mut children = Vec::new();
+    for ((start, end), file) in chunks.iter().zip(&chunk_files) {
+        let mut cmd = vspipe_command(exe, vs_root);
+        cmd.args(["-s", &start.to_string(), "-e", &end.to_string()]);
+        cmd.args(["-j"]);
+        cmd.arg(file);
+        cmd.arg("-p");
+        cmd.arg(vpy);
+        cmd.arg("--");
+        match essencoder_runner::StreamedChild::spawn(&mut cmd) {
+            Ok(child) => {
+                ctx.pids.lock().unwrap().push(child.pid());
+                children.push(child);
+            }
+            Err(e) => {
+                for mut c in children {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+                ctx.pids.lock().unwrap().clear();
+                return Err(format!("could not start vspipe for the metrics pass: {e}"));
+            }
+        }
+    }
+
+    // Forward each worker's stderr (its error text matters on failure);
+    // the "Frame: n/m" lines would interleave, so the props poller drives
+    // the bar instead.
+    let mut err_threads = Vec::new();
+    for (i, child) in children.iter_mut().enumerate() {
+        let Some(stderr) = child.take_stderr() else {
+            continue;
+        };
+        let send = Arc::clone(&ctx.send);
+        err_threads.push(std::thread::spawn(move || {
+            essencoder_core::lineio::for_each_line(stderr, |line| {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() && !trimmed.starts_with("Frame:") {
+                    (send)(WorkerEvent::EncodeLine(format!("vspipe#{i}: {trimmed}")));
+                }
+            });
+        }));
+    }
+
+    // Progress: sum the complete props lines written by all workers so
+    // far (same incremental-file trick as the single pass).
+    let props_driven = expected_samples > 0;
+    let poll_stop = Arc::new(AtomicBool::new(false));
+    let poller = if props_driven {
+        let files = chunk_files.clone();
+        let stop = Arc::clone(&poll_stop);
+        let send = Arc::clone(&ctx.send);
+        Some(std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_millis(900));
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let mut done: u64 = 0;
+            for f in &files {
+                if let Ok(text) = std::fs::read_to_string(f) {
+                    done += essencoder_core::boost::count_props_frames(&text);
+                }
+            }
+            // Hold back true completion: the forced event below is the
+            // only one allowed to say 100%.
+            let done = done.min(expected_samples - 1).max(1);
+            (send)(scoring_progress(done, expected_samples, &stage_start));
+        }))
+    } else {
+        None
+    };
+
+    // Wait for every worker; once one has failed, kill the rest instead
+    // of letting them score frames that will not be used.
+    let mut first_error: Option<String> = None;
+    for (i, mut child) in children.into_iter().enumerate() {
+        if first_error.is_some() {
+            let _ = child.kill();
+        }
+        match child.wait() {
+            Ok(s) if s.success() => {}
+            Ok(s) => {
+                if first_error.is_none() {
+                    first_error = Some(format!(
+                        "metrics worker {i} exited with {s} - {}",
+                        metric_plugin_hint(ctx.settings.boost.metric)
+                    ));
+                }
+            }
+            Err(err) => {
+                if first_error.is_none() {
+                    first_error = Some(format!("waiting for metrics worker {i}: {err}"));
+                }
+            }
+        }
+    }
+    for t in err_threads {
+        let _ = t.join();
+    }
+    if let Some(poller) = poller {
+        poll_stop.store(true, Ordering::Relaxed);
+        let _ = poller.join();
+    }
+    if props_driven {
+        (ctx.send)(scoring_progress(
+            expected_samples,
+            expected_samples,
+            &stage_start,
+        ));
+    }
+    ctx.pids.lock().unwrap().clear();
+    if ctx.cancel.load(Ordering::Relaxed) {
+        return Err(CANCELLED.to_string());
+    }
+    if let Some(err) = first_error {
+        return Err(err);
+    }
+
+    // Merge the chunk props in order, then drop the per-worker files.
+    let texts = chunk_files
+        .iter()
+        .map(|f| std::fs::read_to_string(f).map_err(|e| format!("reading {}: {e}", f.display())))
+        .collect::<Result<Vec<String>, String>>()?;
+    let merged = merge_props_json(texts.into_iter())?;
+    std::fs::write(props, merged).map_err(|e| format!("writing props.json: {e}"))?;
+    for f in &chunk_files {
+        let _ = std::fs::remove_file(f);
+    }
+    Ok(())
 }
 
 /// Run the stages that are not complete yet and return the zones for the
@@ -441,6 +621,10 @@ pub fn run_stages(ctx: &BoostContext) -> Result<Vec<Zone>, String> {
     if state.stage < 2 {
         let vpy = dir.join("metrics.vpy");
         let step = boost.sample_step_clamped();
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let jobs = boost.scoring_jobs_resolved(cores);
         let script = render_boost_vpy(
             ctx.source,
             &fastpass,
@@ -457,12 +641,19 @@ pub fn run_stages(ctx: &BoostContext) -> Result<Vec<Zone>, String> {
             n => format!("every {n}th frame"),
         };
         (ctx.send)(WorkerEvent::EncodeLine(format!(
-            "Auto-Boost 2/4: scoring with {} ({step_words})",
-            boost.metric.as_str()
+            "Auto-Boost 2/4: scoring with {} ({step_words}){jobs_words}",
+            boost.metric.as_str(),
+            jobs_words = if boost.metric == BoostMetric::Ssimulacra2Gpu {
+                String::new()
+            } else if jobs > 1 {
+                format!(", {jobs} parallel workers")
+            } else {
+                String::new()
+            }
         )));
         // One scored frame per step (vspipe -p counts these too).
         let expected_samples = state.nframes.div_ceil(step);
-        run_metrics(ctx, &vpy, &props, expected_samples)?;
+        run_metrics(ctx, &vpy, &props, expected_samples, jobs)?;
         if std::fs::metadata(&props).map(|m| m.len()).unwrap_or(0) == 0 {
             return Err("the metrics pass produced no scores (empty props.json)".to_string());
         }
@@ -529,3 +720,5 @@ const FASTPASS_NO_VS_MSG: &str =
     "Auto-Boost with filters needs VapourSynth - run scripts\\install-vapoursynth.ps1";
 const METRICS_NO_VS_MSG: &str =
     "Auto-Boost needs VapourSynth with the vs-zip plugin - run scripts\\install-vapoursynth.ps1";
+const METRICS_NO_VSHIP_MSG: &str =
+    "SSIMULACRA2 (GPU) needs the VShip plugin - install it on the Tools page (or switch the metric to a CPU one)";

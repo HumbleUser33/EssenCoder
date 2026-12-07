@@ -4,11 +4,12 @@
 #   python embed 3.12  +  VapourSynth R82 wheel  +  LSMASHSource (lsmas)
 #   +  FFT3dNeoCL (GPU denoiser, from the GitHub release or the app updater)
 #   +  vs-zip (SSIMULACRA2 / XPSNR metrics for Auto-Boost)
+#   +  VShip (GPU SSIMULACRA2 for Auto-Boost, Codeberg Vulkan build)
 #
 # Layout (verified working, do not change without re-testing):
 #   tools\vapoursynth\python312.exe / python312.dll / python312._pth
 #   tools\vapoursynth\lib\site-packages\vapoursynth\        (vspipe.exe + package)
-#   tools\vapoursynth\lib\site-packages\vapoursynth\plugins\ (LSMASHSource.dll, fft3dneocl.dll, vszip\)
+#   tools\vapoursynth\lib\site-packages\vapoursynth\plugins\ (LSMASHSource.dll, fft3dneocl.dll, vszip\, libvship.dll)
 #
 # Usage:  powershell -ExecutionPolicy Bypass -File scripts\install-vapoursynth.ps1
 #         -Root <dir>   install somewhere else (default: ..\target\debug\tools\vapoursynth)
@@ -125,6 +126,29 @@ $vszipTarget = Join-Path $pkgDst "plugins\vszip"
 if (Test-Path $vszipTarget) { Remove-Item $vszipTarget -Recurse -Force }
 Copy-Item $vszipManifest.Directory.FullName $vszipTarget -Recurse -Force
 
+# ---- VShip: GPU SSIMULACRA2 for Auto-Boost (Vulkan build) --------------------
+# Codeberg release; libvship.dll is the VapourSynth plugin (the Vulkan
+# backend runs on Nvidia, AMD and Intel; the zip's FFVship.exe/ffms2.dll are
+# not needed). The app updater would install the same file under tools\vship.
+$vshipTarget = Join-Path $pkgDst "plugins\libvship.dll"
+$vshipUpdaterCopy = Join-Path $Root "..\vship\libvship.dll"
+if (Test-Path $vshipUpdaterCopy) {
+    Copy-Item $vshipUpdaterCopy $vshipTarget -Force
+    Write-Host "libvship.dll taken from the app-updater folder (tools\vship)"
+}
+else {
+    $vshipUrl = "https://codeberg.org/Line-fr/Vship/releases/download/v5.1.2/FFVship_Vulkan.zip"
+    $vshipZip = Get-Zip $vshipUrl (Join-Path $tmp "vship-vulkan.zip")
+    $vshipDir = Join-Path $tmp "vship-extract"
+    Expand-Zip $vshipZip $vshipDir
+    $vshipDll = Get-ChildItem $vshipDir -Recurse -Filter "libvship.dll" | Select-Object -First 1
+    if (-not $vshipDll) { throw "libvship.dll not found in the VShip release zip" }
+    Copy-Item $vshipDll.FullName $vshipTarget -Force
+    # Also keep a copy where the app updater would put it (portable layout).
+    $vshipToolsDir = New-Item -ItemType Directory -Force -Path (Join-Path $Root "..\vship")
+    Copy-Item $vshipDll.FullName (Join-Path $vshipToolsDir.FullName "libvship.dll") -Force
+}
+
 # ---- Verify -------------------------------------------------------------------
 Write-Host "`nChecking the installation..."
 $env:PATH = "$Root;$env:PATH"
@@ -135,9 +159,10 @@ Set-Content -Path (Join-Path $tmp "check.vpy") -Value @(
     "core = vs.core",
     "print('plugins:', 'lsmas' if hasattr(core, 'lsmas') else 'MISSING lsmas')",
     "print('fft3dneocl:', 'ok' if hasattr(core, 'fft3dneocl') else 'MISSING fft3dneocl')",
-    "print('vszip:', 'ok' if hasattr(core, 'vszip') else 'MISSING vszip')"
+    "print('vszip:', 'ok' if hasattr(core, 'vszip') else 'MISSING vszip')",
+    "print('vship:', 'ok' if hasattr(core, 'vship') else 'MISSING vship')"
 ) -Encoding ascii
-& (Join-Path $pkgDst "vspipe.exe") --info (Join-Path $tmp "check.vpy") 2>&1 | Select-String "plugins:|fft3dneocl:|vszip:"
+& (Join-Path $pkgDst "vspipe.exe") --info (Join-Path $tmp "check.vpy") 2>&1 | Select-String "plugins:|fft3dneocl:|vszip:|vship:"
 if ($LASTEXITCODE -ne 0) { throw "script check failed" }
 
 Write-Host "`nVapourSynth is ready in $Root"

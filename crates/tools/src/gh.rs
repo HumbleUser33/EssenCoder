@@ -13,6 +13,9 @@ pub struct GhRelease {
     pub tag_name: String,
     #[serde(default)]
     pub prerelease: bool,
+    /// Codeberg (Gitea) also lists drafts; GitHub hides them unauthenticated.
+    #[serde(default)]
+    pub draft: bool,
     #[serde(default)]
     pub published_at: Option<String>,
     #[serde(default)]
@@ -28,17 +31,33 @@ pub struct GhAsset {
 }
 
 /// List the most recent releases of `owner/repo` (newest first).
+/// A `codeberg:` prefix on `repo` queries Codeberg instead (its Gitea
+/// API serves the same JSON shape); VShip moved off GitHub.
 pub fn list_releases(repo: &str) -> Result<Vec<GhRelease>> {
-    let url = format!("https://api.github.com/repos/{repo}/releases?per_page=20");
-    let mut resp = ureq::get(&url)
-        .header("User-Agent", USER_AGENT)
-        .header("Accept", "application/vnd.github+json")
+    let (url, api, github_accept) = match repo.strip_prefix("codeberg:") {
+        Some(path) => (
+            format!("https://codeberg.org/api/v1/repos/{path}/releases?limit=20"),
+            "Codeberg",
+            false,
+        ),
+        None => (
+            format!("https://api.github.com/repos/{repo}/releases?per_page=20"),
+            "GitHub",
+            true,
+        ),
+    };
+    let mut req = ureq::get(&url).header("User-Agent", USER_AGENT);
+    if github_accept {
+        req = req.header("Accept", "application/vnd.github+json");
+    }
+    let mut resp = req
         .call()
-        .with_context(|| format!("GitHub API request for {repo}"))?;
-    let releases: Vec<GhRelease> = resp
+        .with_context(|| format!("{api} API request for {repo}"))?;
+    let mut releases: Vec<GhRelease> = resp
         .body_mut()
         .read_json()
-        .with_context(|| format!("parsing GitHub releases for {repo}"))?;
+        .with_context(|| format!("parsing {api} releases for {repo}"))?;
+    releases.retain(|r| !r.draft);
     Ok(releases)
 }
 
