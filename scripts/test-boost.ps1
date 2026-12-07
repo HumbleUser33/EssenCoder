@@ -8,8 +8,9 @@
 #   1. fast pass runs, 2. vs-zip metrics run, 3. zones are generated,
 #   4. the final pass is given --zones. Then deletes only the final output
 #   and re-runs to prove the analysis stages are resumed (not redone).
-# Also checks parallel scoring (4 vspipe workers, merged props) and, when
-# libvship.dll is installed, GPU scoring (VShip SSIMULACRA2).
+# Also checks parallel scoring (4 vspipe workers, merged props), GPU scoring
+# (VShip SSIMULACRA2, when libvship.dll is installed) and that a GPU denoiser
+# (FFT3D, when fft3dneocl.dll is installed) forces a single scoring worker.
 #
 # Needs VapourSynth + vs-zip installed (scripts\install-vapoursynth.ps1).
 # Report -> Test-samples\bench\boost-report.md ; exit code = failures.
@@ -73,10 +74,11 @@ Log ""
 # ---------------------------------------------------------------------------
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 function New-BoostJob([string]$id, [string]$outPath, [bool]$boostOn,
-                      [string]$metric = 'Xpsnr', [int]$jobs = 0) {
+                      [string]$metric = 'Xpsnr', [int]$jobs = 0, [bool]$denoise = $false) {
     $escOut = $outPath -replace '\\', '\\'
     $escSrc = $source -replace '\\', '\\'
     $on = if ($boostOn) { 'true' } else { 'false' }
+    $den = if ($denoise) { 'true' } else { 'false' }
     @"
 {
   "schema_version": 1,
@@ -90,7 +92,8 @@ function New-BoostJob([string]$id, [string]$outPath, [bool]$boostOn,
         "container": "WebM",
         "rate_control": "Crf",
         "crf": 30.0,
-        "boost": { "enabled": $on, "fast_speed": "Faster", "metric": "$metric", "scoring_jobs": $jobs, "aggressive": false, "unshackle": false }
+        "boost": { "enabled": $on, "fast_speed": "Faster", "metric": "$metric", "scoring_jobs": $jobs, "aggressive": false, "unshackle": false },
+        "filters": { "denoise": { "enabled": $den } }
       },
       "state": { "state": "queued" }
     }
@@ -221,6 +224,32 @@ if (Test-Path $libvship) {
     Check ($encText5 -match '--zones [\d]+,[\d]+,') 'GPU run produced zones'
 } else {
     Log "- [SKIP] libvship.dll missing (run scripts\install-vapoursynth.ps1)"
+}
+Log ""
+
+# ---------------------------------------------------------------------------
+# 7. GPU denoiser forces a single scoring worker (FFT3D runs on the GPU:
+#    several workers would each load their own OpenCL buffers and fight).
+#    Skipped when fft3dneocl.dll is not installed.
+# ---------------------------------------------------------------------------
+Log "## 7. GPU denoiser forces 1 worker"
+$fft3d = Join-Path $root 'target\debug\tools\vapoursynth\lib\site-packages\vapoursynth\plugins\fft3dneocl.dll'
+if (Test-Path $fft3d) {
+    $outGpuDen = Join-Path $work 'gpuden.webm'
+    $jobGpuDenFile = Join-Path $work 'gpuden.job.json'
+    # Ask for 4 workers + CPU metric, but enable FFT3D: the count must fall to 1.
+    [IO.File]::WriteAllText($jobGpuDenFile, (New-BoostJob 994 $outGpuDen $true 'Xpsnr' 4 $true), $utf8NoBom)
+    cmd /c "`"$exe`" --headless `"$jobGpuDenFile`"" 1> (Join-Path $work 'run6.out.txt') 2> (Join-Path $work 'run6.err.txt')
+    $code6 = $LASTEXITCODE
+    $encText6 = ((Get-Content (Join-Path $work 'run6.out.txt') -ErrorAction SilentlyContinue) -join "`n")
+    Check ($code6 -eq 0 -and $encText6 -match 'FINAL ok=true') 'GPU-denoise job ok' "exit=$code6"
+    Check ($encText6 -match '\(GPU denoiser\)') 'log reports the GPU-denoiser clamp'
+    Check ($encText6 -match '1 worker, \d+ threads \(GPU denoiser\)') 'forced to a single worker'
+    Check ($encText6 -notmatch '4 parallel workers') 'no multi-worker split with FFT3D'
+    Check ($encText6 -match 'VapourSynth budget \d+ threads, \d+ MiB cache') 'per-worker budget logged'
+    Check ($encText6 -match '--zones [\d]+,[\d]+,') 'GPU-denoise run produced zones'
+} else {
+    Log "- [SKIP] fft3dneocl.dll missing (install FFT3dNeoCL on the Tools page)"
 }
 Log ""
 

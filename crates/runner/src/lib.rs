@@ -243,9 +243,40 @@ impl JobGuard {
     }
 }
 
+/// Total physically installed RAM in MiB, or None (non-Windows, or the
+/// API returning a nonsense zero). Used to size the Auto-Boost scoring
+/// workers (each one is a vspipe with its own frame cache).
+pub fn installed_ram_mib() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::SystemInformation::GetPhysicallyInstalledSystemMemory;
+        let mut kb = 0u64;
+        // SAFETY: trivial out-parameter call.
+        if unsafe { GetPhysicallyInstalledSystemMemory(&mut kb) }.is_ok() && kb > 0 {
+            Some(kb / 1024)
+        } else {
+            None
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installed_ram_is_detected() {
+        // On Windows the probe must report a plausible installed size
+        // (>= 512 MiB), never a bogus zero that would starve the budget.
+        if cfg!(windows) {
+            let mib = installed_ram_mib().expect("Win32 probe returned None on Windows");
+            assert!(mib >= 512, "implausible RAM: {mib} MiB");
+        }
+    }
 
     #[test]
     fn capture_stdout_of_simple_command() {

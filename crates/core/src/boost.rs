@@ -113,10 +113,13 @@ impl AutoBoostSettings {
 
     /// Effective number of scoring worker processes: `detected_cores`
     /// for auto (0), user values clamped to 1..`MAX_SCORING_JOBS`, and
-    /// always 1 for the GPU metric (VShip runs its own GPU streams;
-    /// several processes would just duplicate VRAM and decode work).
-    pub fn scoring_jobs_resolved(self, detected_cores: usize) -> usize {
-        if self.metric == BoostMetric::Ssimulacra2Gpu {
+    /// always 1 for the GPU metric (VShip runs its own GPU streams) or
+    /// when a GPU filter is in the chain (`gpu_filter`, i.e. the FFT3D
+    /// denoiser): each worker would load its own ~1.6 GB of OpenCL
+    /// device buffers and they all fight for one GPU - measured to
+    /// exhaust VRAM and crash at 8 workers.
+    pub fn scoring_jobs_resolved(self, detected_cores: usize, gpu_filter: bool) -> usize {
+        if gpu_filter || self.metric == BoostMetric::Ssimulacra2Gpu {
             return 1;
         }
         let wanted = match self.scoring_jobs {
@@ -124,6 +127,30 @@ impl AutoBoostSettings {
             n => n as usize,
         };
         wanted.clamp(1, MAX_SCORING_JOBS)
+    }
+}
+
+/// VapourSynth budget for one scoring worker process (what the metrics
+/// `.vpy` pins as `core.num_threads` / `core.max_cache_size`).
+#[derive(Debug, Clone, Copy)]
+pub struct WorkerBudget {
+    pub threads: usize,
+    pub cache_mib: u64,
+}
+
+/// Compute the per-worker budget. `vspipe` defaults to one scheduler
+/// thread per core and every in-flight frame pair is pinned RAM (~25 MB
+/// at 4K 10-bit), so with several workers each process must shrink or
+/// they thrash ("Memory usage still over the limit" flushes - measured
+/// on a 4K HDR sample). Cache share: a third of the per-worker RAM
+/// slice, clamped so a lone worker still holds a useful window.
+/// `core.num_threads` and `core.max_cache_size` are both settable in
+/// the bundled R82 (verified; `core.max_threads` does not exist).
+pub fn scoring_worker_budget(cores: usize, workers: usize, total_ram_mib: u64) -> WorkerBudget {
+    let workers = workers.max(1) as u64;
+    WorkerBudget {
+        threads: (cores.max(1) as u64 / workers).max(1) as usize,
+        cache_mib: (total_ram_mib / workers / 3).clamp(512, 3072),
     }
 }
 
@@ -669,20 +696,20 @@ mod tests {
         // Old job files without the field stay on auto.
         let legacy: AutoBoostSettings = serde_json::from_str("{}").unwrap();
         assert_eq!(legacy.scoring_jobs, 0);
-        assert_eq!(auto.scoring_jobs_resolved(16), 8); // capped
-        assert_eq!(auto.scoring_jobs_resolved(3), 3);
-        assert_eq!(auto.scoring_jobs_resolved(0), 1); // never 0 workers
+        assert_eq!(auto.scoring_jobs_resolved(16, false), 8); // capped
+        assert_eq!(auto.scoring_jobs_resolved(3, false), 3);
+        assert_eq!(auto.scoring_jobs_resolved(0, false), 1); // never 0 workers
         let two = AutoBoostSettings {
             scoring_jobs: 2,
             ..Default::default()
         };
-        assert_eq!(two.scoring_jobs_resolved(16), 2);
+        assert_eq!(two.scoring_jobs_resolved(16, false), 2);
         assert_eq!(
             AutoBoostSettings {
                 scoring_jobs: 99,
                 ..Default::default()
             }
-            .scoring_jobs_resolved(16),
+            .scoring_jobs_resolved(16, false),
             MAX_SCORING_JOBS
         );
         // GPU metric: always one process, whatever the setting says.
@@ -691,7 +718,28 @@ mod tests {
             scoring_jobs: 8,
             ..Default::default()
         };
-        assert_eq!(gpu.scoring_jobs_resolved(16), 1);
+        assert_eq!(gpu.scoring_jobs_resolved(16, false), 1);
+        // FFT3D (GPU denoiser) in the chain: also one process for CPU metrics.
+        assert_eq!(auto.scoring_jobs_resolved(16, true), 1);
+        assert_eq!(two.scoring_jobs_resolved(16, true), 1);
+    }
+
+    #[test]
+    fn scoring_worker_budget_splits_threads_and_sizes_cache() {
+        // 16 cores, 32 GB: 8 workers -> 2 threads each, ~1.3 GB cache each.
+        let b = scoring_worker_budget(16, 8, 32_768);
+        assert_eq!((b.threads, b.cache_mib), (2, 1_365));
+        // Single worker keeps every core and a roomy (capped) cache.
+        let b = scoring_worker_budget(16, 1, 32_768);
+        assert_eq!((b.threads, b.cache_mib), (16, 3_072));
+        // Tiny RAM: cache floor keeps one 4K pipeline from thrashing.
+        let b = scoring_worker_budget(16, 8, 2_048);
+        assert_eq!((b.threads, b.cache_mib), (2, 512));
+        // Never 0 threads, whatever the machine reports.
+        let b = scoring_worker_budget(1, 4, 4_096);
+        assert_eq!((b.threads, b.cache_mib), (1, 512));
+        let b = scoring_worker_budget(0, 0, 0);
+        assert_eq!((b.threads, b.cache_mib), (1, 512));
     }
 
     #[test]

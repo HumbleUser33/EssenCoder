@@ -394,6 +394,7 @@ pub fn render_vpy(
 /// metric (vs-zip on CPU, VShip on GPU), on every `step`-th frame. The
 /// reference uses the exact same filter chain as the encode, so the clips
 /// line up.
+#[allow(clippy::too_many_arguments)]
 pub fn render_boost_vpy(
     source: &Path,
     fastpass: &Path,
@@ -402,7 +403,10 @@ pub fn render_boost_vpy(
     src_height: u32,
     metric: crate::boost::BoostMetric,
     step: u64,
+    budget: crate::boost::WorkerBudget,
 ) -> String {
+    let threads = budget.threads;
+    let cache_mib = budget.cache_mib;
     // XPSNR only evaluates the temporal blend when asked (upstream passes
     // temporal=False). VShip's numStream must be set explicitly: its
     // default equals the VapourSynth thread count, which explodes VRAM
@@ -423,9 +427,12 @@ pub fn render_boost_vpy(
         "import vapoursynth as vs".to_string(),
         String::new(),
         "core = vs.core".to_string(),
-        // Scoring can run as several vspipe processes at once; keep each
-        // one's frame cache modest so they do not fight over RAM.
-        "core.max_cache_size = 512".to_string(),
+        // vspipe defaults to one scheduler thread per core; each thread
+        // pins frames in RAM, so when scoring runs as several processes
+        // each one gets its share of threads and a cache sized from the
+        // remaining RAM (see boost::scoring_worker_budget).
+        format!("core.num_threads = {threads}"),
+        format!("core.max_cache_size = {cache_mib}"),
         format!(
             "clip = core.lsmas.LWLibavSource(source={})",
             py_path(source)
@@ -602,6 +609,10 @@ mod tests {
             1080,
             crate::boost::BoostMetric::Xpsnr,
             3,
+            crate::boost::WorkerBudget {
+                threads: 16,
+                cache_mib: 2048,
+            },
         );
         assert!(
             vpy.contains("core.std.Crop(clip, left=8, top=0, right=8, bottom=0)"),
@@ -704,6 +715,10 @@ mod tests {
             1080,
             crate::boost::BoostMetric::Xpsnr,
             3,
+            crate::boost::WorkerBudget {
+                threads: 16,
+                cache_mib: 2048,
+            },
         );
         assert!(
             vpy.contains(
@@ -731,6 +746,10 @@ mod tests {
             1080,
             crate::boost::BoostMetric::Ssimulacra2,
             3,
+            crate::boost::WorkerBudget {
+                threads: 8,
+                cache_mib: 1024,
+            },
         );
         assert!(vpy.contains("clip = core.fft3dneocl.FFT3D(clip)"), "{vpy}");
         assert!(
@@ -750,6 +769,10 @@ mod tests {
             2160,
             crate::boost::BoostMetric::Ssimulacra2Gpu,
             2,
+            crate::boost::WorkerBudget {
+                threads: 8,
+                cache_mib: 1536,
+            },
         );
         // numStream must be explicit: its default (thread count) blows up
         // VRAM at 4K (upstream Auto-Boost also pins it low).
@@ -757,6 +780,9 @@ mod tests {
             vpy.contains("core.vship.SSIMULACRA2(clip[::2], rec[::2], numStream=2).set_output()"),
             "{vpy}"
         );
-        assert!(vpy.contains("core.max_cache_size = 512"), "{vpy}");
+        // Both budget lines reflect the passed values (not the vspipe
+        // per-core default that made multi-worker scoring thrash RAM).
+        assert!(vpy.contains("core.num_threads = 8"), "{vpy}");
+        assert!(vpy.contains("core.max_cache_size = 1536"), "{vpy}");
     }
 }

@@ -22,12 +22,30 @@ wheel, vs-zip wheel, ffmpeg BtbN) and VShip 5.1.2.
   section 5 runs the same source once with 1 worker and once with 4 and
   compares every XPSNR value (the SVT-AV1 fast pass is deterministic for a
   fixed version/preset, so the frame pairs are the same).
-- `scoring_jobs` (0 = auto: one process per core, capped at 8). Each worker
-  decodes source + fast pass itself, so many workers cost RAM; the metrics
-  `.vpy` sets `core.max_cache_size = 512` to keep each process modest.
-- `core.max_threads` does **not** exist in R82 (AttributeError - verified);
-  worker oversubscription is left to the OS scheduler, bounded by the
-  worker cap.
+- `scoring_jobs` (0 = auto: one process per core, capped at 8).
+- **RAM/VRAM budget (why the naive version thrashed).** A vspipe scores
+  with `core.num_threads` scheduler threads **by default = every core**,
+  and every in-flight frame pair is pinned RAM (~25 MB at 4K 10-bit).
+  With 8 workers that is 8x the core count of threads and the frame cache
+  blows past `core.max_cache_size`, so VapourSynth repeatedly logs
+  "Memory usage still over the limit, flushing pipeline" and scoring
+  grinds to ~0.3 fps (measured on a 4K HDR sample). Fix: the metrics
+  `.vpy` pins `core.num_threads = cores/workers` and a per-worker
+  `core.max_cache_size` sized from installed RAM
+  (`boost::scoring_worker_budget`: RAM/workers/3, clamped 512..3072 MiB).
+  Both properties are settable in R82 (verified); `core.max_threads` does
+  **not** exist (AttributeError - verified), only `core.num_threads`.
+  Installed RAM is read with `GetPhysicallyInstalledSystemMemory`
+  (`runner::installed_ram_mib`).
+- **GPU filters force a single worker.** The metrics `.vpy` runs the same
+  filter chain as the encode, so FFT3D (OpenCL) is in it too. Each vspipe
+  would load its own ~1.6 GB of OpenCL device buffers and all of them
+  contend for one GPU; 8 workers exhaust VRAM and crash (measured). With
+  `filters.denoise` enabled the worker count therefore falls to 1 for
+  every metric (`scoring_jobs_resolved`'s `gpu_filter` argument), and the
+  log says so. This also explains GPU load during the grain-table
+  pre-analysis when FFT3D is on: that pass reads the filtered frames, so
+  FFT3D runs there too (SvtFgEssential itself is CPU-only).
 - The GPU metric always runs a single process (VShip parallelises on the
   GPU itself).
 

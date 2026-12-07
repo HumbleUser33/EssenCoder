@@ -15,8 +15,8 @@ use std::time::Instant;
 
 use essencoder_core::boost::{
     aggregate, generate_zones, merge_props_json, parse_keyframe_pts, parse_vspipe_progress,
-    sample_chunks, samples_to_frames, scores_from_props_json, zones_summary, BoostMetric,
-    BoostState,
+    sample_chunks, samples_to_frames, scores_from_props_json, scoring_worker_budget, zones_summary,
+    BoostMetric, BoostState,
 };
 use essencoder_core::encode::{build_encode_args, ColorMeta, EncodeSettings, HdrMeta, Zone};
 use essencoder_core::filters::render_boost_vpy;
@@ -624,7 +624,17 @@ pub fn run_stages(ctx: &BoostContext) -> Result<Vec<Zone>, String> {
         let cores = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1);
-        let jobs = boost.scoring_jobs_resolved(cores);
+        let ram_mib = essencoder_runner::installed_ram_mib().unwrap_or(16 * 1024);
+        // FFT3D denoise runs on the GPU (OpenCL): each vspipe would load
+        // its own ~1.6 GB of device buffers and they all fight for one
+        // card, so scoring falls back to a single worker (crash-proof,
+        // measured with 8 workers exhausting VRAM).
+        let gpu_filter = ctx.settings.filters.denoise.enabled;
+        let gpu_metric = boost.metric == BoostMetric::Ssimulacra2Gpu;
+        let jobs = boost.scoring_jobs_resolved(cores, gpu_filter);
+        let budget = scoring_worker_budget(cores, jobs, ram_mib);
+        let threads = budget.threads;
+        let cache_mib = budget.cache_mib;
         let script = render_boost_vpy(
             ctx.source,
             &fastpass,
@@ -633,6 +643,7 @@ pub fn run_stages(ctx: &BoostContext) -> Result<Vec<Zone>, String> {
             ctx.dims.1,
             boost.metric,
             step,
+            budget,
         );
         std::fs::write(&vpy, &script).map_err(|e| format!("writing metrics.vpy: {e}"))?;
         let step_words = match step {
@@ -640,16 +651,21 @@ pub fn run_stages(ctx: &BoostContext) -> Result<Vec<Zone>, String> {
             2 => "every 2nd frame".to_string(),
             n => format!("every {n}th frame"),
         };
+        let worker_words = if gpu_metric {
+            " (GPU streams)".to_string()
+        } else if gpu_filter {
+            format!(", {jobs} worker, {threads} threads (GPU denoiser)")
+        } else if jobs > 1 {
+            format!(", {jobs} parallel workers, {threads} threads each")
+        } else {
+            String::new()
+        };
         (ctx.send)(WorkerEvent::EncodeLine(format!(
-            "Auto-Boost 2/4: scoring with {} ({step_words}){jobs_words}",
+            "Auto-Boost 2/4: scoring with {} ({step_words}){worker_words}",
             boost.metric.as_str(),
-            jobs_words = if boost.metric == BoostMetric::Ssimulacra2Gpu {
-                String::new()
-            } else if jobs > 1 {
-                format!(", {jobs} parallel workers")
-            } else {
-                String::new()
-            }
+        )));
+        (ctx.send)(WorkerEvent::EncodeLine(format!(
+            "Auto-Boost: per-worker VapourSynth budget {threads} threads, {cache_mib} MiB cache (of {ram_mib} MiB RAM, {cores} cores)"
         )));
         // One scored frame per step (vspipe -p counts these too).
         let expected_samples = state.nframes.div_ceil(step);

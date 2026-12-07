@@ -27,10 +27,13 @@ fn available_cores() -> usize {
 }
 
 /// Label for the scoring-workers combo: shows what "auto" means right
-/// now, and what the GPU metric forces.
-fn scoring_jobs_label(jobs: u32, cores: usize, gpu_metric: bool) -> String {
+/// now, and what the GPU metric or the GPU denoiser force.
+fn scoring_jobs_label(jobs: u32, cores: usize, gpu_metric: bool, gpu_denoise: bool) -> String {
     if gpu_metric {
         return "1 (the GPU does the work)".to_string();
+    }
+    if gpu_denoise {
+        return "1 (FFT3D denoise uses the GPU)".to_string();
     }
     match jobs {
         0 => format!(
@@ -133,22 +136,31 @@ impl EssenCoderApp {
                                     "How many vspipe processes score frames at the same time\n\
                                      (each takes one contiguous slice of the movie). More is\n\
                                      faster on the scoring stage only - the final encode is\n\
-                                     unaffected. Each worker decodes the source itself, so\n\
-                                     very high numbers cost RAM. The GPU metric always uses\n\
-                                     one process (VShip runs its own GPU streams).",
+                                     unaffected. Each worker re-decodes the source, so they\n\
+                                     share the cores and their memory budget is split; the cap\n\
+                                     is 8 because past that decoding and RAM stop paying off.\n\
+                                     Forced to 1 for the GPU metric, and when FFT3D denoise is\n\
+                                     on (that filter already runs on the graphics card).",
                                 );
                             let gpu_metric =
                                 self.encode.settings.boost.metric == BoostMetric::Ssimulacra2Gpu;
+                            let gpu_denoise = self.encode.settings.filters.denoise.enabled;
                             egui::ComboBox::from_id_salt("boost_jobs_combo")
                                 .selected_text(scoring_jobs_label(
                                     self.encode.settings.boost.scoring_jobs,
                                     available_cores(),
                                     gpu_metric,
+                                    gpu_denoise,
                                 ))
                                 .show_ui(ui, |ui| {
                                     for jobs in [0u32, 1, 2, 4, 8] {
                                         let label = if jobs == 0 {
-                                            scoring_jobs_label(0, available_cores(), gpu_metric)
+                                            scoring_jobs_label(
+                                                0,
+                                                available_cores(),
+                                                gpu_metric,
+                                                gpu_denoise,
+                                            )
                                         } else {
                                             jobs.to_string()
                                         };
