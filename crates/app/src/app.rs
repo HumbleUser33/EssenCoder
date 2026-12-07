@@ -401,6 +401,54 @@ fn section_hint(section: Section) -> &'static str {
 mod tests {
     use super::*;
 
+    /// The Encode page must end at the bottom of the window, never past it:
+    /// a past-the-edge layout clipped the "App log" header under the window
+    /// border once. Both app-log states are checked (open and closed) - the
+    /// layout measures the real rows, so the sum cannot overshoot anymore.
+    #[test]
+    fn encode_page_never_overflows_the_window_bottom() {
+        for app_log_open in [false, true] {
+            let mut app = EssenCoderApp::default();
+            for i in 0..7 {
+                app.log.push(format!("[2026-12-07] app line {i}"));
+            }
+            for i in 0..40 {
+                app.encode.encoder_log.push(format!("encoder line {i}"));
+            }
+            let ctx = egui::Context::default();
+            let mut input = egui::RawInput::default();
+            let window_h = 700.0;
+            input.screen_rect = Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, window_h),
+            ));
+            // Same context for both frames: the app-log box sizes itself
+            // from the content height the previous frame measured.
+            for _ in 0..2 {
+                let mut out = ctx.run_ui(input.clone(), |ui| {
+                    let ctx = ui.ctx().clone();
+                    let id = ui.make_persistent_id("encode_app_log");
+                    let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
+                        &ctx, id, false,
+                    );
+                    state.set_open(app_log_open);
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        app.page(ui, &ctx, Section::Encode);
+                        // The cursor sits after the last widget's trailing
+                        // item spacing; allow that plus GUI rounding.
+                        assert!(
+                            ui.cursor().min.y <= window_h + ui.spacing().item_spacing.y + 1.0,
+                            "app_log_open={app_log_open}: content reaches {:.1} past the {:.1}-px window",
+                            ui.cursor().min.y,
+                            window_h
+                        );
+                    });
+                });
+                out.textures_delta.clear();
+            }
+        }
+    }
+
     /// Every page must render in the empty state - no source loaded, tools
     /// not installed, no profile yet. That is what a fresh portable folder
     /// shows first, and a panic there looks like "the app does not start".

@@ -976,9 +976,10 @@ fn describe_filters(f: &FilterSettings, src: Option<(u32, u32)>) -> String {
 
 impl EssenCoderApp {
     /// Encode page: the encode actions, the queue, then a bottom strip with
-    /// the command line, the encoder output and the app log. The queue and
-    /// the two log areas split the window height, so a taller window shows
-    /// more log instead of empty space.
+    /// the command line, the encoder output and the app log. The encoder
+    /// output takes all the height the queue and the app log do not use
+    /// (the app log hugs its own lines), so a taller window means more log
+    /// and the strip always ends at the window's bottom edge.
     pub(super) fn encode_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         // Deferred actions (executed after the widgets, no borrow conflicts).
         let mut want_encode = false;
@@ -1140,26 +1141,40 @@ impl EssenCoderApp {
         }
 
         // ---- logs -----------------------------------------------------------
-        // Sized from what is left at this very point, not from an estimate:
-        // app log closed, the encoder output takes the whole rest; open, the
-        // two bodies share it evenly (each minus its own header line).
-        let header_line = 24.0;
+        // Both areas always end at the window's bottom edge: the app log
+        // hugs its own content (measured from the previous frame - the exact
+        // height cannot be known before drawing) and the encoder output
+        // takes every remaining pixel. Row heights are read from the drawn
+        // widgets, never guessed: a constant here is what clipped the
+        // "App log" header under the window border before.
+        let app_log_content_id = ui.make_persistent_id("encode_app_log_content_h");
+        let row_height = ui
+            .fonts_mut(|fonts| egui::RichText::new("M").font_height(fonts, ui.style()))
+            .max(14.0);
+        let spacing_y = ui.spacing().item_spacing.y;
+        let header_row = row_height + spacing_y;
         let rest = ui.available_height();
-        // App log closed: the encoder output fills everything left. Open: the
-        // encoder output takes at most half and shrinks to its content, and
-        // the app log body (drawn last) gets the exact remaining height -
-        // the two areas always end at the window's bottom edge, never above.
-        let encoder_log_h = if app_log_open {
-            ((rest - header_line * 2.0) * 0.5).max(60.0)
+        let app_body_h = if app_log_open {
+            let measured = ui
+                .ctx()
+                .data(|d| d.get_temp::<f32>(app_log_content_id))
+                .unwrap_or_else(|| (self.log.len() as f32).max(4.0) * row_height);
+            // The encoder output always keeps a usable slice.
+            measured.clamp(60.0, (rest - 2.0 * header_row - 90.0).max(60.0))
         } else {
-            (rest - header_line).max(60.0)
+            0.0
         };
-        ui.strong("Encoder output");
+        let label_row = ui.strong("Encoder output").rect.height() + spacing_y;
+        let encoder_log_h = if app_log_open {
+            (rest - label_row - header_row - app_body_h).max(60.0)
+        } else {
+            (rest - label_row - header_row).max(60.0)
+        };
         egui::ScrollArea::vertical()
             .id_salt("encoder_log_area")
             .stick_to_bottom(true)
             .max_height(encoder_log_h)
-            .auto_shrink([false, app_log_open])
+            .auto_shrink([false, false])
             .show(ui, |ui| {
                 for line in &self.encode.encoder_log {
                     ui.monospace(egui::RichText::new(line).small());
@@ -1175,18 +1190,23 @@ impl EssenCoderApp {
             ui.weak(format!("({})", self.log.len()));
         })
         .body(|ui| {
-            // Measured after the header line: fills to the bottom exactly.
-            let app_log_h = ui.available_height().max(60.0);
-            egui::ScrollArea::vertical()
+            // Content-hugging box: the height the lines really took last
+            // frame (wrapping included), clamped to what is left here.
+            let avail = ui.available_height().max(60.0);
+            let content = egui::ScrollArea::vertical()
                 .id_salt("app_log_scroll")
-                .max_height(app_log_h)
+                .max_height(app_body_h.min(avail))
                 .stick_to_bottom(true)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     for line in &self.log {
                         ui.monospace(line);
                     }
+                    ui.min_rect().height()
                 });
+            let measured = content.inner.max(row_height);
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(app_log_content_id, measured));
         });
 
         // ---- execute deferred actions -----------------------------------------
