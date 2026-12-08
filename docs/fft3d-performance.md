@@ -11,6 +11,15 @@ Harness: `vspipe -c y4m --filter-time` on 300 frames of the real chain
 GPU utilization sampled every 300 ms with `nvidia-smi`
 (reproducible with `scripts/fft3d-perf.ps1`).
 
+> **2026-12-08 update.** Every number here was measured in what turned out
+> to be the machine's *aged* speed state: the identical chain runs
+> **63-65 fps right after a boot** and 30-34 fps once the driver session is
+> ~25-40 min old, with clocks, utilization, memory placement and PCIe
+> verified identical (`docs/fft3dneocl-diagnostic.md`). Also, the worker
+> scaling table below was capped by a harness artifact (y4m stdout piped
+> through PowerShell); with stdout redirected to NUL the same test gives
+> ~119 fps aggregate at 4 workers (~3.7x, `scripts/fft3d-state-probe.ps1`).
+
 ## The chain that was slow
 
 `FFT3D(clip, bt=5, sharpen=0.3)` on the cropped 4K frame (DenoiseFirst,
@@ -30,7 +39,11 @@ pipeline; FFT3D's `--filter-time` share ~81%, i.e. ~25.7 ms/frame.
 | **resize first (FFT3D at 1920x800)**      | **111.1** | **2.8** | 14% | 500 MiB |
 
 Concurrent whole-pipeline vspipe processes (base chain, split frame
-ranges, aggregate throughput):
+ranges, aggregate throughput) - 2026-12-07 run, whose stdout went through
+a PowerShell pipe; that consumer alone caps this chain at ~59 fps, so the
+aggregate row is a harness floor, not a hardware ceiling. Re-measured
+2026-12-08 with stdout to NUL: each of 4 workers still ran ~30 fps
+(**~119 fps aggregate, ~3.7x**), scaling nearly linearly.
 
 | Workers | Aggregate fps | Speed-up | VRAM peak (idle baseline ~4.2 GB) |
 |---------|---------------|----------|-----------------------------------|
@@ -52,12 +65,17 @@ ranges, aggregate throughput):
 3. **Frame time scales with transferred pixels, and the GPU sits idle
    ~85% of the time.** The per-frame cost follows byte volume: 4K crop
    (9.2 MB/MP plane set) ~25.7 ms vs 1080p ~2.8 ms at the same 14% GPU
-   utilization. CPU<->GPU frame copies (pageable staging memory, a
-   known weak point of NVIDIA's OpenCL runtime) plus one synchronous
-   queue dominate; the actual FFT math is a few ms of that.
+   utilization. It is not PCIe bandwidth (the ~1.1 GB/s of a 30 fps run
+   is ~3% of a Gen4 x16 link): CPU<->GPU frame copies (pageable staging
+   memory, a known weak point of NVIDIA's OpenCL runtime) plus one
+   synchronous queue dominate; the actual FFT math is a few ms of that.
+   That per-frame overhead is also what the driver-session anomaly
+   doubles (15.9 -> 30 ms, `docs/fft3dneocl-diagnostic.md`).
 4. **Different processes = different GPU contexts**, so several vspipe
-   workers overlap those idle gaps: ~1.9x at 4 workers until VRAM runs
-   out (~2.1 GiB of device buffers per instance at 4K, measured).
+   workers overlap those idle gaps: ~3.7x at 4 workers measured with
+   NUL-redirected stdout (the 2026-12-07 table above read 1.9x only
+   because its consumer capped the runs) until VRAM runs out (~2.1 GiB
+   of device buffers per instance at 4K, measured).
 
 ## What EssenCoder does (implemented 2026-12-07)
 
@@ -72,6 +90,10 @@ ranges, aggregate throughput):
   VRAM saving of "resize, then denoise".
 
 ## What would fix the root cause (upstream)
+
+A complete write-up with every ruled-out measurement now exists:
+`docs/fft3dneocl-diagnostic.md` (+ repro `scripts/fft3d-state-probe.ps1`) -
+use it as the issue body instead of the first draft below.
 
 Draft for a GitHub issue on `HumbleUser33/FFT3dNeoCL` (not posted):
 

@@ -1,0 +1,220 @@
+# FFT3dNeoCL - driver-state performance anomaly (full diagnostic)
+
+Date: 2026-12-08. Measured by hand over one day on a single machine, in the
+context of the EssenCoder project (a portable Windows front end that drives
+the plugin through VapourSynth; its repo holds this document and the repro
+scripts).
+
+Audience: whoever works on `HumbleUser33/FFT3dNeoCL`. Everything below is
+reproducible with the script and the .vpy in this repo; the numbers are raw
+`vspipe` stderr and `nvidia-smi` output, not model estimates.
+
+## TL;DR
+
+The same machine, the same `vspipe` command line and the same clip run in
+**two discrete, reproducible speed states**:
+
+| State | Chain throughput | Per-frame wall time |
+|-------|------------------|---------------------|
+| "Fresh" (right after boot, or after >= ~1 h deep idle) | **63-65 fps** | 15.4-15.9 ms |
+| "Aged" (appears by itself ~25-40 min after the device powers up) | **30-34 fps** | 29-32 ms |
+
+Nothing changes between the states except driver/device session age: same
+clocks (see below), same GPU utilization (14-19%), same device-buffer
+allocations, same PCIe link, no background load. The slowdown flips back
+**only** when the GPU device re-initializes (reboot, or several hours of
+deep idle; 73 min of idle recovered the middle: 43 fps).
+
+Four concurrent single-threaded `vspipe` processes in the *aged* state each
+still run ~30 fps, i.e. **~119 fps aggregate - 3.5x what one process gets**.
+So the GPU is not the limit, and there is no cross-process contention: what
+doubles in the aged state is a **per-process, per-frame wait inside the
+submit/sync path of one OpenCL context**. The plugin would be immune to the
+whole driver mystery if the per-frame path overlapped instead of waiting
+(see "Suggestions").
+
+## Environment
+
+| | |
+|---|---|
+| GPU | NVIDIA GeForce RTX 4080 SUPER 16 GB |
+| Driver | 610.88 (Windows; NVIDIA App global power mode "Prefer maximum performance", active in both states) |
+| OS | Windows 11 Pro 10.0.26300 |
+| CPU / RAM | Ryzen 7 9700X-class, 16 threads / 32 GB |
+| Plugin | `fft3dneocl.dll` v1.0 (VapourSynth R82 portable, bundled by EssenCoder) |
+| Clip | `Riddick-ORIG.mkv`, 3840x2160 HEVC 10-bit, 1507 frames |
+
+The chain (also written by `scripts/fft3d-state-probe.ps1`):
+
+```python
+import vapoursynth as vs
+
+core = vs.core
+clip = core.lsmas.LWLibavSource(source=r'...\Riddick-ORIG.mkv')
+clip = core.std.Crop(clip, left=0, top=280, right=0, bottom=280)   # -> 3840x1600
+clip = core.fft3dneocl.FFT3D(clip, bt=5, sharpen=0.3)
+clip = core.resize.Spline36(clip, width=1920, height=800)
+clip.set_output()
+```
+
+Device buffers reported at init: `1269.4 + 2 x 323.5 MiB` (~1.9 GiB),
+identical in both states.
+
+## How to reproduce
+
+```
+.\scripts\fft3d-state-probe.ps1            # 3x back-to-back + 4-way concurrent
+```
+
+Single run, without the script (stdout must go to NUL - see the artifact
+warning below):
+
+```
+vspipe -s 0 -e 299 -c y4m chain.vpy - 1>nul 2>err.txt   # fps line lands in err.txt
+```
+
+Schedule observed on 2026-12-08 (all standalone `vspipe`, no application
+involved):
+
+| Time | Event | Result |
+|------|-------|--------|
+| 09:39 | boot | |
+| 09:45-09:48 | full production encode #1 (fast pass = this chain + SVT-AV1) | fast pass **65.5 fps** |
+| ~09:52 | standalone probe, 300 frames | **62.8 fps** (still fast, 12 min after encode #1) |
+| 10:02-10:05 | full production encode #2 (scoring with 6 GPU workers at 10:03, VRAM peak ~14 GB) | fast pass **64.2 fps** |
+| 10:12 onward | standalone probes, back-to-back, nothing else running | **30.9 / 32.3 / 32.5 / 32.7 / 31.4 / 33.6 / 34.5 fps** |
+
+So the flip happened ~1-9 min after encode #2's GPU scoring peak, without
+any user action; and earlier it had survived 16+ min after encode #1's
+identical peak. The flip trigger is not pinpointed, but correlates with the
+device having been up ~25-40 min (and with the multi-worker VRAM peaks).
+
+Recovery curve (fast-pass runs of the full pipeline):
+
+| Idle before run | fps |
+|-----------------|-----|
+| reboot | 65.5 |
+| ~9.5 h (overnight, monitors off) | 61.8 |
+| 73 min | 43.2 |
+| 12 min | 31.4 |
+| 2 min | 30.9 |
+
+Long idle behaves like a boot, consistent with the device reaching a low
+power state and re-initializing on wake.
+
+## What is NOT the cause (measured)
+
+| # | Hypothesis | Measurement that refutes it |
+|---|------------|------------------------------|
+| 1 | Thermal / power throttling | During an aged-state probe: 53 degC, 67 W, `clocks_event_reasons.active = 0x1` (none). Identical readings in both states. |
+| 2 | Core clock state | In the aged state, `nvidia-smi -lgc 2790,2790` (admin) -> still **32.9 / 34.0 fps**. Fresh-state fast passes run at 2730-2790 under load, aged at 2580 - an 8% difference against a 2x slowdown. The NVIDIA App "Prefer maximum performance" mode was enabled in both states (idle pinned at 2580 MHz / 45 W in both). |
+| 3 | Memory clock state | 12001 vs 11751 MHz reported depending on load; irrelevant given #2 - locked clocks change nothing. |
+| 4 | PCIe link or volume | Link Gen4 x16 at full width in both states. y4m flow at 30 fps for this chain is ~1.1 GB/s, ~3% of Gen4 x16. |
+| 5 | Spill to shared GPU memory (WDDM) | `\GPU Process Memory(pid_*)\...`: vspipe = **2224 MiB dedicated / 72 MiB shared in both states**, identical to the MiB. |
+| 6 | VRAM pressure / fragmentation as a direct trigger | Aged-state probes run standalone at 3.8/16.4 GB used, no recent spike in the last minutes, and the state persists unchanged. |
+| 7 | Background CPU contention | `\Process(*)\% Processor Time` top snapshot in the aged state: no process above 5%. Total CPU busy during a 33 fps probe: ~12%. |
+| 8 | The driving app (egui GUI) redrawing | Killed the app, re-probed: still 31-34 fps. Reproduces with standalone `vspipe`, no application at all. |
+| 9 | Another CUDA/OpenCL client time-slicing | `nvidia-smi --query-compute-apps`: no llama.cpp/CUDA compute process; only desktop D3D apps (Explorer etc.), present in both states. An LM Studio server was running; its log shows only `/models` polling, no inference. |
+| 10 | Warm-up / JIT / cache within a run | Full 1507-frame aged run: **33.35 fps flat from the first second to the last** (telemetry at 1 Hz: clock, util, power constant; no ramp). |
+| 11 | LSMAS index rebuild | Deleting the `.lwi` and re-running: still 33 fps in the aged state. |
+| 12 | Measurement harness | stdout must be redirected to NUL. `vspipe ... | Out-Null` in PowerShell (or any pipe-to-PowerShell) caps the *aggregate* around ~59 fps and produced an earlier wrong scaling curve - see below. |
+
+Task Manager note (for anyone re-running this): Task Manager's "3D" graph
+reads ~95% while `nvidia-smi` and HWiNFO/NVAPI read 14-19%. That is counter
+semantics (time-slice occupancy of the 3D engine vs actual SM activity);
+`nvidia-smi` and NVAPI figures are used throughout here.
+
+## Where the time goes
+
+| Configuration | Wall / frame | GPU real work / frame | Note |
+|---------------|-------------|-----------------------|------|
+| Fresh, 1 process | 15.9 ms | ~8 ms equivalent | |
+| Aged, 1 process | **29-30 ms** | ~8 ms equivalent | utilization still 14-19% |
+| Aged, 4 processes | ~30 ms each | ~8 ms | **119 fps aggregate** |
+
+`vspipe --filter-time` in the aged state (300 frames, 8.71 s wall):
+`FFT3D 86.31 s` - the filter accumulates roughly **10x the wall time**
+across its threads, i.e. threads sit blocked in the plugin's wait calls,
+they do not crunch. Yesterday's variant matrix (same repo,
+`docs/fft3d-performance.md`: luma-only, `bt=1`, block-size, resolution)
+shows the same: cutting 2/3 of the GPU work does not move the frame time.
+Kernel time itself was measured at ~3.6 ms of the ~25.7 ms attributed to
+FFT3D in the aged state.
+
+The 4-process result is the key one:
+
+```
+workers=1:  300f in 9.2s   -> 32.6 fps
+workers=4:  each 300f in 9.0 / 11.8 / 10.1 / 9.7s -> 33.3 / 25.5 / 29.6 / 30.9 fps (~119 fps aggregate)
+```
+
+If the aged state were a hardware or scheduler limitation, 4 processes
+would each slow to ~8 fps. If it were cross-process contention, the 4-way
+per-process rate would drop. It does not: four OpenCL contexts overlap the
+waiting perfectly, so the doubled cost is a **serial wait inside each
+process's own frame path**, and the GPU sits ~2/3 idle even with four
+contexts.
+
+## Suspects
+
+Ordered by how well they fit all the data (state flips on device
+re-initialization; only the per-process serial path is affected; no
+measurable hardware difference):
+
+1. **WDDM submit/complete latency of the per-frame OpenCL path varies with
+   driver session state.** FFT3D's frame path (inferred from behavior, the
+   source is a fork of neo_FFT3D) does pageable host-buffer transfers plus
+   synchronous per-frame waits. Pageable transfers through WDDM go through
+   probe-and-lock + driver staging copies whose cost is known to depend on
+   driver-internal pool state; a driver that has handled large multi-GB
+   multi-context loads (the Auto-Boost scoring stage peaks ~14 GB over 6
+   contexts) may keep a degraded staging/deferred-submit path until the
+   device re-initializes. Everything the user can measure looks identical
+   because the bytes on the wire are identical - only the latency path is
+   worse.
+2. **GSP/RM scheduling quantum change.** The device "learns" a workload
+   pattern after tens of minutes and stretches timeslice wakeups for
+   spiky/light-duty single-context clients (each FFT3D frame is a ~8 ms GPU
+   burst separated by ~20 ms of CPU work). Multi-context clients hide it;
+   long-deep-idle re-init resets it.
+3. Some other driver-session resource (kernel validation cache, per-session
+   allocation pools) - least likely, since per-frame cost, not init cost,
+   is what changes.
+
+The plugin cannot fix the driver, but it can make the frame path
+insensitive to per-submit/per-wait latency, which is the only lever that
+works from userspace.
+
+## Suggestions (plugin-side)
+
+1. **Pinned staging ring buffers.** One `CL_MEM_USE_HOST_PTR` (page-locked,
+   e.g. via `VirtualAlloc` + registration, or `clAllocateMemory` path on
+   NVIDIA's runtime) ring of N frames for H2D and M frames for D2H, with
+   sub-buffer offsets. Kills per-frame probe-and-lock and the pageable
+   double-copy.
+2. **Batch and overlap the syncs.** No blocking `clEnqueueMapBuffer` /
+   `clWaitForEvents` per plane / per step: enqueue all kernels for the
+   frame on one queue, wait once (`clFinish` / single event). Even better,
+   an async 3-stage pipeline (H2D | kernels | D2H) so frame N copies while
+   frame N-1 computes. The fresh state proves the machine sustains
+   15.9 ms/frame for this chain - the code path to get there already
+   exists implicitly when the driver is fresh; the goal is to get it
+   always.
+3. **Make `num_streams` real** (currently documented as accepted for future
+   use). With 2-3 streams/queues per instance, one process could hide its
+   own submit latency the same way four processes do externally.
+4. **Debug timing behind an env var** (e.g. `FFT3D_DEBUG_TIMING=1`): per
+   leg H2D ms / kernels ms / D2H ms / wait ms printed every 100 frames.
+   That alone would identify which leg doubles in the aged state - today
+   the only observable is end-to-end fps.
+5. **Harness warning for bug reports**: redirect stdout to NUL (`... -
+   1>nul` on Windows). Piping y4m through a shell/PowerShell caps results
+   (~59 fps aggregate measured) and has already skewed one scaling curve.
+
+## Files in this repo
+
+| Path | Role |
+|------|------|
+| `scripts/fft3d-state-probe.ps1` | This diagnostic's repro: 3 back-to-back single probes (stdout to NUL) + N-way concurrent, with clock/util/throttle and per-process dedicated/shared memory sampling. |
+| `scripts/fft3d-perf.ps1` | Variant matrix (planes, bw/bh, resolution...) + worker scaling from 2026-12-07 (note: its §2 pipes stdout through PowerShell - superseded for scaling numbers). |
+| `docs/fft3d-performance.md` | The variant matrix and what EssenCoder does with it. |

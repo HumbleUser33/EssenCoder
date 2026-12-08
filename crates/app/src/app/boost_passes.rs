@@ -701,6 +701,7 @@ pub fn run_stages(ctx: &BoostContext) -> Result<Vec<Zone>, String> {
             "Auto-Boost 1/4: fast pass ({} - analysis only, expect fast)",
             boost.fast_speed_clamped().as_str()
         )));
+        let started = std::time::Instant::now();
         run_fast_pass(ctx, &fastpass)?;
         let ffprobe = ctx
             .ffprobe
@@ -709,8 +710,13 @@ pub fn run_stages(ctx: &BoostContext) -> Result<Vec<Zone>, String> {
         state.nframes = nframes;
         state.stage = 1;
         save_state(&dir, &state)?;
+        // The fps here tracks the FFT3D driver-state anomaly (see
+        // docs/fft3dneocl-diagnostic.md): same encode, 65 fps right after
+        // a boot, 30 fps later - so always record how the pass ran.
+        let secs = started.elapsed().as_secs_f64().max(0.001);
         (ctx.send)(WorkerEvent::EncodeLine(format!(
-            "Auto-Boost: fast pass finished ({nframes} frames)"
+            "Auto-Boost: fast pass finished ({nframes} frames, {secs:.1} s, {:.1} fps)",
+            nframes as f64 / secs
         )));
     }
 
