@@ -1475,6 +1475,26 @@ impl EssenCoderApp {
         let Some(source) = self.encode.source.clone() else {
             return;
         };
+        // The container wins over the file name: an MKV job pointed at a
+        // stale `.webm` path would write a WebM silently (typed manually
+        // or left by a profile). Reflect the fix in the field so the user
+        // sees the name that will really be written.
+        if !self.encode.output.trim().is_empty() {
+            let fixed = self
+                .encode
+                .settings
+                .container
+                .fit_path(Path::new(self.encode.output.trim()))
+                .display()
+                .to_string();
+            if fixed != self.encode.output {
+                self.push_log(format!(
+                    "output name fitted to the {} container: {fixed}",
+                    self.encode.settings.container.label()
+                ));
+                self.encode.output = fixed;
+            }
+        }
         let output = if test {
             test_output_for(&self.encode.output)
         } else {
@@ -1621,7 +1641,7 @@ pub(crate) fn spawn_worker(
         let EncodeRun {
             encoder,
             source,
-            output,
+            mut output,
             mut settings,
             sample,
             dims,
@@ -1638,6 +1658,24 @@ pub(crate) fn spawn_worker(
         } = run;
         let started = Instant::now();
         let log = Arc::new(JobLog::open(started));
+        // Last line of defence, ahead of every use of `output` (mux temp,
+        // final file, done report): a persisted queue job or a headless
+        // call can carry a name that contradicts its container - the
+        // reported bug where an MKV job wrote a `.webm`. The container
+        // wins, so the extension always matches what was chosen.
+        let fitted = settings.container.fit_path(&output);
+        let rename_note = if fitted != output {
+            let msg = format!(
+                "output name fitted to the {} container: {} -> {}",
+                settings.container.label(),
+                output.display(),
+                fitted.display()
+            );
+            output = fitted;
+            Some(msg)
+        } else {
+            None
+        };
         log.line("=== encode started ===");
         log.line(&format!("source: {}", source.display()));
         log.line(&format!("output: {}", output.display()));
@@ -1658,6 +1696,9 @@ pub(crate) fn spawn_worker(
                 "logging to {}",
                 p.display()
             )));
+        }
+        if let Some(msg) = rename_note {
+            send(WorkerEvent::EncodeLine(msg));
         }
         let fail = |why: String, output: &Path| {
             log.line(&format!("FAILED: {why}"));

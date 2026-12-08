@@ -79,14 +79,13 @@ impl EssenCoderApp {
                         if prev_container != self.encode.settings.container {
                             // Keep the suggested output name in sync with the
                             // container the user just picked.
-                            let ext = self.encode.settings.container.as_str();
-                            let p = Path::new(&self.encode.output);
-                            if matches!(
-                                p.extension().and_then(|e| e.to_str()),
-                                Some("webm") | Some("mkv")
-                            ) {
-                                self.encode.output = p.with_extension(ext).display().to_string();
-                            }
+                            self.encode.output = self
+                                .encode
+                                .settings
+                                .container
+                                .fit_path(Path::new(&self.encode.output))
+                                .display()
+                                .to_string();
                         }
                         ui.end_row();
 

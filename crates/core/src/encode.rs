@@ -125,6 +125,26 @@ impl Container {
             Container::Mkv => "MKV",
         }
     }
+
+    /// Return `path` with this container's extension (`.webm` / `.mkv`):
+    /// a no-op when it already matches (case-insensitive), otherwise the
+    /// stem is kept and the extension replaced - a missing or foreign
+    /// extension (`.mp4`, none) also gets fixed. The container choice
+    /// must win over the file name: an MKV job pointed at a stale `.webm`
+    /// path would otherwise copy-mux a WebM into it and silently ignore
+    /// what the user picked.
+    pub fn fit_path(self, path: &std::path::Path) -> std::path::PathBuf {
+        let want = self.as_str();
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case(want))
+        {
+            path.to_path_buf()
+        } else {
+            path.with_extension(want)
+        }
+    }
 }
 
 /// One quality zone: `--zones start,end,quality`. Produced by the
@@ -818,6 +838,30 @@ mod tests {
             filters: Default::default(),
             boost: Default::default(),
         }
+    }
+
+    #[test]
+    fn fit_path_makes_the_container_win_over_the_file_name() {
+        let p = std::path::Path::new(r"C:\v\Sample.av1.webm");
+        assert_eq!(
+            Container::Mkv.fit_path(p),
+            std::path::PathBuf::from(r"C:\v\Sample.av1.mkv")
+        );
+        // Already matching: untouched, including case.
+        assert_eq!(Container::WebM.fit_path(p), p);
+        assert_eq!(
+            Container::WebM.fit_path(std::path::Path::new("out.WEBM")),
+            std::path::PathBuf::from("out.WEBM")
+        );
+        // A foreign or missing extension gets one; dots in the stem stay.
+        assert_eq!(
+            Container::Mkv.fit_path(std::path::Path::new("film.2026.mp4")),
+            std::path::PathBuf::from("film.2026.mkv")
+        );
+        assert_eq!(
+            Container::Mkv.fit_path(std::path::Path::new("out")),
+            std::path::PathBuf::from("out.mkv")
+        );
     }
 
     #[test]

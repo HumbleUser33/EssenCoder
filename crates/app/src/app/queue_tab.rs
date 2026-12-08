@@ -282,10 +282,26 @@ impl EssenCoderApp {
             self.push_log("ERROR: output path is empty - nothing added");
             return;
         }
+        // Same guard as a direct encode: the job must not queue a name
+        // that contradicts its own container setting.
+        let fitted = self
+            .encode
+            .settings
+            .container
+            .fit_path(std::path::Path::new(&output))
+            .display()
+            .to_string();
+        if fitted != self.encode.output {
+            self.push_log(format!(
+                "output name fitted to the {} container: {fitted}",
+                self.encode.settings.container.label()
+            ));
+            self.encode.output.clone_from(&fitted);
+        }
         let job = Job {
             id: self.queue.next_id,
             source: source.clone(),
-            output: std::path::PathBuf::from(output),
+            output: std::path::PathBuf::from(fitted),
             settings: self.encode.settings.clone(),
             state: JobState::Queued,
         };

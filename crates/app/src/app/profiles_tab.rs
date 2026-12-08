@@ -196,6 +196,16 @@ impl EssenCoderApp {
                     // from a profile (save_profile already dropped them).
                     settings.zones.clear();
                     self.encode.settings = settings;
+                    // A profile can change the container: the output field
+                    // must follow it, or an MKV profile would write a WebM
+                    // file under the stale name.
+                    self.encode.output = self
+                        .encode
+                        .settings
+                        .container
+                        .fit_path(std::path::Path::new(&self.encode.output))
+                        .display()
+                        .to_string();
                     self.encode.done_msg = None;
                     self.profiles.name = name.clone();
                     self.push_log(format!("profile loaded: {name}"));
