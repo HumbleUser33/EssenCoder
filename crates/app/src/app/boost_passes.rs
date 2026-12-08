@@ -1086,9 +1086,10 @@ pub fn run_stages(ctx: &BoostContext) -> Result<Vec<Zone>, String> {
         state.stage = 1;
         save_state(&dir, &state)?;
         // The fps here tracks the FFT3D driver-state anomaly (see
-        // docs/fft3dneocl-diagnostic.md): the same chain runs ~57-65 fps
-        // or ~29-31 fps, seemingly at random (not tied to boot or elapsed
-        // time) - so always record how the pass ran.
+        // docs/fft3dneocl-diagnostic.md): the same chain runs ~51-65 fps
+        // as first FFT3D use after the card was left alone (~20 min or a
+        // reboot), ~29-31 fps for runs soon after - so always record how
+        // the pass ran.
         let secs = started.elapsed().as_secs_f64().max(0.001);
         (ctx.send)(WorkerEvent::EncodeLine(format!(
             "Auto-Boost: fast pass finished ({nframes} frames, {secs:.1} s, {:.1} fps)",

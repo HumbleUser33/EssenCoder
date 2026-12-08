@@ -19,46 +19,52 @@ The same machine, the same `vspipe` command line and the same clip run in
 | "Fast" | **63-65 fps** | 15.4-15.9 ms |
 | "Slow" | **30-34 fps** | 29-32 ms |
 
-## Correction, same day: the state does NOT follow boot or elapsed time
+## Refined model, same day: the fast state is "first FFT3D use after the device was left alone"
 
-The original model ("fresh right after boot or >= ~1 h deep idle, aging by
-itself after 25-40 min") is **falsified** by a controlled reboot test with
-the production app (1507-frame clip, same filter chain, the app's own
-`fast pass finished` log lines, 2026-12-08 afternoon):
+The original model ("aging by itself after 25-40 min of session") was
+wrong about *time*; a controlled reboot test plus a later in-session run
+pin down what actually matters (production app, 1507-frame clip, the
+app's own `fast pass finished` log lines, 2026-12-08 afternoon):
 
 | Time | Mode | Fast-pass result |
 |------|------|------------------|
-| 14:03:22 | **first encode after a reboot**, 4 parallel workers | 23.9 s - **63.0 fps** aggregate (per-worker vspipe 17-20 fps) |
-| 14:09:36 | 4 parallel workers | 24.2 s - **62.2 fps** |
-| 14:13:48 | single pass (the 4th encode since the reboot, minutes after two heavy runs) | 26.7 s - **56.5 fps** |
+| 14:03:22 | first encode after reboot #1, 4 parallel workers | 23.9 s - 63.0 fps aggregate (per-worker vspipe 17-20 fps) |
+| 14:09:36 | 4 parallel workers, ~6 min later | 24.2 s - 62.2 fps |
+| 14:13:48 | first encode after reboot #2, single pass | 26.7 s - **56.5 fps** (fast state) |
+| 14:15:32 | single pass, ~2 min later | user-read ~30 fps (cancelled mid-pass, no completion line) |
+| 14:33:32 | single pass, ~18 min later, **no reboot** - the FFT3D chain was unused meanwhile (only app tests without the plugin) | 29.3 s - **51.5 fps** (fast state again) |
 
-The single-pass run at 14:13 is a fast-state number minutes after several
-slow-state workloads - and the user separately observed 60 fps -> 30 fps
-between two single-mode encodes only ~2 minutes apart. So:
-
-- The two speeds themselves are real and reproducible (every run is one or
-  the other; there is no gradient).
-- What is NOT true: that the fast state means "first use after boot" and
-  the slow state follows from elapsed time or prior load. The deep-idle
-  correlation measured earlier is at best one of several triggers (device
-  power-cycling?), and which state a process lands in cannot be predicted
-  from time.
+- The two speeds are real and reproducible; a run with recent prior use
+  is always the slow band (single-pass **29-34 fps** on this clip) and a
+  first use after a reset the fast band (**51-65 fps**) - with occasional
+  middle readings during partial recovery (43 fps once, after 73 min of
+  idle).
+- What restores the fast state is **the FFT3D chain being unused for a
+  while** (~18 min was enough here), or a reboot - being the first run
+  after boot works because boot resets the device. It is NOT session
+  age: 2 minutes after a fast run, the next run is already slow.
 - The parallel mode (4 workers) sits at **62-63 fps aggregate in either
-  state** (this table's runs) - it is the practical mitigation: it hides
-  the slow state (~30 fps single) and its ceiling means the fast state
-  (~60 fps single) gains it little. Same conclusion as the "In-app
-  scaling" section: the plateau is the parallel pipeline itself.
+  state** - it is the practical mitigation: it hides the slow state
+  (~30 fps single) and its ceiling means the fast state (~51-65 fps
+  single) gains it little. Same conclusion as the "In-app scaling"
+  section: the plateau is the parallel pipeline itself.
 
-Downstream consequence for upstream: the repro script should not assume a
-fresh driver session - it should run the chain in a loop and classify each
-run by its measured fps, since a session boundary does not reset the
-behaviour.
+Downstream consequence for upstream: a reboot is the deterministic
+reset - plain non-use of the FFT3D chain *can* restore the fast state
+(18 min did today) but is not guaranteed to (73 min of idle once yielded
+only a middle 43 fps, and earlier the slow state survived 25-40 min
+gaps), so a repro should compare run 1 vs run 2 across a reboot, or
+classify every measurement by its measured fps. A loop without the gap
+only ever measures the slow state.
 
-Nothing changes between the states except driver/device session age: same
-clocks (see below), same GPU utilization (14-19%), same device-buffer
-allocations, same PCIe link, no background load. The slowdown flips back
-**only** when the GPU device re-initializes (reboot, or several hours of
-deep idle; 73 min of idle recovered the middle: 43 fps).
+Nothing changes between the states except the device/context history:
+same clocks (see below), same GPU utilization (14-19%), same device-buffer
+allocations, same PCIe link, no background load. The slow state takes any
+use of the chain once it has been used recently (even 2 minutes ago); it
+returns to fast only after the device has been left alone - always across
+a reboot, sometimes after tens of minutes without the chain (partial
+recoveries are observed: 43 fps after 73 min idle, 51.5 fps after ~18 min
+of no-FFT3D-use) - the recovery window is not yet quantified.
 
 Four concurrent single-threaded `vspipe` processes in the *aged* state each
 still run ~30 fps, i.e. **~119 fps aggregate - 3.5x what one process gets**.
