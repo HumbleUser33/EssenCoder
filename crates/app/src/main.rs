@@ -9,6 +9,29 @@ use eframe::egui;
 use std::path::Path;
 
 fn main() -> eframe::Result {
+    let args: Vec<String> = std::env::args().collect();
+
+    // Query flags first: print and exit before touching anything else
+    // (no job guard, no layout or manifest creation, no window).
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("EssenCoder v{}", env!("CARGO_PKG_VERSION"));
+        std::process::exit(0);
+    }
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!(
+            "EssenCoder v{} - portable AV1 encoder front end for SVT-AV1-Essential.",
+            env!("CARGO_PKG_VERSION")
+        );
+        println!();
+        println!("Usage:");
+        println!("  EssenCoder.exe");
+        println!("      open the window");
+        println!("  EssenCoder.exe --headless <jobs.json> [--cancel-after <secs>]");
+        println!("      run one queued job with no window (tests, batches)");
+        println!("      exit code: 0 ok, 1 failure, 2 usage error, 3 cancelled");
+        std::process::exit(0);
+    }
+
     // Keep children (encoder, tar, ...) killed if this process dies.
     let _job_guard = essencoder_runner::spawn_guard();
 
@@ -24,7 +47,6 @@ fn main() -> eframe::Result {
 
     // `--headless <jobs.json> [--cancel-after <secs>]`: run one queued job
     // with no window (tests, batches). See headless.rs.
-    let args: Vec<String> = std::env::args().collect();
     if let Some(pos) = args.iter().position(|arg| arg == "--headless") {
         let Some(path) = args.get(pos + 1) else {
             eprintln!("usage: EssenCoder --headless <jobs.json> [--cancel-after <secs>]");
