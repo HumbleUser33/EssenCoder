@@ -155,6 +155,33 @@ waiting perfectly, so the doubled cost is a **serial wait inside each
 process's own frame path**, and the GPU sits ~2/3 idle even with four
 contexts.
 
+## In-app scaling: why EssenCoder caps the parallel fast pass at 4
+
+The production app splits its Auto-Boost *fast pass* (this same FFT3D chain
+plus a `SvtAv1EncApp` encoder per process, merged back into one IVF) over
+N worker processes. Two production runs of `Riddick-ORIG.mkv` (1507 frames,
+crop to 1920x800, identical settings) measured on 2026-12-08 confirm the
+4-process curve and show it **flattening at 4**:
+
+| Fast-pass workers | Per-worker vspipe | Aggregate fps | Fast-pass wall | Zones emitted |
+|-------------------|-------------------|---------------|----------------|---------------|
+| 4 (job #6) | ~17-19 fps | **62.9** | 24.0 s | 12 |
+| 6 (job #8) | ~12 fps | **61.6** | 24.5 s | 14 |
+
+Per-worker throughput fell from ~18 to ~12 fps when going 4 -> 6, so the
+aggregate did **not** improve (in fact marginally regressed, within run-to-run
+noise). Each additional segment start also forces an encoder keyframe, so
+6 workers emitted **2 more zone boundaries** (at the segment starts
+252 / 504 / 756 / 1008 / 1260) than 4 workers did, for zero speed gain and
+no quality benefit (mean score 38.74 vs 38.73, identical CRF range).
+
+This is the empirical justification for `boost::MAX_FASTPASS_JOBS = 4`
+(the automatic sizing): the aggregate plateau is at 4 on this card, and
+going higher only trades memory headroom (6 FFT3D workers load ~11.4 GiB of
+device buffers, tight against ~14.7 GiB free) and boundary count for nothing.
+The app does allow a manual override above the auto value (up to 8), with a
+UI warning, for smaller machines that need to go the *other* way down.
+
 ## Suspects
 
 Ordered by how well they fit all the data (state flips on device
