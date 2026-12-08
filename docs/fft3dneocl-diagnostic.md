@@ -7,17 +7,43 @@ scripts).
 
 Audience: whoever works on `HumbleUser33/FFT3dNeoCL`. Everything below is
 reproducible with the script and the .vpy in this repo; the numbers are raw
-`vspipe` stderr and `nvidia-smi` output, not model estimates.
+`vspipe` stderr and `nvidia-smi` output, not model estimates. Second
+audience: an in-repo session working on how EssenCoder drives the filter -
+read the TL;DR symptoms, then "What EssenCoder runs today", before
+changing anything; the "How to reproduce" rules (reboot reset, stdout to
+NUL) apply to every measurement you take.
 
 ## TL;DR
 
-The same machine, the same `vspipe` command line and the same clip run in
-**two discrete, reproducible speed states**:
+**Symptom 1 - two discrete speed states.** The same machine, the same
+`vspipe` command line and the same clip run in two discrete, reproducible
+speed states:
 
-| State | Chain throughput | Per-frame wall time |
+| State | Chain throughput (single process) | Per-frame wall time |
 |-------|------------------|---------------------|
-| "Fast" | **63-65 fps** | 15.4-15.9 ms |
-| "Slow" | **30-34 fps** | 29-32 ms |
+| "Fast" | **51-65 fps** | 15.4-19.6 ms |
+| "Slow" | **29-34 fps** | 29-34 ms |
+
+The fast state appears only on the **first FFT3D use after the device was
+left alone** (reboot, or tens of minutes without the chain); any use soon
+after lands slow, even 2 minutes later. See "Refined model" for the table.
+
+**Symptom 2 - multi-process scaling is unreliable.** Several vspipe
+processes (separate OpenCL contexts) overlap the waiting *sometimes*: the
+raw chain once measured ~119 fps aggregate at 4 workers, but the
+production pipelines plateau far lower and *flat past 2-4 workers*
+(fast pass ~63, scoring ~27-40 sampled-fps). Which session scales is part
+of the open question - see "In-app scaling" and "Multi-process does not
+unlock the scoring pipeline either".
+
+**Classifying any single run** (this machine, this clip): a single-process
+chain run at ≥50 fps was fast, 29-34 slow, 40-49 partial recovery.
+(The sections written before the Refined model, further down, call these
+two states "fresh" and "aged" - same states, the labels stuck.)
+Two rules before measuring anything: a **reboot is the only deterministic
+reset**, and vspipe's **stdout must go to NUL** (piping through
+PowerShell caps results ~59 fps and already skewed one curve - see row 12
+of "What is NOT the cause").
 
 ## Refined model, same day: the fast state is "first FFT3D use after the device was left alone"
 
@@ -66,13 +92,18 @@ a reboot, sometimes after tens of minutes without the chain (partial
 recoveries are observed: 43 fps after 73 min idle, 51.5 fps after ~18 min
 of no-FFT3D-use) - the recovery window is not yet quantified.
 
-Four concurrent single-threaded `vspipe` processes in the *aged* state each
-still run ~30 fps, i.e. **~119 fps aggregate - 3.5x what one process gets**.
-So the GPU is not the limit, and there is no cross-process contention: what
-doubles in the aged state is a **per-process, per-frame wait inside the
-submit/sync path of one OpenCL context**. The plugin would be immune to the
-whole driver mystery if the per-frame path overlapped instead of waiting
-(see "Suggestions").
+Four concurrent single-threaded `vspipe` processes of the **raw chain** in
+the slow state each still ran ~30 fps, i.e. **~119 fps aggregate - 3.5x
+what one process gets** (probe script, 2026-12-08). In that configuration
+the GPU is not the limit and the four contexts do not contend. What doubles
+in the slow state is therefore a **per-process, per-frame wait inside the
+submit/sync path of one OpenCL context**. Caveat: the later production
+pipeline runs of the same day did *not* reproduce that perfect overlap
+(fast pass plateaued at ~63 aggregate, scoring flat past 2 workers) - so
+"multi contexts hide the wait" holds only sometimes, and the overlap
+efficiency is itself session-dependent (symptom 2 in the TL;DR). The
+plugin would be immune to the whole driver mystery if the per-frame path
+overlapped inside one process instead of waiting (see "Suggestions").
 
 ## Environment
 
@@ -127,8 +158,11 @@ involved):
 
 So the flip happened ~1-9 min after encode #2's GPU scoring peak, without
 any user action; and earlier it had survived 16+ min after encode #1's
-identical peak. The flip trigger is not pinpointed, but correlates with the
-device having been up ~25-40 min (and with the multi-worker VRAM peaks).
+identical peak. An early reading of this schedule - "aging once the device
+has been up ~25-40 min" - was superseded the same afternoon by the
+"Refined model" section: every use of the chain re-triggers the slow
+state, so the back-to-back probes from 10:12 on are slow *by
+construction*, and uptime per se is not the trigger.
 
 Recovery curve (fast-pass runs of the full pipeline):
 
@@ -196,6 +230,13 @@ waiting perfectly, so the doubled cost is a **serial wait inside each
 process's own frame path**, and the GPU sits ~2/3 idle even with four
 contexts.
 
+Re-read this with the caveat from the TL;DR: the perfect 4-way overlap is
+a property of *this raw chain in this session*. The production pipelines
+measured the same day reach an aggregate ceiling around 63 (fast pass,
+encoder included) or flat ~30-40 (scoring) long before four independent
+copies of the chain should pay - so the overlap is not guaranteed, and any
+fix should be validated on the real pipelines, not only on this chain.
+
 ## In-app scaling: why EssenCoder caps the parallel fast pass at 4
 
 The production app splits its Auto-Boost *fast pass* (this same FFT3D chain
@@ -242,6 +283,51 @@ Whether multi-process overlaps *the doubled wait* of the slow state at all is
 apparently part of what the session decides. The app now auto-selects 2
 scoring workers (`boost::GPU_SCORING_PLATEAU_WORKERS`), manual up to 8, VRAM
 as hard ceiling.
+
+Production follow-up 15:06 with the new auto value (2 workers, 8 threads
+each): scoring took 18.8 s = **26.8 sampled-fps** on the same clip - zones
+and mean score identical to the 6-worker runs, but the absolute plateau
+value itself drifted (14.3-15.4 s at 6 workers that afternoon). Every
+number above classifies its own session; none of them is a stable machine
+constant.
+
+## What EssenCoder runs today (before touching the filter from the app side)
+
+Facts a session working on the filter *through this app* must not
+re-derive:
+
+- **The live call is `FFT3D(clip, bt=5, sharpen=0.3)`** (user profile).
+  `filters::vpy_args` only emits non-default values, so sigma 2.0 and
+  beta 1.0 never appear in the generated `.vpy` - they are the plugin's
+  documented defaults, and the plugin does see them. The bare
+  `FFT3D(clip)` seen in some captured scripts comes from test jobs that
+  never changed a parameter.
+- **Chain order**: crop to 3840x1600, then FFT3D, then Spline36 to
+  1920x800 ("Denoise first", the default). "Resize first" makes FFT3D
+  process ~1.5 MP instead of 6.1 MP - measured ~3.7x there
+  (`docs/fft3d-performance.md`), the single biggest knob on the app side.
+- **Three call sites** generate a filter chain: the Auto-Boost fast pass
+  `.vpy` (feeds SVT-AV1), the metrics `.vpy` (feeds XPSNR/SSIMULACRA2),
+  and the final encode `.vpy`. The grain-table pre-analysis
+  (`filters::render_grain_vpy`) deliberately *never* runs the denoiser.
+- **Process topology defaults**: fast pass single-process (parallel is
+  opt-in; auto caps at `MAX_FASTPASS_JOBS`=4, manual ≤8); scoring auto =
+  2 workers with a GPU denoiser (`GPU_SCORING_PLATEAU_WORKERS`, manual
+  ≤8), each pinned to `core.num_threads = cores/workers` and a
+  RAM-derived cache. Worker counts live in `crates/core/src/boost.rs`,
+  the scripts in `crates/core/src/filters.rs`.
+- Open questions worth attacking with filter-side experiments:
+  1. What exactly re-triggers the slow state (any OpenCL submit? device
+     idle power state?) - `scripts/fft3d-state-probe.ps1` classifies a
+     session in ~2 min.
+  2. Whether structural parameters (`bt`, `planes`, block sizes) move the
+     per-frame *wait* at all - the variant matrix showed cutting GPU
+     work does not (kernel is ~3.6 ms of ~25.7 ms attributed).
+  3. Where the ~2.7 cores/process spin during waits lives (plugin
+     map/wait calls vs VapourSynth) - `FFT3D_DEBUG_TIMING` (Suggestion
+     4) would answer it in one run.
+  4. Whether real `num_streams` (Suggestion 3) buys one process what
+     four processes get externally.
 
 ## Suspects
 
@@ -306,3 +392,4 @@ works from userspace.
 | `scripts/fft3d-state-probe.ps1` | This diagnostic's repro: 3 back-to-back single probes (stdout to NUL) + N-way concurrent, with clock/util/throttle and per-process dedicated/shared memory sampling. |
 | `scripts/fft3d-perf.ps1` | Variant matrix (planes, bw/bh, resolution...) + worker scaling from 2026-12-07 (note: its §2 pipes stdout through PowerShell - superseded for scaling numbers). |
 | `docs/fft3d-performance.md` | The variant matrix and what EssenCoder does with it. |
+| `docs/scoring-parallel-vship.md` | The scoring stage's own measurements; its "Worker-count scaling" section holds the N-sweep table behind symptom 2. |
