@@ -345,13 +345,30 @@ impl FilterSettings {
     }
 }
 
-/// Formats floats the way the plugin manual writes them (1 -> 1.0).
+/// Formats floats the way the plugin manual writes them (1 -> 1.0), with
+/// slider last-bit noise trimmed: dragging to 0.3 stores
+/// 0.30000000000000004, which would land verbatim in the `.vpy` - we round
+/// to six decimals (faithful at the denoise-parameter scale) and drop the
+/// trailing zeros. Values outside the fixed-friendly range keep Rust's
+/// shortest representation.
 fn fmt_f(value: f64) -> String {
-    if value.fract() == 0.0 {
-        format!("{value:.1}")
-    } else {
-        value.to_string()
+    if !value.is_finite() || !(1e-4..1e12).contains(&value.abs()) {
+        return value.to_string();
     }
+    if value.fract() == 0.0 {
+        return format!("{value:.1}");
+    }
+    let mut s = format!("{value:.6}");
+    while s.ends_with('0') {
+        s.pop();
+    }
+    if s.ends_with('.') {
+        s.pop();
+    }
+    if s == "-0" {
+        return "0".to_string();
+    }
+    s
 }
 
 /// Python string literal for a Windows path.
@@ -684,6 +701,33 @@ mod tests {
         assert!(vpy.contains(
             "FFT3D(clip, sigma=3.0, bt=4, planes=[0], bw=64, ow=16, sharpen=1.5, sigma2=3.5, sigma3=2.0, l=8, device_id=1)"
         ), "{vpy}");
+    }
+
+    #[test]
+    fn float_formatting_is_clean() {
+        // Slider arithmetic stores last-bit noise; the emitted text is clean.
+        assert_eq!(fmt_f(0.30000000000000004), "0.3");
+        assert_eq!(fmt_f(0.1 + 0.2), "0.3");
+        assert_eq!(fmt_f(1.5), "1.5");
+        assert_eq!(fmt_f(2.005), "2.005");
+        assert_eq!(fmt_f(0.123456789), "0.123457");
+        // Whole values keep the one-decimal manual style.
+        assert_eq!(fmt_f(3.0), "3.0");
+        assert_eq!(fmt_f(-1.0), "-1.0");
+        // Out of the fixed range: shortest repr, never "0".
+        assert_eq!(fmt_f(1e-6), "0.000001");
+    }
+
+    #[test]
+    fn vpy_args_trims_slider_noise() {
+        let s = DenoiseSettings {
+            enabled: true,
+            sharpen: 0.30000000000000004,
+            ..Default::default()
+        };
+        let args = s.vpy_args();
+        assert!(args.contains("sharpen=0.3"), "{args}");
+        assert!(!args.contains("0.30000000000000004"), "{args}");
     }
 
     #[test]

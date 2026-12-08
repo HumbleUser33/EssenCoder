@@ -83,15 +83,16 @@ impl EssenCoderApp {
         let progress_bytes = self.progress_bytes;
 
         let mut install_request: Option<UpdatePlan> = None;
+        let mut adopt_request: Option<(String, String)> = None;
+        let checked = self.checked;
 
         egui::Grid::new("tools_table")
-            .num_columns(5)
+            .num_columns(4)
             .spacing([16.0, 8.0])
             .striped(true)
             .show(ui, |ui| {
                 ui.strong("Tool");
-                ui.strong("Version");
-                ui.strong("Status");
+                ui.strong("Installed");
                 ui.strong("Latest");
                 ui.strong("Action");
                 ui.end_row();
@@ -101,30 +102,58 @@ impl EssenCoderApp {
                     let is_busy = busy.as_deref() == Some(status.id.as_str());
 
                     ui.strong(&status.display_name);
-                    ui.label(status.version.clone().unwrap_or_else(|| "-".to_string()));
 
-                    if status.installed {
-                        ui.colored_label(egui::Color32::from_rgb(120, 200, 120), "OK");
-                    } else if status.optional {
-                        ui.colored_label(
-                            egui::Color32::GRAY,
-                            format!("missing ({})", status.missing.join(", ")),
-                        );
+                    // Installed: probe version, else the updater's recorded
+                    // tag; flag anything the updater cannot vouch for.
+                    if !status.installed {
+                        let color = if status.optional {
+                            egui::Color32::GRAY
+                        } else {
+                            egui::Color32::from_rgb(230, 140, 90)
+                        };
+                        ui.colored_label(color, format!("missing ({})", status.missing.join(", ")));
+                    } else if status.installed_modified {
+                        ui.colored_label(egui::Color32::from_rgb(240, 180, 100), "changed by hand")
+                            .on_hover_text(format!(
+                                "files no longer match the recorded {} install",
+                                status.installed_tag.as_deref().unwrap_or("?")
+                            ));
+                    } else if let Some(version) = &status.version {
+                        let row = ui.label(version);
+                        if let Some(tag) = &status.installed_tag {
+                            row.on_hover_text(format!("release {tag}"));
+                        }
+                    } else if let Some(tag) = &status.installed_tag {
+                        ui.label(tag.clone());
                     } else {
-                        ui.colored_label(
-                            egui::Color32::from_rgb(230, 140, 90),
-                            format!("missing ({})", status.missing.join(", ")),
-                        );
+                        ui.colored_label(egui::Color32::GRAY, "unknown (manual install)");
                     }
 
+                    // Latest: the pending plan, else the honest check state
+                    // (never the old ambiguous "up to date?").
                     match plan {
-                        Some(p) => ui.label(format!(
-                            "{}{} ({} MB)",
-                            p.latest_tag,
-                            if p.current_tag.is_some() { "" } else { ", new" },
-                            p.size / 1_000_000
-                        )),
-                        None => ui.label(if busy.is_some() { "-" } else { "up to date?" }),
+                        Some(p) => {
+                            let what = if p.action == "update" {
+                                "update available"
+                            } else {
+                                "not installed yet"
+                            };
+                            ui.colored_label(
+                                egui::Color32::from_rgb(240, 200, 120),
+                                format!("{} ({} MB)", p.latest_tag, p.size / 1_000_000),
+                            )
+                            .on_hover_text(what);
+                        }
+                        None if is_busy => {
+                            ui.label("");
+                        }
+                        None if checked => {
+                            ui.colored_label(egui::Color32::from_rgb(120, 200, 120), "up to date");
+                        }
+                        None => {
+                            ui.colored_label(egui::Color32::GRAY, "not checked yet")
+                                .on_hover_text("click 'Check for updates'");
+                        }
                     };
 
                     if is_busy {
@@ -139,17 +168,37 @@ impl EssenCoderApp {
                                 .text(format!("{:.1} MB", progress_bytes as f64 / 1e6)),
                         );
                     } else if let Some(p) = plan {
-                        let label = if p.action == "update" {
-                            format!("Update {}", p.tool_id)
-                        } else {
-                            format!("Install {}", p.tool_id)
-                        };
-                        if ui
-                            .add_enabled(busy.is_none(), egui::Button::new(label))
-                            .clicked()
-                        {
-                            install_request = Some(p.clone());
-                        }
+                        ui.horizontal(|ui| {
+                            let label = if p.action == "update" {
+                                format!("Update {}", p.tool_id)
+                            } else {
+                                format!("Install {}", p.tool_id)
+                            };
+                            if ui
+                                .add_enabled(busy.is_none(), egui::Button::new(label))
+                                .clicked()
+                            {
+                                install_request = Some(p.clone());
+                            }
+                            // Files the user swapped by hand (typical for a
+                            // plugin DLL): adopt the release, no download.
+                            let adoptable = status.installed
+                                && (status.installed_tag.is_none() || status.installed_modified);
+                            if adoptable
+                                && ui
+                                    .add_enabled(
+                                        busy.is_none(),
+                                        egui::Button::new("Mark up to date"),
+                                    )
+                                    .on_hover_text(
+                                        "you already replaced the files: record this \
+                                         release as installed, no download",
+                                    )
+                                    .clicked()
+                            {
+                                adopt_request = Some((p.tool_id.clone(), p.latest_tag.clone()));
+                            }
+                        });
                     } else {
                         ui.label("");
                     }
@@ -159,6 +208,9 @@ impl EssenCoderApp {
 
         if let Some(plan) = install_request {
             self.start_install(ctx, plan);
+        }
+        if let Some((id, tag)) = adopt_request {
+            self.mark_up_to_date(&id, &tag);
         }
 
         // ---- details + log ------------------------------------------------

@@ -67,7 +67,7 @@ pub const DEFAULT_MANIFEST_JSON: &str = r#"{
       "asset_glob": "*win-x64*.zip",
       "variant_hints": [],
       "install_dir": "vapoursynth/plugins",
-      "version_args": ["--version"]
+      "version_args": []
     },
     "vship": {
       "display_name": "VShip (GPU SSIMULACRA2, Auto-Boost scoring)",

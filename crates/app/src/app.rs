@@ -109,6 +109,9 @@ pub struct EssenCoderApp {
     statuses: Vec<ToolStatus>,
     settings: AppSettings,
     plans: Vec<UpdatePlan>,
+    /// True once a "Check for updates" finished since startup/last re-scan:
+    /// the Latest column then says "up to date" instead of "not checked".
+    checked: bool,
     /// CPU variants published by the encoder repo (for the picker).
     variants: Vec<String>,
     busy: Option<String>,
@@ -163,6 +166,7 @@ impl Default for EssenCoderApp {
             statuses,
             settings,
             plans: Vec::new(),
+            checked: false,
             variants: Vec::new(),
             busy: None,
             progress_bytes: 0,
@@ -228,6 +232,7 @@ impl EssenCoderApp {
 
     fn rescan(&mut self) {
         self.plans.clear();
+        self.checked = false;
         self.refresh_statuses();
     }
 
@@ -287,6 +292,29 @@ impl EssenCoderApp {
         });
     }
 
+    /// The user already swapped the binaries by hand (a plugin DLL usually
+    /// has no detectable version): record the pending latest tag + fresh
+    /// hashes so the table turns green without downloading anything.
+    fn mark_up_to_date(&mut self, tool_id: &str, tag: &str) {
+        match essencoder_tools::update::mark_up_to_date(
+            &self.manifest,
+            &essencoder_tools::paths::tools_dir(),
+            tool_id,
+            tag,
+        ) {
+            Ok(info) => {
+                self.push_log(format!(
+                    "adopted manual {tool_id}: recorded as {} ({} binary hash(es))",
+                    info.tag,
+                    info.binaries.len()
+                ));
+                self.plans.retain(|p| p.tool_id != tool_id);
+                self.refresh_statuses();
+            }
+            Err(err) => self.push_log(format!("ERROR [adopt {tool_id}]: {err:#}")),
+        }
+    }
+
     fn start_install(&mut self, ctx: &egui::Context, plan: UpdatePlan) {
         if self.busy.is_some() {
             return;
@@ -333,6 +361,7 @@ impl EssenCoderApp {
                 WorkerEvent::Plans(plans) => {
                     let count = plans.len();
                     self.plans = plans;
+                    self.checked = true;
                     self.push_log(format!("update check finished: {count} tool(s) available"));
                 }
                 WorkerEvent::Progress { bytes } => {

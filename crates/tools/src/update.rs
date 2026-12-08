@@ -1,9 +1,10 @@
 //! Update checking: pick the right release asset for this machine and
 //! decide whether an update (or first install) is available.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use essencoder_core::{AppSettings, ToolInfo, ToolManifest};
 use serde::{Deserialize, Serialize};
 
@@ -20,6 +21,12 @@ pub struct InstalledInfo {
     /// sha256 of the downloaded archive (hex, lowercase).
     pub sha256: String,
     pub installed_at: String,
+    /// sha256 (hex) of every manifest binary right after install, keyed by
+    /// the manifest-relative name. Lets a scan notice files the user swapped
+    /// by hand (plugin DLLs carry no version to compare against). Absent in
+    /// records written by older versions, which then stay trusted.
+    #[serde(default)]
+    pub binaries: BTreeMap<String, String>,
 }
 
 impl InstalledInfo {
@@ -40,6 +47,57 @@ impl InstalledInfo {
         std::fs::write(path, serde_json::to_string_pretty(self)?)?;
         Ok(())
     }
+
+    /// Hash the current bytes of the manifest binaries under
+    /// `tools/<install_dir>` (a missing file is skipped, never fatal).
+    pub fn hash_binaries(
+        tools_root: &Path,
+        install_dir: &str,
+        binaries: &[String],
+    ) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        for name in binaries {
+            let path = tools_root.join(install_dir).join(name);
+            if let Ok(hash) = crate::install::sha256_of_file(&path) {
+                out.insert(name.clone(), hash);
+            }
+        }
+        out
+    }
+
+    /// True while every recorded binary hash still matches the file on
+    /// disk. Nothing recorded (pre-hash installs) stays trusted.
+    pub fn verify_binaries(&self, tools_root: &Path, install_dir: &str) -> bool {
+        self.binaries.iter().all(|(name, hash)| {
+            let path = tools_root.join(install_dir).join(name);
+            crate::install::sha256_of_file(&path).is_ok_and(|h| &h == hash)
+        })
+    }
+}
+
+/// Adopt a manual update: the user already put new binaries in place
+/// (typically a plugin DLL with no detectable version), so record the
+/// latest known tag plus fresh hashes instead of downloading again.
+pub fn mark_up_to_date(
+    manifest: &ToolManifest,
+    tools_root: &Path,
+    tool_id: &str,
+    tag: &str,
+) -> Result<InstalledInfo> {
+    let info = manifest
+        .tools
+        .get(tool_id)
+        .with_context(|| format!("unknown tool {tool_id}"))?;
+    let installed = InstalledInfo {
+        tool_id: tool_id.to_string(),
+        tag: tag.to_string(),
+        asset: String::new(),
+        sha256: String::new(),
+        installed_at: crate::install::now_utc_ish(),
+        binaries: InstalledInfo::hash_binaries(tools_root, &info.install_dir, &info.binaries),
+    };
+    installed.write(tools_root, &info.install_dir)?;
+    Ok(installed)
 }
 
 /// One proposed update/install, ready to be shown to the user.
@@ -57,6 +115,9 @@ pub struct UpdatePlan {
     pub size: u64,
     /// Install directory, relative to `tools/`.
     pub install_dir: String,
+    /// Manifest binary names (relative to `install_dir`), so the install
+    /// can record their hashes for future verification.
+    pub binaries: Vec<String>,
 }
 
 /// Picks the release + asset that should be installed on this machine.
@@ -178,6 +239,7 @@ pub fn plan_updates(
                 url: asset.browser_download_url.clone(),
                 size: asset.size,
                 install_dir: info.install_dir.clone(),
+                binaries: info.binaries.clone(),
             })
         })
         .collect()
@@ -311,5 +373,44 @@ mod tests {
         assert_eq!(m.schema_version, MANIFEST_SCHEMA_VERSION);
         assert!(m.tools.contains_key("svt-av1"));
         assert!(m.tools.contains_key("ffmpeg"));
+    }
+
+    #[test]
+    fn old_installed_record_stays_trusted() {
+        // Records written before binary hashing must still parse and
+        // verify (nothing recorded = nothing to check).
+        let json = r#"{"tool_id":"x","tag":"v1","asset":"a.zip","sha256":"ab","installed_at":"2026-12-04T00:00:00Z"}"#;
+        let info: InstalledInfo = serde_json::from_str(json).unwrap();
+        assert!(info.binaries.is_empty());
+        assert!(info.verify_binaries(std::path::Path::new("/nonexistent"), "x"));
+    }
+
+    #[test]
+    fn mark_up_to_date_adopts_manual_install() {
+        let root = std::env::temp_dir().join("essencoder-adopt-test");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("svt-av1")).unwrap();
+        std::fs::write(root.join("svt-av1/SvtAv1EncApp.exe"), b"first").unwrap();
+
+        let mut tools = std::collections::BTreeMap::new();
+        tools.insert("svt-av1".to_string(), tool());
+        let manifest = essencoder_core::ToolManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            tools,
+        };
+
+        let info = mark_up_to_date(&manifest, &root, "svt-av1", "v9").unwrap();
+        assert_eq!(info.tag, "v9");
+        assert_eq!(info.binaries.len(), 1);
+        let stored = InstalledInfo::read(&root, "svt-av1").unwrap();
+        assert!(stored.verify_binaries(&root, "svt-av1"));
+
+        // Replacing the binary again is noticed.
+        std::fs::write(root.join("svt-av1/SvtAv1EncApp.exe"), b"second").unwrap();
+        assert!(!InstalledInfo::read(&root, "svt-av1")
+            .unwrap()
+            .verify_binaries(&root, "svt-av1"));
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

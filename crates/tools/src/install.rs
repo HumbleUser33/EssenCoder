@@ -63,6 +63,7 @@ pub fn install_release(
         asset: plan.asset_name.clone(),
         sha256: sha256.clone(),
         installed_at: now_utc_ish(),
+        binaries: InstalledInfo::hash_binaries(tools_root, &plan.install_dir, &plan.binaries),
     };
     installed.write(tools_root, &plan.install_dir)?;
 
