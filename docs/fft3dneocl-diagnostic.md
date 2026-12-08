@@ -16,8 +16,43 @@ The same machine, the same `vspipe` command line and the same clip run in
 
 | State | Chain throughput | Per-frame wall time |
 |-------|------------------|---------------------|
-| "Fresh" (right after boot, or after >= ~1 h deep idle) | **63-65 fps** | 15.4-15.9 ms |
-| "Aged" (appears by itself ~25-40 min after the device powers up) | **30-34 fps** | 29-32 ms |
+| "Fast" | **63-65 fps** | 15.4-15.9 ms |
+| "Slow" | **30-34 fps** | 29-32 ms |
+
+## Correction, same day: the state does NOT follow boot or elapsed time
+
+The original model ("fresh right after boot or >= ~1 h deep idle, aging by
+itself after 25-40 min") is **falsified** by a controlled reboot test with
+the production app (1507-frame clip, same filter chain, the app's own
+`fast pass finished` log lines, 2026-12-08 afternoon):
+
+| Time | Mode | Fast-pass result |
+|------|------|------------------|
+| 14:03:22 | **first encode after a reboot**, 4 parallel workers | 23.9 s - **63.0 fps** aggregate (per-worker vspipe 17-20 fps) |
+| 14:09:36 | 4 parallel workers | 24.2 s - **62.2 fps** |
+| 14:13:48 | single pass (the 4th encode since the reboot, minutes after two heavy runs) | 26.7 s - **56.5 fps** |
+
+The single-pass run at 14:13 is a fast-state number minutes after several
+slow-state workloads - and the user separately observed 60 fps -> 30 fps
+between two single-mode encodes only ~2 minutes apart. So:
+
+- The two speeds themselves are real and reproducible (every run is one or
+  the other; there is no gradient).
+- What is NOT true: that the fast state means "first use after boot" and
+  the slow state follows from elapsed time or prior load. The deep-idle
+  correlation measured earlier is at best one of several triggers (device
+  power-cycling?), and which state a process lands in cannot be predicted
+  from time.
+- The parallel mode (4 workers) sits at **62-63 fps aggregate in either
+  state** (this table's runs) - it is the practical mitigation: it hides
+  the slow state (~30 fps single) and its ceiling means the fast state
+  (~60 fps single) gains it little. Same conclusion as the "In-app
+  scaling" section: the plateau is the parallel pipeline itself.
+
+Downstream consequence for upstream: the repro script should not assume a
+fresh driver session - it should run the chain in a loop and classify each
+run by its measured fps, since a session boundary does not reset the
+behaviour.
 
 Nothing changes between the states except driver/device session age: same
 clocks (see below), same GPU utilization (14-19%), same device-buffer
