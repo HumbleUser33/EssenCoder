@@ -415,10 +415,18 @@ fn run_fast_pass_segments(
         let _ = std::fs::remove_file(f);
     }
 
-    // Per-worker progress slots (frames_done, frames_total) summed for
-    // the bar; the emit tick is shared so all workers together still
-    // update it about every 2 s like the single pass.
-    let slots = Arc::new(Mutex::new(vec![(0u64, 0u64); chunks.len()]));
+    // Per-worker frame counters summed for the bar; the emit tick is
+    // shared so all workers together still update it about every 2 s
+    // like the single pass. The bar's total is deliberately NOT the sum
+    // of what the workers report: each segment encoder knows only its
+    // own segment (vspipe writes `frame n` into the y4m header), so a
+    // sum of those under-counts until every worker has emitted its first
+    // line - and then `done` exceeds `total` (1206/1130 seen in practice).
+    // The chunk table knows the exact frame count upfront, and the only
+    // honest fps here is the aggregate, done / wall-clock.
+    let expected_total: u64 = chunks.iter().map(|(s, e)| e - s + 1).sum();
+    let stage_started = Instant::now();
+    let slots = Arc::new(Mutex::new(vec![0u64; chunks.len()]));
     let last_emit = Arc::new(Mutex::new(Instant::now()));
     // vspipe stderr tails for the failure message (the encoder's own
     // stderr is forwarded live; a dying feed explains the exit code).
@@ -526,11 +534,10 @@ fn run_fast_pass_segments(
                 if let Some(mut p) = parse_progress_line(line) {
                     p.is_analysis = true;
                     p.stage = ProgressStage::FastPass;
-                    let (done, total) = {
+                    let done: u64 = {
                         let mut s = slots.lock().unwrap();
-                        s[i] = (p.frames_done, p.frames_total);
-                        s.iter()
-                            .fold((0u64, 0u64), |acc, (d, t)| (acc.0 + d, acc.1 + t))
+                        s[i] = p.frames_done;
+                        s.iter().sum()
                     };
                     let mut emit = false;
                     {
@@ -543,7 +550,9 @@ fn run_fast_pass_segments(
                     if emit {
                         let mut agg = p;
                         agg.frames_done = done;
-                        agg.frames_total = total;
+                        agg.frames_total = expected_total;
+                        let secs = stage_started.elapsed().as_secs_f64();
+                        agg.fps = if secs > 0.0 { done as f64 / secs } else { 0.0 };
                         (send)(WorkerEvent::EncodeProgress(agg));
                     }
                     last = Some(p);
@@ -557,14 +566,12 @@ fn run_fast_pass_segments(
             // This worker is done: emit the running aggregate so the bar
             // never stops on a tail the 2 s throttle skipped.
             if let Some(p) = last {
-                let (done, total) = {
-                    let s = slots.lock().unwrap();
-                    s.iter()
-                        .fold((0u64, 0u64), |acc, (d, t)| (acc.0 + d, acc.1 + t))
-                };
+                let done: u64 = slots.lock().unwrap().iter().sum();
                 let mut agg = p;
                 agg.frames_done = done;
-                agg.frames_total = total;
+                agg.frames_total = expected_total;
+                let secs = stage_started.elapsed().as_secs_f64();
+                agg.fps = if secs > 0.0 { done as f64 / secs } else { 0.0 };
                 (send)(WorkerEvent::EncodeProgress(agg));
             }
         }));
