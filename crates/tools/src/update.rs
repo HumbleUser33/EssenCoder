@@ -135,7 +135,7 @@ pub fn select_asset<'a>(
         let matching: Vec<&GhAsset> = release
             .assets
             .iter()
-            .filter(|a| essencoder_core::version::matches_glob(&info.asset_glob, &a.name))
+            .filter(|a| essencoder_core::version::matches_any_glob(&info.asset_glob, &a.name))
             .collect();
         if matching.is_empty() {
             continue;
@@ -185,7 +185,7 @@ pub fn list_variants(repo: &str, asset_glob: &str) -> Result<Vec<String>> {
         for asset in release
             .assets
             .iter()
-            .filter(|a| essencoder_core::version::matches_glob(asset_glob, &a.name))
+            .filter(|a| essencoder_core::version::matches_any_glob(asset_glob, &a.name))
         {
             if let Some(v) = variant_token(&asset.name) {
                 if !out.contains(&v) {
@@ -344,6 +344,45 @@ mod tests {
         let mut t = tool();
         t.asset_glob = "nothing-matches-*.zip".to_string();
         assert!(select_asset(&t, &releases(), None).is_none());
+    }
+
+    #[test]
+    fn picks_raw_dll_release_over_older_zip() {
+        // Real FFT3dNeoCL assets: v1.1 ships only `fft3dneocl.dll`, v1.0 a
+        // zip. The list glob must find the newest one (regression: the app
+        // said "already up to date (v1.0)" because the dll never matched).
+        let t = ToolInfo {
+            asset_glob: "*win-x64*.zip, fft3dneocl.dll".to_string(),
+            variant_hints: vec![],
+            ..tool()
+        };
+        let rels = vec![
+            GhRelease {
+                tag_name: "FFT3dNeoCL-v1.1".to_string(),
+                prerelease: false,
+                draft: false,
+                published_at: None,
+                assets: vec![GhAsset {
+                    name: "fft3dneocl.dll".to_string(),
+                    browser_download_url: "https://example/dll".to_string(),
+                    size: 311_296,
+                }],
+            },
+            GhRelease {
+                tag_name: "FFT3dNeoCL-v1.0".to_string(),
+                prerelease: false,
+                draft: false,
+                published_at: None,
+                assets: vec![GhAsset {
+                    name: "FFT3dNeoCL-v1.0-win-x64.zip".to_string(),
+                    browser_download_url: "https://example/zip".to_string(),
+                    size: 152_383,
+                }],
+            },
+        ];
+        let (rel, asset) = select_asset(&t, &rels, None).unwrap();
+        assert_eq!(rel.tag_name, "FFT3dNeoCL-v1.1");
+        assert_eq!(asset.name, "fft3dneocl.dll");
     }
 
     #[test]

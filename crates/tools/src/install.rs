@@ -1,7 +1,8 @@
 //! Download, checksum, extract and activate a release archive.
 //!
 //! Zip archives are extracted with the `zip` crate; `.tar.xz` / `.tar.gz`
-//! with Windows' built-in `tar.exe` (bsdtar, present on Windows 10+).
+//! with Windows' built-in `tar.exe` (bsdtar, present on Windows 10+);
+//! a raw `.dll` / `.exe` asset is activated as-is.
 
 use std::path::{Path, PathBuf};
 
@@ -105,6 +106,12 @@ fn extract(archive: &Path, dest: &Path) -> Result<()> {
         extract_zip(archive, dest)
     } else if name.ends_with(".tar.xz") || name.ends_with(".tar.gz") || name.ends_with(".tar") {
         extract_with_bsdtar(archive, dest)
+    } else if name.ends_with(".dll") || name.ends_with(".exe") {
+        // Some releases ship the raw binary directly (FFT3dNeoCL v1.1 is
+        // just `fft3dneocl.dll`): the download is already the payload.
+        std::fs::copy(archive, dest.join(&name))
+            .map(|_| ())
+            .with_context(|| format!("staging raw binary {name}"))
     } else {
         bail!("unsupported archive format: {name} (P0 supports .zip and .tar.xz)")
     }
@@ -248,6 +255,21 @@ mod tests {
         assert_eq!(single_root_child(&dir).unwrap(), dir.join("only"));
         std::fs::create_dir_all(dir.join("second")).unwrap();
         assert!(single_root_child(&dir).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn raw_dll_asset_is_staged_as_is() {
+        let dir = std::env::temp_dir().join("essencoder-raw-dll");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("staging")).unwrap();
+        let archive = dir.join("fft3dneocl.dll");
+        std::fs::write(&archive, b"dll-bytes").unwrap();
+        extract(&archive, &dir.join("staging")).unwrap();
+        assert_eq!(
+            std::fs::read(dir.join("staging/fft3dneocl.dll")).unwrap(),
+            b"dll-bytes"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -66,6 +66,17 @@ pub fn matches_glob(pattern: &str, name: &str) -> bool {
     glob(&p, &n)
 }
 
+/// Like `matches_glob` but the pattern may be a comma-separated list
+/// (e.g. `"*win-x64*.zip, fft3dneocl.dll"`: a release may ship an
+/// archive or the raw binary directly).
+pub fn matches_any_glob(patterns: &str, name: &str) -> bool {
+    patterns
+        .split(',')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .any(|p| matches_glob(p, name))
+}
+
 fn glob(p: &[char], n: &[char]) -> bool {
     if p.is_empty() {
         return n.is_empty();
@@ -134,5 +145,16 @@ mod tests {
         assert!(matches_glob("*.7z", "ffmpeg.7z"));
         assert!(!matches_glob("*.7z", "ffmpeg.zip"));
         assert!(matches_glob("*", "anything"));
+    }
+
+    #[test]
+    fn any_glob_matches_lists() {
+        let list = "*win-x64*.zip, fft3dneocl.dll";
+        assert!(matches_any_glob(list, "FFT3dNeoCL-v1.0-win-x64.zip"));
+        assert!(matches_any_glob(list, "fft3dneocl.dll"));
+        assert!(!matches_any_glob(list, "FFT3dNeoCL-v1.0-linux.tar.xz"));
+        // Single patterns keep working, empty parts are ignored.
+        assert!(matches_any_glob("*.zip", "a.zip"));
+        assert!(!matches_any_glob("", "a.zip"));
     }
 }

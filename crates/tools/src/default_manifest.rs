@@ -64,7 +64,7 @@ pub const DEFAULT_MANIFEST_JSON: &str = r#"{
       "repo": "HumbleUser33/FFT3dNeoCL",
       "binaries": ["fft3dneocl.dll"],
       "optional": true,
-      "asset_glob": "*win-x64*.zip",
+      "asset_glob": "*win-x64*.zip, fft3dneocl.dll",
       "variant_hints": [],
       "install_dir": "vapoursynth/plugins",
       "version_args": []
