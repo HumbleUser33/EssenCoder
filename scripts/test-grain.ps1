@@ -50,11 +50,11 @@ function Grain-Energy([string]$path) {
     if ($vals.Count -eq 0) { return -1 }
     ($vals | Measure-Object -Average).Average
 }
-function Run-Job([string]$name, [string]$jobJson) {
+function Run-Job([string]$name, [string]$jobJson, [string]$extra = '') {
     $jobFile = Join-Path $work "$name.job.json"
     [IO.File]::WriteAllText($jobFile, $jobJson, (New-Object System.Text.UTF8Encoding($false)))
     $encLog = Join-Path $work "$name.out.txt"
-    cmd /c "`"$exe`" --headless `"$jobFile`"" 1> $encLog 2> (Join-Path $work "$name.err.txt")
+    cmd /c "`"$exe`" --headless `"$jobFile`" $extra" 1> $encLog 2> (Join-Path $work "$name.err.txt")
     $code = $LASTEXITCODE
     $text = ((Get-Content $encLog -ErrorAction SilentlyContinue) -join "`n")
     return @{ code = $code; text = $text }
@@ -269,6 +269,49 @@ if (Test-Path $fft3d) {
     Log "- [SKIP] fft3dneocl.dll missing (install FFT3dNeoCL on the Tools page)"
     Log ""
 }
+
+# ---------------------------------------------------------------------------
+# 6. One Cancel click during the grain analysis must end the job.
+#    `--cancel-after` raises the same flag + kills the same pid slot as the
+#    GUI button. Before the fix, the killed analysis looked like an analysis
+#    failure ("encoding without it") and the final pass started anyway -
+#    only a second click stopped it, so a single one would have completed
+#    a full unwanted encode (exit 0 + output file).
+# ---------------------------------------------------------------------------
+Log "## 6. cancel during the grain analysis (one click)"
+# Dedicated long source: the 4 s clips above finish the whole job (probe,
+# analysis, encode) in ~1.5-2.5 s, before the cancel timer even fires.
+# At 90 s the final pass cannot start before ~8 s (probe + scene cuts +
+# analysis measured), so --cancel-after 3 deterministically lands while
+# the grain stage still runs.
+$source6 = Join-Path $work 'cancel-src.mp4'
+cmd /c "`"$ffmpeg`" -hide_banner -loglevel error -y -ss 20 -t 90 -i `"$dv`" -vf scale=1280:720 -c:v libx264 -preset veryfast -crf 14 -pix_fmt yuv420p -an `"$source6`" 2>&1" |
+    ForEach-Object { Log "  ffmpeg: $_" }
+$out6 = Join-Path $work 'cancel-grain.webm'
+$job6 = @"
+{
+  "schema_version": 1,
+  "jobs": [
+    {
+      "id": 955,
+      "source": "$(& $esc $source6)",
+      "output": "$(& $esc $out6)",
+      "settings": {
+        "speed": "Fast", "container": "WebM", "rate_control": "Crf", "crf": 30.0,
+        "grain": { "mode": "Table", "table_diff": false, "table_scene_cuts": true, "fgs_multiplier": 1.0 }
+      },
+      "state": { "state": "queued" }
+    }
+  ]
+}
+"@
+$r = Run-Job 'cancel-grain' $job6 '--cancel-after 3'
+Check ($r.code -eq 3 -and $r.text -match 'cancelled=true') 'job ended as cancelled' "exit=$($r.code)"
+Check ($r.text -match 'cancelled during the grain table pre-analysis') 'the cancel stopped it at the grain stage'
+Check (-not (Test-Path $out6)) 'no output written by a cancelled job'
+$left6 = Get-ChildItem $work -Filter '*grain*temp*' -ErrorAction SilentlyContinue
+Check ($null -eq $left6) 'cancelled grain temp files cleaned up' (($left6 | ForEach-Object Name) -join ', ')
+Log ""
 
 # ---------------------------------------------------------------------------
 # Summary.

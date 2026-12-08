@@ -412,6 +412,12 @@ struct GrainPass<'a> {
 /// encode (same policy as the dynamic HDR layers).
 fn grain_table_pass(g: &mut GrainPass) -> Option<PathBuf> {
     use essencoder_core::fgtable as fgt;
+    // A cancel raised while the earlier stages ran (or while a
+    // non-killable `run_capture` step was starting): do not even spin
+    // the analysis up.
+    if g.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
     let line = |m: String| (g.send)(WorkerEvent::EncodeLine(m));
     // The frames to analyse arrive as a y4m pipe whenever a producer exists:
     // the analysis must see exactly what gets encoded (crop and filters
@@ -792,6 +798,13 @@ fn grain_table_pass(g: &mut GrainPass) -> Option<PathBuf> {
     // Drop the producer handle explicitly (its process ends with the pipe).
     drop(producer);
 
+    if g.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        // The killed children make the exit status look like an analysis
+        // failure, and the last stderr line is often an unrelated warning:
+        // say plainly what happened, and let the caller end the job.
+        line("grain table analysis cancelled".to_string());
+        return None;
+    }
     let ok = matches!(&status, Ok(s) if s.success()) && table.is_file();
     if !ok {
         if let Some(err) = &feed_error {
@@ -803,8 +816,14 @@ fn grain_table_pass(g: &mut GrainPass) -> Option<PathBuf> {
             .find(|l| !l.trim().is_empty() && !l.contains("Initialized video source"))
             .unwrap_or("SvtFgEssential exited with an error")
             .to_string();
+        // The status keeps the verdict honest when the stderr tail is a
+        // warning rather than the cause (SvtFgEssential prints advice).
+        let exit = match &status {
+            Ok(s) => format!("exit {s}"),
+            Err(err) => err.to_string(),
+        };
         line(format!(
-            "grain table analysis failed ({why}) - encoding without it"
+            "grain table analysis failed ({why} [{exit}]) - encoding without it"
         ));
         return None;
     }
@@ -2026,6 +2045,29 @@ pub(crate) fn spawn_worker(
         } else {
             None
         };
+
+        // The grain stage is over: its children are reaped, so drop the
+        // slot instead of leaving stale pids for a later cancel to hit.
+        pid_slot.lock().unwrap().clear();
+        // One cancel click is enough, even during the grain pre-analysis:
+        // the killed children made grain_table_pass report "failed -
+        // encoding without it", which used to fall through and start the
+        // final pass, forcing the user to cancel a second time.
+        if cancel.load(Ordering::Relaxed) {
+            clean_dyn_temps(&dyn_temps);
+            log.line("FAILED: cancelled during the grain table pre-analysis");
+            send(WorkerEvent::EncodeDone(Box::new(EncodeDoneReport {
+                cancelled: true,
+                ok: false,
+                why: "cancelled during the grain table pre-analysis".to_string(),
+                output: output.clone(),
+                size_bytes: 0,
+                secs: started.elapsed().as_secs(),
+                job_id,
+                log_path: log.path.clone().unwrap_or_default(),
+            })));
+            return;
+        }
 
         let args = build_encode_args(
             &settings,
