@@ -307,6 +307,65 @@ fn metric_plugin_hint(metric: BoostMetric) -> &'static str {
     }
 }
 
+/// Build every LSMAS `.lwi` index the scoring workers will share, once,
+/// single-process: `vspipe --info` evaluates the metrics script, which
+/// instantiates each `LWLibavSource` and writes its index next to the
+/// source. Afterwards the parallel workers only read finished indexes
+/// (concurrent creation corrupts them, see `run_metrics_parallel`). On a
+/// resumed run the indexes exist and this is a quick validation.
+fn prime_lsmas_indices(
+    ctx: &BoostContext,
+    exe: &Path,
+    vs_root: &Path,
+    vpy: &Path,
+) -> Result<(), String> {
+    let mut cmd = vspipe_command(exe, vs_root);
+    cmd.arg("--info");
+    cmd.arg(vpy);
+    cmd.arg("--");
+    let out = essencoder_runner::run_capture(&mut cmd)
+        .map_err(|e| format!("could not run vspipe to build the LSMAS indexes: {e}"))?;
+    if ctx.cancel.load(Ordering::Relaxed) {
+        return Err(CANCELLED.to_string());
+    }
+    if out.status.success() {
+        (ctx.send)(WorkerEvent::EncodeLine(
+            "LSMAS indexes prepared (single process) for the scoring workers".to_string(),
+        ));
+        return Ok(());
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    let first = err
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with("Frame:"))
+        .unwrap_or("vspipe exited without a message");
+    Err(format!("could not build the LSMAS indexes: {first}"))
+}
+
+/// The informative tail of a failed vspipe's stderr for the worker error
+/// message. vspipe prints the reason on its last line ("Python
+/// exception: ...", "vapoursynth.Error: ..."); start there when present,
+/// never going back further than six lines. Returns "" when nothing was
+/// captured, so the caller can fall back to `metric_plugin_hint` - the
+/// hint alone misattributed an LSMAS index race to a missing plugin.
+fn stderr_tail(lines: &[String]) -> String {
+    if lines.is_empty() {
+        return String::new();
+    }
+    let n = lines.len();
+    let informative = lines.iter().rev().position(|l| {
+        let lower = l.to_lowercase();
+        lower.contains("exception") || lower.contains("error")
+    });
+    let start = match informative {
+        Some(back) => n - back - 1,
+        None => n - 1,
+    }
+    .max(n.saturating_sub(6));
+    lines[start..].join(" | ")
+}
+
 /// The VShip GPU metric needs `libvship.dll` in the runtime VapourSynth
 /// plugin folder (installed by `refresh_vapoursynth_plugins`).
 fn vship_plugin_installed(vs_root: &Path) -> bool {
@@ -384,6 +443,7 @@ fn run_metrics_single(
         None
     };
     let mut last_emit = Instant::now();
+    let mut err_lines: Vec<String> = Vec::new();
     essencoder_core::lineio::for_each_line(stderr, |line| {
         if let Some((done, total)) = parse_vspipe_progress(line) {
             if props_driven {
@@ -397,6 +457,9 @@ fn run_metrics_single(
             let trimmed = line.trim();
             if !trimmed.is_empty() && !trimmed.starts_with("Frame:") {
                 (ctx.send)(WorkerEvent::EncodeLine(format!("vspipe: {trimmed}")));
+                if err_lines.len() < 64 {
+                    err_lines.push(trimmed.to_string());
+                }
             }
         }
     });
@@ -422,10 +485,17 @@ fn run_metrics_single(
     }
     match status {
         Ok(s) if s.success() => Ok(()),
-        Ok(s) => Err(format!(
-            "metrics pass exited with {s} - {}",
-            metric_plugin_hint(ctx.settings.boost.metric)
-        )),
+        Ok(s) => {
+            let tail = stderr_tail(&err_lines);
+            if tail.is_empty() {
+                Err(format!(
+                    "metrics pass exited with {s} - {}",
+                    metric_plugin_hint(ctx.settings.boost.metric)
+                ))
+            } else {
+                Err(format!("metrics pass exited with {s}: {tail}"))
+            }
+        }
         Err(err) => Err(format!("waiting for the metrics pass: {err}")),
     }
 }
@@ -433,8 +503,13 @@ fn run_metrics_single(
 /// The parallel flavour of the scoring stage: worker `i` scores its
 /// inclusive sample range into `props-<i>.json`; the files merge into
 /// `props.json` so stage 3 cannot tell the difference. Concurrent LSMAS
-/// reads of one source are safe (verified with the bundled build: three
-/// simultaneous vspipes, no pre-existing index, identical scores).
+/// *reads* of one source are safe, but concurrent *creation* of its
+/// `.lwi` index is not: `fastpass.ivf` was written moments ago, and all
+/// workers indexing it at once see each other's half-written file
+/// (measured 2026-12-08 with 8 workers: "Unexpected end of file while
+/// reading index entry", "lsmas: failed to get video track", exit 1).
+/// `prime_lsmas_indices` therefore runs first; the workers then only
+/// ever read a finished index.
 fn run_metrics_parallel(
     ctx: &BoostContext,
     exe: &Path,
@@ -445,6 +520,7 @@ fn run_metrics_parallel(
     chunks: &[(u64, u64)],
 ) -> Result<(), String> {
     let stage_start = Instant::now();
+    prime_lsmas_indices(ctx, exe, vs_root, vpy)?;
     let dir = props.parent().unwrap_or_else(|| Path::new("."));
     let chunk_files: Vec<PathBuf> = (0..chunks.len())
         .map(|i| dir.join(format!("props-{i}.json")))
@@ -480,18 +556,30 @@ fn run_metrics_parallel(
 
     // Forward each worker's stderr (its error text matters on failure);
     // the "Frame: n/m" lines would interleave, so the props poller drives
-    // the bar instead.
+    // the bar instead. The last lines are kept per worker for the failure
+    // message.
     let mut err_threads = Vec::new();
+    let err_bufs: Vec<Arc<Mutex<Vec<String>>>> = (0..children.len())
+        .map(|_| Arc::new(Mutex::new(Vec::new())))
+        .collect();
     for (i, child) in children.iter_mut().enumerate() {
         let Some(stderr) = child.take_stderr() else {
             continue;
         };
         let send = Arc::clone(&ctx.send);
+        let buf = Arc::clone(&err_bufs[i]);
         err_threads.push(std::thread::spawn(move || {
             essencoder_core::lineio::for_each_line(stderr, |line| {
                 let trimmed = line.trim();
-                if !trimmed.is_empty() && !trimmed.starts_with("Frame:") {
-                    (send)(WorkerEvent::EncodeLine(format!("vspipe#{i}: {trimmed}")));
+                if trimmed.is_empty() || trimmed.starts_with("Frame:") {
+                    return;
+                }
+                (send)(WorkerEvent::EncodeLine(format!("vspipe#{i}: {trimmed}")));
+                let mut b = buf.lock().unwrap();
+                b.push(trimmed.to_string());
+                if b.len() > 64 {
+                    let excess = b.len() - 64;
+                    b.drain(..excess);
                 }
             });
         }));
@@ -527,24 +615,21 @@ fn run_metrics_parallel(
 
     // Wait for every worker; once one has failed, kill the rest instead
     // of letting them score frames that will not be used.
-    let mut first_error: Option<String> = None;
+    let mut failed: Option<(usize, String)> = None;
     for (i, mut child) in children.into_iter().enumerate() {
-        if first_error.is_some() {
+        if failed.is_some() {
             let _ = child.kill();
         }
         match child.wait() {
             Ok(s) if s.success() => {}
             Ok(s) => {
-                if first_error.is_none() {
-                    first_error = Some(format!(
-                        "metrics worker {i} exited with {s} - {}",
-                        metric_plugin_hint(ctx.settings.boost.metric)
-                    ));
+                if failed.is_none() {
+                    failed = Some((i, format!("metrics worker {i} exited with {s}")));
                 }
             }
             Err(err) => {
-                if first_error.is_none() {
-                    first_error = Some(format!("waiting for metrics worker {i}: {err}"));
+                if failed.is_none() {
+                    failed = Some((i, format!("waiting for metrics worker {i}: {err}")));
                 }
             }
         }
@@ -552,6 +637,17 @@ fn run_metrics_parallel(
     for t in err_threads {
         let _ = t.join();
     }
+    // The message is built after the stderr threads drained: vspipe's
+    // last lines explain the exit code, the plugin hint only covers the
+    // case where the worker left nothing behind.
+    let first_error = failed.map(|(i, msg)| {
+        let tail = stderr_tail(err_bufs[i].lock().unwrap().as_slice());
+        if tail.is_empty() {
+            format!("{msg} - {}", metric_plugin_hint(ctx.settings.boost.metric))
+        } else {
+            format!("{msg}: {tail}")
+        }
+    });
     if let Some(poller) = poller {
         poll_stop.store(true, Ordering::Relaxed);
         let _ = poller.join();
@@ -760,3 +856,41 @@ const METRICS_NO_VS_MSG: &str =
     "Auto-Boost needs VapourSynth with the vs-zip plugin - run scripts\\install-vapoursynth.ps1";
 const METRICS_NO_VSHIP_MSG: &str =
     "SSIMULACRA2 (GPU) needs the VShip plugin - install it on the Tools page (or switch the metric to a CPU one)";
+
+#[cfg(test)]
+mod tests {
+    use super::stderr_tail;
+
+    fn lines(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn stderr_tail_starts_at_the_error_line() {
+        let l = lines(&[
+            "Creating lwi index file 100%",
+            "Script evaluation failed:",
+            "Python exception: lsmas: failed to get video track.",
+            "Traceback (most recent call last):",
+            "vapoursynth.Error: lsmas: failed to get video track.",
+        ]);
+        assert_eq!(
+            stderr_tail(&l),
+            "vapoursynth.Error: lsmas: failed to get video track."
+        );
+    }
+
+    #[test]
+    fn stderr_tail_caps_how_far_it_goes_back() {
+        let mut l: Vec<String> = (0..20).map(|i| format!("noise {i}")).collect();
+        l.push("an error mention".to_string());
+        l.push("more".to_string());
+        let tail = stderr_tail(&l);
+        assert!(tail.contains("an error mention"));
+        assert!(tail.matches(" | ").count() <= 5, "tail too long: {tail}");
+        // Without any error mention: just the last line.
+        let quiet: Vec<String> = (0..20).map(|i| format!("noise {i}")).collect();
+        assert_eq!(stderr_tail(&quiet), "noise 19");
+        assert_eq!(stderr_tail(&[]), "");
+    }
+}

@@ -157,19 +157,22 @@ Check (-not (Test-Path (Join-Path $work 'plain.abtemp'))) 'no abtemp folder for 
 Log ""
 
 # ---------------------------------------------------------------------------
-# 5. Parallel scoring: 4 vspipe workers over frame ranges; the merged
-#    props.json must hold exactly one entry per sample, and the per-worker
-#    files must be cleaned up afterwards.
+# 5. Parallel scoring: 8 vspipe workers over frame ranges (8 to stress the
+#    shared LSMAS index - concurrent creation of fastpass.ivf.lwi used to
+#    corrupt it); the merged props.json must hold exactly one entry per
+#    sample, and the per-worker files must be cleaned up afterwards.
 # ---------------------------------------------------------------------------
-Log "## 5. parallel scoring (4 workers)"
+Log "## 5. parallel scoring (8 workers)"
 $outPar = Join-Path $work 'parallel.webm'
 $jobParFile = Join-Path $work 'parallel.job.json'
-[IO.File]::WriteAllText($jobParFile, (New-BoostJob 992 $outPar $true 'Xpsnr' 4), $utf8NoBom)
+[IO.File]::WriteAllText($jobParFile, (New-BoostJob 992 $outPar $true 'Xpsnr' 8), $utf8NoBom)
 cmd /c "`"$exe`" --headless `"$jobParFile`"" 1> (Join-Path $work 'run4.out.txt') 2> (Join-Path $work 'run4.err.txt')
 $code4 = $LASTEXITCODE
 $encText4 = ((Get-Content (Join-Path $work 'run4.out.txt') -ErrorAction SilentlyContinue) -join "`n")
 Check ($code4 -eq 0 -and $encText4 -match 'FINAL ok=true') 'parallel job ok' "exit=$code4"
-Check ($encText4 -match '4 parallel workers') 'log reports the worker count'
+Check ($encText4 -match '8 parallel workers') 'log reports the worker count'
+Check ($encText4 -match 'LSMAS indexes prepared') 'LSMAS indexes primed before the workers'
+Check ($encText4 -notmatch 'Unexpected end of file|failed to get video track') 'no LSMAS index corruption'
 $abtempPar = Join-Path $work 'parallel.abtemp'
 $expectedSamples = [int][Math]::Ceiling([double]$srcFrames / 3)
 $propsPar = $null

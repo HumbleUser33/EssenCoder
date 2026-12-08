@@ -37,6 +37,20 @@ wheel, vs-zip wheel, ffmpeg BtbN) and VShip 5.1.2.
   **not** exist (AttributeError - verified), only `core.num_threads`.
   Installed RAM is read with `GetPhysicallyInstalledSystemMemory`
   (`runner::installed_ram_mib`).
+- **Shared LSMAS index is built once, single-process.** Every scoring
+  worker opens `fastpass.ivf`, and LSMAS writes its `.lwi` index next to
+  a source on first open - concurrent creation corrupts it. Measured
+  2026-12-08 with 8 workers on the real Riddick file: workers died with
+  "Unexpected end of file while reading index entry", "lsmas: failed to
+  get video track" or truncated clips ("XPSNR: all input clips must have
+  the same length"); another run survived only because LSMAS rebuilt the
+  index after the failed read. `run_metrics_parallel` now runs
+  `vspipe --info` on the metrics script first (instantiates every
+  `LWLibavSource`, writes the indexes), then the workers only share
+  finished indexes. Concurrent *reads* are safe.
+- The worker-failure message now carries the failing vspipe's last
+  stderr lines instead of only the plugin hint (a real index race once
+  surfaced as "is the vs-zip plugin installed?").
 - **GPU filters and worker count.** A GPU metric (VShip) always scores
   in a single process. A GPU denoiser (FFT3D) no longer does: its frames
   are serialized per process while the card idles, so several workers
