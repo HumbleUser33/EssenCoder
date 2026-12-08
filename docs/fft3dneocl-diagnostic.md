@@ -223,6 +223,26 @@ device buffers, tight against ~14.7 GiB free) and boundary count for nothing.
 The app does allow a manual override above the auto value (up to 8), with a
 UI warning, for smaller machines that need to go the *other* way down.
 
+## Multi-process does not unlock the scoring pipeline either (N-sweep, 2026-12-08)
+
+The Auto-Boost *scoring* stage (LSMAS decode of source + fastpass, this FFT3D
+chain, then a CPU metric) plateaued much lower than the fast pass in a direct
+N-sweep: 1/2/4/6 workers = **26.5/39.7/39.3/38.2** sampled-fps aggregate, and
+a variant with FFT3D removed still plateaued flat at ~50 (GPU 10-15 %) - so
+the flatness is not OpenCL-specific either. XPSNR cost, `core.num_threads`
+(1..16) and the fast/slow state were measured out as the ceiling (see
+`docs/scoring-parallel-vship.md`, "Worker-count scaling"). During 6-worker
+scoring the CPU reads ~100 % (6 x ~2.7 cores) with the GPU at ~30 % -
+spin-waiting, consistent with the per-frame-wait model above, but with an
+aggregate cap that more contexts cannot divide.
+
+Note the tension: 2026-12-07 measured the FFT3D chain scaling to 4 workers
+(30/43/51/59 fps), 2026-12-08 measured it flat past 2 in a different session.
+Whether multi-process overlaps *the doubled wait* of the slow state at all is
+apparently part of what the session decides. The app now auto-selects 2
+scoring workers (`boost::GPU_SCORING_PLATEAU_WORKERS`), manual up to 8, VRAM
+as hard ceiling.
+
 ## Suspects
 
 Ordered by how well they fit all the data (state flips on device

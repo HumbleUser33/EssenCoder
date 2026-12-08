@@ -75,15 +75,21 @@ aggregate row is a harness floor, not a hardware ceiling. Re-measured
    workers overlap those idle gaps: ~3.7x at 4 workers measured with
    NUL-redirected stdout (the 2026-12-07 table above read 1.9x only
    because its consumer capped the runs) until VRAM runs out (~2.1 GiB
-   of device buffers per instance at 4K, measured).
+   of device buffers per instance at 4K, measured). Follow-up
+   2026-12-08: over the full scoring pipeline the curve plateaued past
+   **2** workers in one session (38-40 fps aggregate at 2/4/6) -
+   whether scaling continues past 2 seems to be session-dependent,
+   see `docs/scoring-parallel-vship.md` ("Worker-count scaling").
 
-## What EssenCoder does (implemented 2026-12-07)
+## What EssenCoder does (implemented 2026-12-07, auto count amended 2026-12-08)
 
-- **Auto-Boost scoring**: workers are sized from `dedicated_gpu_free_mib()`
-  (DXGI local-memory budget minus current usage) - 400 MiB per
-  megapixel of the frames the denoiser receives, 512 MiB desktop margin,
-  instead of the old hard "1 worker". VRAM unknown -> 1 worker (the old
-  crash-proof behaviour). See `boost::gpu_denoise_scoring_jobs`.
+- **Auto-Boost scoring**: auto = 2 workers (`boost::GPU_SCORING_PLATEAU_WORKERS`,
+  the measured plateau of the follow-up above); a manual count is honoured
+  up to 8. Either way free VRAM caps the count from `dedicated_gpu_free_mib()`
+  (DXGI local-memory budget minus current usage) - 400 MiB per megapixel
+  of the frames the denoiser receives, 512 MiB desktop margin. VRAM
+  unknown -> 1 worker (the old crash-proof behaviour). See
+  `boost::gpu_denoise_scoring_jobs`.
 - **`filters::denoise_resolution`** feeds that maths with the size the
   denoiser actually receives (cropped frame or resize target).
 - The Resize page's Order control documents the measured 3.7x + 8x

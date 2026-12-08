@@ -53,18 +53,56 @@ wheel, vs-zip wheel, ffmpeg BtbN) and VShip 5.1.2.
   surfaced as "is the vs-zip plugin installed?").
 - **GPU filters and worker count.** A GPU metric (VShip) always scores
   in a single process. A GPU denoiser (FFT3D) no longer does: its frames
-  are serialized per process while the card idles, so several workers
-  pay off - the count comes from free VRAM (measured ~2.1 GiB of OpenCL
-  buffers per process at 4K). Numbers and reasoning:
-  `docs/fft3d-performance.md`. The metrics `.vpy` runs the same
-  filter chain as the encode, so FFT3D (OpenCL) is in it too: each
-  vspipe loads its own device buffers (~1.9 GiB at 4K with three
-  planes), and over-filling VRAM is what crashed 8 workers back then -
-  hence the free-VRAM cap rather than the old hard 1. The grain-table
-  pre-analysis never runs the denoiser at all (`filters::render_grain_vpy`,
-  see `docs/film-grain-findings.md` item 10).
+  are serialized per process while the card idles, so overlapping
+  workers pay off - but only up to the measured plateau of 2 (section
+  "Worker-count scaling" below); **auto** stops there, a manual count is
+  honoured, and free VRAM (measured ~2.1 GiB of OpenCL buffers per
+  process at 4K) is the hard safety ceiling either way. The metrics
+  `.vpy` runs the same filter chain as the encode, so FFT3D (OpenCL) is
+  in it too: each vspipe loads its own device buffers (~1.9 GiB at 4K
+  with three planes), and over-filling VRAM is what crashed 8 workers
+  back then. The grain-table pre-analysis never runs the denoiser at
+  all (`filters::render_grain_vpy`, see `docs/film-grain-findings.md`
+  item 10).
 - The GPU metric always runs a single process (VShip parallelises on the
   GPU itself).
+
+## Worker-count scaling, measured (2026-12-08, Riddick 4K job)
+
+The field complaint: stage 2 always runs at ~32 sampled-fps aggregate,
+"never above", whatever the worker count. Direct N-sweep of the real
+`metrics.vpy` (threads=2 as generated, 300 samples, one session, vspipe
+per range as the app runs them):
+
+| Workers | FFT3D + XPSNR (full) | no-FFT3D variant |
+|---------|----------------------|------------------|
+| 1 | 26.5 fps | 50.8 fps |
+| 2 | 39.7 fps | - |
+| 4 | 39.3 fps | 52 fps |
+| 6 | 38.2 fps | 47 fps |
+
+- **Past 2 workers the throughput is flat** - 6 workers just share the
+  same ceiling (6 x 6.4 = the observed 33-38). Only 1->2 buys anything
+  (+~50 %).
+- Ruled out as the ceiling: **XPSNR** (swapping in `std.PlaneStats`
+  changed nothing), **`core.num_threads`** (1/2/4/8/16: 20-28 fps,
+  flat), and the **fast/slow FFT3D state** of `docs/fft3dneocl-diagnostic.md`
+  - production runs show scoring durations rock-solid at 14.3-15.4 s
+  while the fast pass of the same job swings 28.5 -> 62.9 fps. The
+  scoring "32" matching the slow-state number is a coincidence of two
+  different bottlenecks.
+- Removing FFT3D raises the flat ceiling 38 -> ~50, so the denoiser is
+  worth ~25 % of it; the rest is a global serialization still not
+  pinned down. During 6-worker scoring the CPU looks 100 % busy
+  (~2.7 cores x 6) with the GPU at ~30 % - per `docs/fft3dneocl-diagnostic.md`
+  that is processes spin-waiting, not computing.
+- This partially contradicts 2026-12-07 (`docs/fft3d-performance.md`:
+  1/2/3/4 = 30/43/51/59, scaling to 4). Whether scaling continues past
+  2 appears session-dependent, like the two-speed anomaly itself. The
+  consequence chosen: **auto = 2** (`boost::GPU_SCORING_PLATEAU_WORKERS`)
+  - it forfeits nothing in the flat sessions, and a manual count up to
+  8 remains for the sessions that do scale, still under the free-VRAM
+  cap.
 
 ## VShip (GPU SSIMULACRA2, upstream `--ssimu2 gpu`)
 

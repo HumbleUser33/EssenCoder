@@ -9,8 +9,9 @@
 #   4. the final pass is given --zones. Then deletes only the final output
 #   and re-runs to prove the analysis stages are resumed (not redone).
 # Also checks parallel scoring (4 vspipe workers, merged props), GPU scoring
-# (VShip SSIMULACRA2, when libvship.dll is installed) and that a GPU denoiser
-# (FFT3D, when fft3dneocl.dll is installed) forces a single scoring worker.
+# (VShip SSIMULACRA2, when libvship.dll is installed) and that with a GPU
+# denoiser (FFT3D) the worker count honours the request under the free-VRAM
+# ceiling (auto would cap at the measured plateau of 2).
 #
 # Needs VapourSynth + vs-zip installed (scripts\install-vapoursynth.ps1).
 # Report -> Test-samples\bench\boost-report.md ; exit code = failures.
@@ -234,12 +235,12 @@ if (Test-Path $libvship) {
 Log ""
 
 # ---------------------------------------------------------------------------
-# 7. GPU denoiser sizes the scoring workers by free VRAM (FFT3D serializes
-#    frames per process and keeps the card mostly idle, so several workers
-#    pay off - but each loads ~2 GB of OpenCL buffers at 4K).
+# 7. GPU denoiser scoring workers: auto caps at the measured plateau (2),
+#    a manual count is honoured up to what free VRAM fits (each worker
+#    loads ~2 GB of OpenCL buffers at 4K). This run asks for 4 manually.
 #    Skipped when fft3dneocl.dll is not installed.
 # ---------------------------------------------------------------------------
-Log "## 7. GPU denoiser workers sized by VRAM"
+Log "## 7. GPU denoiser workers sized by request and VRAM"
 $fft3d = Join-Path $root 'target\debug\tools\vapoursynth\lib\site-packages\vapoursynth\plugins\fft3dneocl.dll'
 if (Test-Path $fft3d) {
     $outGpuDen = Join-Path $work 'gpuden.webm'

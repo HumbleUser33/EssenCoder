@@ -1105,11 +1105,11 @@ pub fn run_stages(ctx: &BoostContext) -> Result<Vec<Zone>, String> {
             .unwrap_or(1);
         let ram_mib = essencoder_runner::installed_ram_mib().unwrap_or(16 * 1024);
         // FFT3D denoise runs on the GPU and serializes frames per
-        // process, so several workers pay off (separate OpenCL contexts
-        // overlap on the idle card) - but each one loads gigabytes of
-        // device buffers, so the count is capped by the measured free
-        // VRAM instead of forced to 1 (2026-12-07, the measurements
-        // are in docs/fft3d-performance.md).
+        // process, so two overlapping workers pay off - past two the
+        // measured scoring throughput is flat, so auto stops at that
+        // plateau and free VRAM (each worker loads gigabytes of device
+        // buffers) is the hard safety ceiling, see
+        // boost::gpu_denoise_scoring_jobs and docs/scoring-parallel-vship.md.
         let gpu_filter = ctx.settings.filters.denoise.enabled;
         let gpu_metric = boost.metric == BoostMetric::Ssimulacra2Gpu;
         let vram_free_mib = if gpu_filter && !gpu_metric {

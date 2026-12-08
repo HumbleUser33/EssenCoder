@@ -56,6 +56,15 @@ impl BoostMetric {
 /// source and the fast pass itself; more is memory for no gain).
 pub const MAX_SCORING_JOBS: usize = 8;
 
+/// Auto cap for scoring workers when a GPU denoiser is in the chain.
+/// Controlled N-sweep over the real metrics pipeline, 2026-12-08 (RTX
+/// 4080 SUPER, Riddick 4K clip, `docs/scoring-parallel-vship.md`):
+/// 1/2/4/6 workers = 26.5/39.7/39.3/38.2 sampled-fps aggregate - past
+/// two they only share one throughput plateau while each holds ~2 GiB
+/// of OpenCL buffers, so auto stops there; VRAM stays the hard safety
+/// ceiling and manual counts up to `MAX_SCORING_JOBS` are honoured.
+pub const GPU_SCORING_PLATEAU_WORKERS: usize = 2;
+
 /// Auto-Boost options, persisted inside `EncodeSettings`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -147,23 +156,30 @@ impl AutoBoostSettings {
     }
 
     /// Scoring workers when a GPU denoiser (FFT3D) is in the chain.
-    /// Measured 2026-12-07 (RTX 4080 SUPER, Riddick 4K->1080p,
-    /// `docs/fft3d-performance.md`): FFT3dNeoCL serializes frames
-    /// inside a process (one OpenCL queue, `num_streams` fixed at 1)
-    /// and waits on CPU<->GPU transfers, so one worker keeps the card
-    /// at ~14%. Separate vspipe processes own separate contexts and
-    /// overlap on the card (1/2/3/4 workers: 30/43/51/59 fps
-    /// aggregate) - but each loads ~2.1 GiB of device buffers at
-    /// 4K (measured 1269+323+323 MiB), so the count is capped by the
-    /// free VRAM instead of forced to 1. `vram_free_mib = None`
-    /// (unknown, or no DXGI) keeps the old safe single worker.
+    /// FFT3dNeoCL serializes frames inside a process (one OpenCL queue,
+    /// `num_streams` fixed at 1) and waits on CPU<->GPU transfers, so
+    /// one worker keeps the card at ~14% and separate vspipe processes
+    /// (separate contexts) can overlap - 2026-12-07 measured a scaling
+    /// curve up to 4 workers (`docs/fft3d-performance.md`). A controlled
+    /// N-sweep over the whole scoring pipeline on 2026-12-08
+    /// (`docs/scoring-parallel-vship.md`) instead plateaued past two
+    /// (1/2/4/6 = 26.5/39.7/39.3/38.2 sampled-fps), so the **auto**
+    /// count stops at `GPU_SCORING_PLATEAU_WORKERS`; a manual count is
+    /// still honoured, since whether scaling continues past 2 seems to
+    /// depend on the session. **Free VRAM is always the hard ceiling**:
+    /// each worker loads ~2.1 GiB of device buffers at 4K (measured
+    /// 1269+323+323 MiB), and `vram_free_mib = None` (unknown, or no
+    /// DXGI) keeps the old crash-proof single worker.
     pub fn gpu_denoise_scoring_jobs(
         self,
         detected_cores: usize,
         vram_free_mib: Option<u64>,
         denoise_pixels: u64,
     ) -> usize {
-        let wanted = self.wanted_scoring_jobs(detected_cores);
+        let mut wanted = self.wanted_scoring_jobs(detected_cores);
+        if self.scoring_jobs == 0 {
+            wanted = wanted.min(GPU_SCORING_PLATEAU_WORKERS);
+        }
         if self.metric == BoostMetric::Ssimulacra2Gpu {
             return 1; // VShip itself owns the GPU streams.
         }
@@ -871,14 +887,14 @@ mod tests {
     }
 
     #[test]
-    fn gpu_denoise_jobs_scale_with_free_vram() {
+    fn gpu_denoise_jobs_auto_caps_at_the_measured_plateau() {
         let auto = AutoBoostSettings::default();
-        // 4K denoised frames (3840x1600 = 6.14 MP): 400 MiB/MP -> ~2.6 GiB
-        // per worker. A 16 GB card with ~11.5 GiB free therefore fits 4,
-        // exactly the measured throughput sweet spot.
+        // 4K denoised frames (3840x1600 = 6.14 MP): ~2.6 GiB per worker,
+        // so ~11.5 GiB free would fit 4 - but auto stops at the measured
+        // plateau (N-sweep 2026-12-08), the rest of the VRAM is headroom.
         assert_eq!(
             auto.gpu_denoise_scoring_jobs(16, Some(11_776), 3840 * 1600),
-            4
+            GPU_SCORING_PLATEAU_WORKERS
         );
         // Unknown VRAM or a nearly-full card: the old crash-proof single worker.
         assert_eq!(auto.gpu_denoise_scoring_jobs(16, None, 3840 * 1600), 1);
@@ -886,16 +902,22 @@ mod tests {
             auto.gpu_denoise_scoring_jobs(16, Some(1_200), 3840 * 1600),
             1
         );
-        // Small denoiser frames (1080p): cheap workers, capped by MAX.
+        // Cheap workers do not lift the auto cap either - the plateau is
+        // throughput, not memory.
         assert_eq!(
             auto.gpu_denoise_scoring_jobs(16, Some(11_776), 1920 * 1080),
-            MAX_SCORING_JOBS
+            GPU_SCORING_PLATEAU_WORKERS
         );
-        // A user-set count is a request, never more than VRAM fits.
+        // A user-set count is a request: honoured past the plateau (some
+        // sessions do keep scaling, 2026-12-07), never above what VRAM fits.
         let many = AutoBoostSettings {
             scoring_jobs: 8,
             ..Default::default()
         };
+        assert_eq!(
+            many.gpu_denoise_scoring_jobs(16, Some(24_000), 3840 * 1600),
+            MAX_SCORING_JOBS
+        );
         assert_eq!(
             many.gpu_denoise_scoring_jobs(16, Some(6_000), 3840 * 1600),
             2
