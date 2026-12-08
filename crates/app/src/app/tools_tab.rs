@@ -124,7 +124,8 @@ impl EssenCoderApp {
                             row.on_hover_text(format!("release {tag}"));
                         }
                     } else if let Some(tag) = &status.installed_tag {
-                        ui.label(tag.clone());
+                        ui.label(essencoder_core::version::short_version(tag))
+                            .on_hover_text(format!("release {tag}"));
                     } else {
                         ui.colored_label(egui::Color32::GRAY, "unknown (manual install)");
                     }
@@ -140,9 +141,13 @@ impl EssenCoderApp {
                             };
                             ui.colored_label(
                                 egui::Color32::from_rgb(240, 200, 120),
-                                format!("{} ({} MB)", p.latest_tag, p.size / 1_000_000),
+                                format!(
+                                    "{} ({} MB)",
+                                    essencoder_core::version::short_version(&p.latest_tag),
+                                    p.size / 1_000_000
+                                ),
                             )
-                            .on_hover_text(what);
+                            .on_hover_text(format!("release {} - {}", p.latest_tag, what));
                         }
                         None if is_busy => {
                             ui.label("");

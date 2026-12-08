@@ -226,7 +226,11 @@ pub fn plan_updates(
                     .map(|i| i.tag == release.tag_name)
                     .unwrap_or(false)
             {
-                anyhow::bail!("{}: already up to date ({})", id, release.tag_name);
+                anyhow::bail!(
+                    "{}: already up to date ({})",
+                    id,
+                    essencoder_core::version::short_version(&release.tag_name)
+                );
             }
             Ok(UpdatePlan {
                 tool_id: id.clone(),

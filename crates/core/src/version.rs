@@ -66,6 +66,26 @@ pub fn matches_glob(pattern: &str, name: &str) -> bool {
     glob(&p, &n)
 }
 
+/// Display-only short form of a release tag: the first `1.2`-style number
+/// in the tag ("FFT3dNeoCL-v1.1" -> "1.1", "v5.1.2" -> "5.1.2"), otherwise
+/// the tag unchanged ("latest", "pgo-build-2026-12-03-2a341eb3a").
+pub fn short_version(tag: &str) -> String {
+    let b: Vec<char> = tag.chars().collect();
+    for i in 0..b.len().saturating_sub(2) {
+        if b[i].is_ascii_digit() && b[i + 1] == '.' && b[i + 2].is_ascii_digit() {
+            let mut end = i;
+            while end < b.len() && (b[end].is_ascii_digit() || b[end] == '.') {
+                end += 1;
+            }
+            while end > i && b[end - 1] == '.' {
+                end -= 1;
+            }
+            return b[i..end].iter().collect();
+        }
+    }
+    tag.to_string()
+}
+
 /// Like `matches_glob` but the pattern may be a comma-separated list
 /// (e.g. `"*win-x64*.zip, fft3dneocl.dll"`: a release may ship an
 /// archive or the raw binary directly).
@@ -145,6 +165,20 @@ mod tests {
         assert!(matches_glob("*.7z", "ffmpeg.7z"));
         assert!(!matches_glob("*.7z", "ffmpeg.zip"));
         assert!(matches_glob("*", "anything"));
+    }
+
+    #[test]
+    fn short_version_from_real_tags() {
+        assert_eq!(short_version("FFT3dNeoCL-v1.1"), "1.1");
+        assert_eq!(short_version("v5.1.2"), "5.1.2");
+        assert_eq!(short_version("2.3.4"), "2.3.4");
+        assert_eq!(short_version("v4.3.1-fgs_hotfix-Essential"), "4.3.1");
+        // No number: keep the tag verbatim.
+        assert_eq!(short_version("latest"), "latest");
+        assert_eq!(
+            short_version("pgo-build-2026-12-03-2a341eb3a"),
+            "pgo-build-2026-12-03-2a341eb3a"
+        );
     }
 
     #[test]
