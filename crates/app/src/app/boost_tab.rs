@@ -27,18 +27,17 @@ fn available_cores() -> usize {
 }
 
 /// Label for the scoring-workers combo: shows what "auto" means right
-/// now, and what the GPU metric forces or the GPU denoiser caps.
+/// now, and what the GPU metric forces. A manual (non-zero) count always
+/// shows as that number - the GPU denoiser honours it, under the VRAM cap.
 fn scoring_jobs_label(jobs: u32, cores: usize, gpu_metric: bool, gpu_denoise: bool) -> String {
     if gpu_metric {
         return "1 (the GPU does the work)".to_string();
     }
-    if gpu_denoise {
-        return format!(
+    match jobs {
+        0 if gpu_denoise => format!(
             "auto ({} - FFT3D measured plateau)",
             essencoder_core::boost::GPU_SCORING_PLATEAU_WORKERS
-        );
-    }
-    match jobs {
+        ),
         0 => format!(
             "auto ({})",
             cores.clamp(1, essencoder_core::boost::MAX_SCORING_JOBS)
@@ -322,5 +321,30 @@ impl EssenCoderApp {
                     );
                 }
             });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scoring_jobs_label_shows_a_manual_count_even_with_gpu_denoise() {
+        // Bug (2026-12-08): with FFT3D on, the combo text stayed on the
+        // "auto ..." label whatever the user picked - the gpu_denoise
+        // branch returned before consulting the selected value.
+        assert_eq!(scoring_jobs_label(1, 16, false, true), "1");
+        assert_eq!(scoring_jobs_label(4, 16, false, true), "4");
+        // "auto" keeps its explained form in both sizing regimes.
+        assert_eq!(
+            scoring_jobs_label(0, 16, false, true),
+            "auto (2 - FFT3D measured plateau)"
+        );
+        assert_eq!(scoring_jobs_label(0, 16, false, false), "auto (8)");
+        // The GPU metric's forced display wins over everything.
+        assert_eq!(
+            scoring_jobs_label(4, 16, true, true),
+            "1 (the GPU does the work)"
+        );
     }
 }
