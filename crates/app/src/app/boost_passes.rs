@@ -14,13 +14,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use essencoder_core::boost::{
-    aggregate, generate_zones, merge_props_json, parse_keyframe_pts, parse_vspipe_progress,
-    sample_chunks, samples_to_frames, scores_from_props_json, scoring_worker_budget, zones_summary,
-    BoostMetric, BoostState,
+    aggregate, fastpass_jobs, generate_zones, merge_props_json, parse_keyframe_pts,
+    parse_vspipe_progress, sample_chunks, samples_to_frames, scores_from_props_json,
+    scoring_worker_budget, zones_summary, BoostMetric, BoostState,
 };
 use essencoder_core::encode::{build_encode_args, ColorMeta, EncodeSettings, HdrMeta, Zone};
 use essencoder_core::filters::render_boost_vpy;
-use essencoder_core::progress::parse_progress_line;
+use essencoder_core::ivf::concat_ivf_segments;
+use essencoder_core::progress::{parse_progress_line, EncodeProgress, ProgressStage};
 
 use super::encode_tab::vapoursynth_paths;
 use super::WorkerEvent;
@@ -131,6 +132,12 @@ fn vspipe_command(exe: &Path, vs_root: &Path) -> Command {
 }
 
 /// Stage 1: encode the whole (filtered) source quickly to an IVF.
+///
+/// With a `.vpy` chain the pass is split across `fastpass_jobs` segment
+/// workers: measured 2026-12-08, one process caps at ~30 fps once the GPU
+/// driver session has aged while four reach ~120 fps aggregate
+/// (`docs/fft3dneocl-diagnostic.md`). Filter-less jobs stay single -
+/// there is no per-frame GPU stall to hide there.
 fn run_fast_pass(ctx: &BoostContext, fastpass: &Path) -> Result<(), String> {
     let boost = ctx.settings.boost;
     let mut fast_settings = ctx.settings.clone();
@@ -141,13 +148,106 @@ fn run_fast_pass(ctx: &BoostContext, fastpass: &Path) -> Result<(), String> {
     // must show how the encoder handles the (filtered) source itself.
     fast_settings.grain = Default::default();
 
-    // Same feed as the final pass: vspipe pipe when filters run, the
-    // source file itself otherwise.
+    let Some(vpy) = ctx.encode_vpy else {
+        return run_fast_pass_single(ctx, &fast_settings, None, fastpass);
+    };
+    let (exe, vs_root) = vapoursynth_paths().ok_or(FASTPASS_NO_VS_MSG)?;
+    // One `vspipe --info` first: it builds the shared LSMAS index before
+    // the workers can race on its creation (the scoring lesson of
+    // 4784463) and reports the filtered clip's exact frame count, which
+    // is what the frame-range split needs.
+    let nframes = vspipe_frame_count(ctx, &exe, &vs_root, vpy)?;
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let gpu_denoise = ctx.settings.filters.denoise.enabled;
+    let vram_free_mib = if gpu_denoise {
+        essencoder_runner::dedicated_gpu_free_mib()
+    } else {
+        None
+    };
+    let (dw, dh) = ctx
+        .settings
+        .filters
+        .denoise_resolution(ctx.dims.0, ctx.dims.1);
+    let jobs = fastpass_jobs(
+        cores,
+        gpu_denoise,
+        vram_free_mib,
+        dw as u64 * dh as u64,
+        nframes,
+    );
+    let chunks = sample_chunks(nframes, jobs);
+    if chunks.len() > 1 {
+        (ctx.send)(WorkerEvent::EncodeLine(format!(
+            "fast pass: {nframes} frames in {} segment workers{}",
+            chunks.len(),
+            if gpu_denoise {
+                " (overlapping GPU contexts)"
+            } else {
+                ""
+            }
+        )));
+        return run_fast_pass_segments(ctx, &fast_settings, &exe, &vs_root, vpy, fastpass, &chunks);
+    }
+    run_fast_pass_single(ctx, &fast_settings, Some((&exe, &vs_root)), fastpass)
+}
+
+/// `vspipe --info` on the fast-pass `.vpy`: returns the clip's frame
+/// count and, as a side effect, builds the LSMAS `.lwi` index
+/// single-process so segment workers only read finished indexes
+/// (concurrent creation corrupts them - same lesson as the scoring
+/// stage's `prime_lsmas_indices`).
+fn vspipe_frame_count(
+    ctx: &BoostContext,
+    exe: &Path,
+    vs_root: &Path,
+    vpy: &Path,
+) -> Result<u64, String> {
+    // Note: no trailing `--` here, unlike `prime_lsmas_indices`. R82's
+    // vspipe accepts the separator but then prints nothing to stdout for
+    // `--info`, and this call must read the "Frames:" line back.
+    let mut cmd = vspipe_command(exe, vs_root);
+    cmd.arg("--info");
+    cmd.arg(vpy);
+    let out = essencoder_runner::run_capture(&mut cmd)
+        .map_err(|e| format!("could not size the fast pass: {e}"))?;
+    if ctx.cancel.load(Ordering::Relaxed) {
+        return Err(CANCELLED.to_string());
+    }
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let first = err
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty() && !l.starts_with("Frame:"))
+            .unwrap_or("vspipe exited without a message");
+        return Err(format!("could not size the fast pass: {first}"));
+    }
+    (ctx.send)(WorkerEvent::EncodeLine(
+        "LSMAS indexes prepared (single process) for the fast-pass workers".to_string(),
+    ));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    stdout
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("Frames:"))
+        .and_then(|n| n.trim().parse::<u64>().ok())
+        .ok_or_else(|| "vspipe --info printed no \"Frames:\" line".to_string())
+}
+
+/// The single-process fast pass. Same feed as the final pass: vspipe
+/// pipe when filters run (`vs` carries the VapourSynth paths), the source
+/// file itself otherwise.
+fn run_fast_pass_single(
+    ctx: &BoostContext,
+    fast_settings: &EncodeSettings,
+    vs: Option<(&Path, &Path)>,
+    fastpass: &Path,
+) -> Result<(), String> {
     let mut vspipe: Option<essencoder_runner::StreamedChild> = None;
     let mut encoder_stdin: Option<std::process::ChildStdout> = None;
-    let input: PathBuf = if let Some(vpy) = ctx.encode_vpy {
-        let (exe, vs_root) = vapoursynth_paths().ok_or(FASTPASS_NO_VS_MSG)?;
-        let mut vs_cmd = vspipe_command(&exe, &vs_root);
+    let input: PathBuf = if let (Some(vpy), Some((exe, vs_root))) = (ctx.encode_vpy, vs) {
+        let mut vs_cmd = vspipe_command(exe, vs_root);
         vs_cmd.args(["-c", "y4m"]);
         vs_cmd.arg(vpy);
         vs_cmd.arg("-");
@@ -184,7 +284,7 @@ fn run_fast_pass(ctx: &BoostContext, fastpass: &Path) -> Result<(), String> {
             .encoder_arg(ctx.dims.0, ctx.dims.1)
     };
     let args = build_encode_args(
-        &fast_settings,
+        fast_settings,
         &input,
         fastpass,
         None,
@@ -269,6 +369,270 @@ fn run_fast_pass(ctx: &BoostContext, fastpass: &Path) -> Result<(), String> {
         Ok(s) => Err(format!("fast pass encoder exited with {s}")),
         Err(err) => Err(format!("waiting for the fast pass: {err}")),
     }
+}
+
+/// Kills and reaps every spawned segment pipeline after a failed start.
+fn kill_fastpass_pipes(
+    pipes: &mut [(
+        essencoder_runner::StreamedChild,
+        essencoder_runner::StreamedChild,
+    )],
+) {
+    for (vp, enc) in pipes.iter_mut() {
+        let _ = vp.kill();
+        let _ = vp.wait();
+        let _ = enc.kill();
+        let _ = enc.wait();
+    }
+}
+
+/// The parallel fast pass: one
+/// `vspipe -s start -e end -c y4m | SvtAv1EncApp -b fastpass-seg{i}.ivf`
+/// pipeline per chunk, then the IVF segments merge into `fastpass`
+/// (`ivf::concat_ivf_segments`). Everything from stage 2 on reads only
+/// the merged file, so it is agnostic to the chunking; the one visible
+/// difference is a keyframe at each segment start (each segment encodes
+/// independently), which only adds zone boundaries whose neighbours carry
+/// nearly the same score and therefore nearly the same CRF.
+fn run_fast_pass_segments(
+    ctx: &BoostContext,
+    fast_settings: &EncodeSettings,
+    exe: &Path,
+    vs_root: &Path,
+    vpy: &Path,
+    fastpass: &Path,
+    chunks: &[(u64, u64)],
+) -> Result<(), String> {
+    let dir = fastpass.parent().unwrap_or_else(|| Path::new("."));
+    let seg_files: Vec<PathBuf> = (0..chunks.len())
+        .map(|i| dir.join(format!("fastpass-seg{i}.ivf")))
+        .collect();
+    for f in &seg_files {
+        let _ = std::fs::remove_file(f);
+    }
+
+    // Per-worker progress slots (frames_done, frames_total) summed for
+    // the bar; the emit tick is shared so all workers together still
+    // update it about every 2 s like the single pass.
+    let slots = Arc::new(Mutex::new(vec![(0u64, 0u64); chunks.len()]));
+    let last_emit = Arc::new(Mutex::new(Instant::now()));
+    // vspipe stderr tails for the failure message (the encoder's own
+    // stderr is forwarded live; a dying feed explains the exit code).
+    let err_bufs: Vec<Arc<Mutex<Vec<String>>>> = (0..chunks.len())
+        .map(|_| Arc::new(Mutex::new(Vec::new())))
+        .collect();
+
+    let mut pipes: Vec<(
+        essencoder_runner::StreamedChild,
+        essencoder_runner::StreamedChild,
+    )> = Vec::new();
+    let mut reader_threads = Vec::new();
+    let color = ctx.color.filter(|c| !c.is_empty());
+    let hdr = ctx.hdr.filter(|h| !h.is_empty());
+
+    for (i, ((start, end), seg)) in chunks.iter().zip(&seg_files).enumerate() {
+        if ctx.cancel.load(Ordering::Relaxed) {
+            kill_fastpass_pipes(&mut pipes);
+            ctx.pids.lock().unwrap().clear();
+            return Err(CANCELLED.to_string());
+        }
+        let mut vs_cmd = vspipe_command(exe, vs_root);
+        vs_cmd.args(["-s", &start.to_string(), "-e", &end.to_string()]);
+        vs_cmd.args(["-c", "y4m"]);
+        vs_cmd.arg(vpy);
+        vs_cmd.arg("-");
+        let mut vp = match essencoder_runner::StreamedChild::spawn(&mut vs_cmd) {
+            Ok(vp) => vp,
+            Err(e) => {
+                kill_fastpass_pipes(&mut pipes);
+                ctx.pids.lock().unwrap().clear();
+                return Err(format!(
+                    "could not start vspipe for fast-pass segment {i}: {e}"
+                ));
+            }
+        };
+        ctx.pids.lock().unwrap().push(vp.pid());
+        if let Some(err) = vp.take_stderr() {
+            let send = Arc::clone(&ctx.send);
+            let buf = Arc::clone(&err_bufs[i]);
+            reader_threads.push(std::thread::spawn(move || {
+                essencoder_core::lineio::for_each_line(err, |line| {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        return;
+                    }
+                    (send)(WorkerEvent::EncodeLine(format!("vspipe#{i}: {trimmed}")));
+                    let mut b = buf.lock().unwrap();
+                    b.push(trimmed.to_string());
+                    if b.len() > 64 {
+                        let excess = b.len() - 64;
+                        b.drain(..excess);
+                    }
+                });
+            }));
+        }
+        let args = build_encode_args(
+            fast_settings,
+            &PathBuf::from("-"),
+            seg,
+            None,
+            color,
+            hdr,
+            None,
+            None,
+        );
+        let mut enc = match essencoder_runner::StreamedChild::spawn_with_stdin(
+            Command::new(ctx.encoder).args(&args),
+            vp.take_stdout(),
+        ) {
+            Ok(enc) => enc,
+            Err(err) => {
+                let _ = vp.kill();
+                let _ = vp.wait();
+                kill_fastpass_pipes(&mut pipes);
+                ctx.pids.lock().unwrap().clear();
+                return Err(format!(
+                    "could not start the fast-pass segment {i} encoder: {err}"
+                ));
+            }
+        };
+        ctx.pids.lock().unwrap().push(enc.pid());
+        if let Some(stdout) = enc.take_stdout() {
+            std::thread::spawn(move || {
+                let mut sink = Vec::new();
+                use std::io::Read;
+                let _ = stdout.take(64 * 1024 * 1024).read_to_end(&mut sink);
+            });
+        }
+        let Some(stderr) = enc.take_stderr() else {
+            let _ = enc.kill();
+            let _ = enc.wait();
+            let _ = vp.kill();
+            let _ = vp.wait();
+            kill_fastpass_pipes(&mut pipes);
+            ctx.pids.lock().unwrap().clear();
+            return Err(format!("fast-pass segment {i} encoder has no stderr?"));
+        };
+        let slots = Arc::clone(&slots);
+        let last_emit = Arc::clone(&last_emit);
+        let send = Arc::clone(&ctx.send);
+        reader_threads.push(std::thread::spawn(move || {
+            let mut last: Option<EncodeProgress> = None;
+            essencoder_core::lineio::for_each_line(stderr, |line| {
+                if let Some(mut p) = parse_progress_line(line) {
+                    p.is_analysis = true;
+                    p.stage = ProgressStage::FastPass;
+                    let (done, total) = {
+                        let mut s = slots.lock().unwrap();
+                        s[i] = (p.frames_done, p.frames_total);
+                        s.iter()
+                            .fold((0u64, 0u64), |acc, (d, t)| (acc.0 + d, acc.1 + t))
+                    };
+                    let mut emit = false;
+                    {
+                        let mut le = last_emit.lock().unwrap();
+                        if le.elapsed().as_secs_f64() >= 2.0 {
+                            *le = Instant::now();
+                            emit = true;
+                        }
+                    }
+                    if emit {
+                        let mut agg = p;
+                        agg.frames_done = done;
+                        agg.frames_total = total;
+                        (send)(WorkerEvent::EncodeProgress(agg));
+                    }
+                    last = Some(p);
+                } else {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() && !trimmed.starts_with("Encoding") {
+                        (send)(WorkerEvent::EncodeLine(format!("fast pass: {trimmed}")));
+                    }
+                }
+            });
+            // This worker is done: emit the running aggregate so the bar
+            // never stops on a tail the 2 s throttle skipped.
+            if let Some(p) = last {
+                let (done, total) = {
+                    let s = slots.lock().unwrap();
+                    s.iter()
+                        .fold((0u64, 0u64), |acc, (d, t)| (acc.0 + d, acc.1 + t))
+                };
+                let mut agg = p;
+                agg.frames_done = done;
+                agg.frames_total = total;
+                (send)(WorkerEvent::EncodeProgress(agg));
+            }
+        }));
+        pipes.push((vp, enc));
+    }
+
+    // Wait for every pipeline; once one failed, kill the rest instead of
+    // encoding frames that will never be merged.
+    let mut failed: Option<(usize, String)> = None;
+    for (i, (mut vp, mut enc)) in pipes.into_iter().enumerate() {
+        if failed.is_some() {
+            let _ = vp.kill();
+            let _ = enc.kill();
+        }
+        match enc.wait() {
+            Ok(s) if s.success() => {}
+            Ok(s) => {
+                if failed.is_none() {
+                    failed = Some((i, format!("fast-pass segment {i} encoder exited with {s}")));
+                }
+            }
+            Err(err) => {
+                if failed.is_none() {
+                    failed = Some((i, format!("waiting for fast-pass segment {i}: {err}")));
+                }
+            }
+        }
+        let _ = vp.kill();
+        let _ = vp.wait();
+    }
+    for t in reader_threads {
+        let _ = t.join();
+    }
+    ctx.pids.lock().unwrap().clear();
+    if ctx.cancel.load(Ordering::Relaxed) {
+        return Err(CANCELLED.to_string());
+    }
+    if let Some((i, msg)) = failed {
+        // The feed's last lines explain the encoder exit code (scoring
+        // lesson: the generic message alone misleads).
+        let tail = stderr_tail(err_bufs[i].lock().unwrap().as_slice());
+        return Err(if tail.is_empty() {
+            msg
+        } else {
+            format!("{msg}: {tail}")
+        });
+    }
+
+    // Merge the segment IVFs in frame order, then drop them.
+    let mut files: Vec<std::fs::File> = Vec::new();
+    for f in &seg_files {
+        files.push(std::fs::File::open(f).map_err(|e| format!("opening {}: {e}", f.display()))?);
+    }
+    let mut out = std::fs::File::create(fastpass)
+        .map_err(|e| format!("creating {}: {e}", fastpass.display()))?;
+    let total = match concat_ivf_segments(&mut files, &mut out) {
+        Ok(total) => total,
+        Err(err) => {
+            drop(files);
+            let _ = std::fs::remove_file(fastpass);
+            return Err(format!("fast pass segments are not usable: {err}"));
+        }
+    };
+    drop(files);
+    for f in &seg_files {
+        let _ = std::fs::remove_file(f);
+    }
+    (ctx.send)(WorkerEvent::EncodeLine(format!(
+        "fast pass: {total} frames merged from {} segments",
+        seg_files.len()
+    )));
+    Ok(())
 }
 
 /// Stage 2: score every `sample_step`-th frame through vspipe; the

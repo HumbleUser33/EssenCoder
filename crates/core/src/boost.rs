@@ -204,6 +204,53 @@ pub fn sample_chunks(samples: u64, jobs: usize) -> Vec<(u64, u64)> {
         .collect()
 }
 
+/// Cap on parallel fast-pass workers: throughput scaled near-linearly to
+/// 4 concurrent vspipe+encoder processes on the test box (RTX 4080 SUPER,
+/// 16 threads) before RAM and disk contention flatten it, and 4 already
+/// turns a ~46 s aged-state fast pass into ~15 s. Going higher buys little
+/// and risks VRAM. See `docs/fft3dneocl-diagnostic.md`.
+const MAX_FASTPASS_JOBS: usize = 4;
+
+/// Worker count for the Auto-Boost fast pass (each one runs
+/// `vspipe -s/-e | SvtAv1EncApp` on its own frame range, merged back into
+/// one IVF). Only the `.vpy` (filter) path parallelises: without filters
+/// the pass is a plain multi-threaded encode with no per-frame GPU stall.
+///
+/// `gpu_denoise` picks the sizing rule, matching the two fast-pass shapes
+/// measured 2026-12-08:
+/// - **GPU denoiser** (FFT3D): one process caps at ~30 fps because it
+///   serialises per-frame GPU submits and blocks on pageable copies, while
+///   separate OpenCL contexts overlap on the idle card (~4x at 4 workers) -
+///   so the limit is free VRAM, same 400 MiB/megapixel rule as scoring,
+///   never more than `MAX_FASTPASS_JOBS`. `vram_free_mib = None` (no DXGI)
+///   keeps the safe single worker.
+/// - **Filters only** (crop/resize, no GPU): vspipe is CPU-cheap and the
+///   encoder is the work; two workers already saturate the card-free CPU
+///   unless there are cores to spare, so cap at half the cores.
+///
+/// A very short pass is not split (worker start-up - OpenCL context plus
+/// first kernels ~1-2 s - would eat the whole gain).
+pub fn fastpass_jobs(
+    cores: usize,
+    gpu_denoise: bool,
+    vram_free_mib: Option<u64>,
+    denoise_pixels: u64,
+    nframes: u64,
+) -> usize {
+    if nframes < 600 {
+        return 1;
+    }
+    if !gpu_denoise {
+        return (cores / 2).clamp(1, MAX_FASTPASS_JOBS);
+    }
+    let Some(free) = vram_free_mib.filter(|f| *f >= 1536) else {
+        return 1;
+    };
+    let per_worker_mib = (denoise_pixels / 1_000_000).max(2) * 400;
+    let by_vram = (free.saturating_sub(512) / per_worker_mib) as usize;
+    by_vram.clamp(1, MAX_FASTPASS_JOBS)
+}
+
 /// Concatenates the `vspipe -j` outputs of the parallel scoring workers
 /// (in chunk order) into one document with the shape the single-process
 /// props.json has, so stage 3 is unaware of the chunking.
@@ -803,6 +850,22 @@ mod tests {
             both.gpu_denoise_scoring_jobs(16, Some(24_000), 1920 * 1080),
             1
         );
+    }
+
+    #[test]
+    fn fastpass_jobs_sizes_by_cores_or_vram() {
+        // Filters only (no GPU denoiser): half the cores, capped at 4.
+        assert_eq!(fastpass_jobs(16, false, None, 0, 2000), 4);
+        assert_eq!(fastpass_jobs(4, false, None, 0, 2000), 2);
+        assert_eq!(fastpass_jobs(2, false, None, 0, 2000), 1);
+        // GPU denoiser: sized by free VRAM (400 MiB/MP), capped at 4.
+        assert_eq!(fastpass_jobs(16, true, Some(11_776), 3840 * 1600, 2000), 4);
+        assert_eq!(fastpass_jobs(16, true, Some(6_000), 3840 * 1600, 2000), 2);
+        // Unknown or nearly-full VRAM keeps the safe single worker.
+        assert_eq!(fastpass_jobs(16, true, None, 3840 * 1600, 2000), 1);
+        assert_eq!(fastpass_jobs(16, true, Some(1_200), 3840 * 1600, 2000), 1);
+        // A short pass is never split (worker start-up eats the gain).
+        assert_eq!(fastpass_jobs(16, true, Some(11_776), 3840 * 1600, 100), 1);
     }
 
     #[test]

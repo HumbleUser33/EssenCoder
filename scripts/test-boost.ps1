@@ -262,6 +262,62 @@ if (Test-Path $fft3d) {
 }
 Log ""
 
+# ---------------------------------------------------------------------------
+# 8. Parallel fast pass: 800 frames through a resize-forced .vpy (no GPU
+#    denoiser) must split into segment workers, merge back into one IVF
+#    with every frame, in order, and clean the segment files up.
+# ---------------------------------------------------------------------------
+Log "## 8. parallel fast pass (segmented vspipe + IVF merge)"
+$longSrc = Join-Path $work 'long.y4m'
+& $ffmpeg -hide_banner -loglevel error -y `
+    -f lavfi -i "testsrc=size=320x240:rate=24:duration=33.4" -pix_fmt yuv420p $longSrc 2>&1 | ForEach-Object { Log "  ffmpeg: $_" }
+$longFrames = [int](& $ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of csv=p=0 $longSrc 2>&1 | Select-Object -First 1)
+Check ($longFrames -ge 750) 'long source generated' "frames=$longFrames"
+$outSeg = Join-Path $work 'segmented.webm'
+$jobSegFile = Join-Path $work 'segmented.job.json'
+# Same shape as New-BoostJob but on the long source with resize enabled -
+# a filter that forces the vspipe pipe (a crop alone stays encoder-native).
+$escOutSeg = $outSeg -replace '\\', '\\'
+$escSrcSeg = $longSrc -replace '\\', '\\'
+$segJobJson = @"
+{
+  "schema_version": 1,
+  "jobs": [
+    {
+      "id": 995,
+      "source": "$escSrcSeg",
+      "output": "$escOutSeg",
+      "settings": {
+        "speed": "Faster",
+        "container": "WebM",
+        "rate_control": "Crf",
+        "crf": 30.0,
+        "boost": { "enabled": true, "fast_speed": "Faster", "metric": "Xpsnr", "scoring_jobs": 0, "aggressive": false, "unshackle": false },
+        "filters": { "resize": { "enabled": true, "width": 256, "height": 192, "kernel": "Spline36", "keep_aspect": false } }
+      },
+      "state": { "state": "queued" }
+    }
+  ]
+}
+"@
+[IO.File]::WriteAllText($jobSegFile, $segJobJson, $utf8NoBom)
+cmd /c "`"$exe`" --headless `"$jobSegFile`"" 1> (Join-Path $work 'run7.out.txt') 2> (Join-Path $work 'run7.err.txt')
+$code7 = $LASTEXITCODE
+$encText7 = ((Get-Content (Join-Path $work 'run7.out.txt') -ErrorAction SilentlyContinue) -join "`n")
+Check ($code7 -eq 0 -and $encText7 -match 'FINAL ok=true') 'segmented job ok' "exit=$code7"
+Check ($encText7 -match 'fast pass: \d+ frames in \d+ segment workers') 'log reports the segment split'
+Check ($encText7 -match 'frames merged from \d+ segments') 'merge reported'
+$abtempSeg = Join-Path $work 'segmented.abtemp'
+$mergedIvf = Join-Path $abtempSeg 'fastpass.ivf'
+Check (Test-Path $mergedIvf) 'merged fastpass.ivf written'
+if (Test-Path $mergedIvf) {
+    $mergedFrames = [int](& $ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of csv=p=0 $mergedIvf 2>&1 | Select-Object -First 1)
+    Check ($mergedFrames -eq $longFrames) 'merged IVF holds every frame exactly once' "got=$mergedFrames expected=$longFrames"
+}
+Check (-not (Test-Path (Join-Path $abtempSeg 'fastpass-seg0.ivf'))) 'segment files cleaned up'
+Check ($encText7 -match '--zones [\d]+,[\d]+,') 'segmented run produced zones'
+Log ""
+
 if (-not $Keep -and (Test-Path $work)) { Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue }
 
 Log "## Result: $($script:failures) failure(s)"

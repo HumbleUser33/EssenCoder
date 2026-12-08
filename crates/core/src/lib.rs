@@ -8,6 +8,7 @@ pub mod dovi_guard;
 pub mod encode;
 pub mod fgtable;
 pub mod filters;
+pub mod ivf;
 pub mod job;
 pub mod lineio;
 pub mod manifest;
