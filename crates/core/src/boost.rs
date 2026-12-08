@@ -72,6 +72,19 @@ pub struct AutoBoostSettings {
     /// 0 = auto: one per core, capped at `MAX_SCORING_JOBS`. The GPU
     /// metric always runs a single process (the GPU is already parallel).
     pub scoring_jobs: u32,
+    /// Split the fast pass over several `vspipe -s/-e | SvtAv1EncApp`
+    /// segment processes (merged back into one IVF). Off by default:
+    /// every segment starts with its own keyframe, which adds a few zone
+    /// boundaries to the final encode (their neighbour CRFs are nearly
+    /// always identical, so the picture impact is nil - but it is a
+    /// difference). Pays off mainly with a GPU denoiser in the chain.
+    pub fastpass_parallel: bool,
+    /// Fast-pass workers: 0 = auto (sized by free VRAM with FFT3D, half
+    /// the cores otherwise, cap `MAX_FASTPASS_JOBS`). A manual count is
+    /// honoured up to `MAX_FASTPASS_JOBS_MANUAL` without checking it
+    /// against memory - with FFT3D each worker loads ~2 GiB of device
+    /// buffers at 4K, so an ambitious count can exhaust VRAM or RAM.
+    pub fastpass_workers: u32,
     /// Doubles the correction factor (stronger CRF swings).
     pub aggressive: bool,
     /// Allows CRF moves of +-10 instead of +-5.
@@ -86,6 +99,8 @@ impl Default for AutoBoostSettings {
             metric: BoostMetric::Xpsnr,
             sample_step: METRIC_SAMPLE_STEP as u32,
             scoring_jobs: 0,
+            fastpass_parallel: false,
+            fastpass_workers: 0,
             aggressive: false,
             unshackle: false,
         }
@@ -163,6 +178,51 @@ impl AutoBoostSettings {
         let by_vram = (free.saturating_sub(512) / per_worker_mib).max(1) as usize;
         wanted.min(by_vram)
     }
+
+    /// Effective number of fast-pass segment workers (see
+    /// [`AutoBoostSettings::fastpass_parallel`]). The 600-frame floor
+    /// applies to manual counts too: splitting a short pass only adds
+    /// keyframes, the worker start-up eats any gain.
+    pub fn fastpass_jobs_resolved(
+        self,
+        detected_cores: usize,
+        gpu_denoise: bool,
+        vram_free_mib: Option<u64>,
+        denoise_pixels: u64,
+        nframes: u64,
+    ) -> usize {
+        if !self.fastpass_parallel {
+            return 1;
+        }
+        match self.fastpass_workers {
+            0 => fastpass_jobs(
+                detected_cores,
+                gpu_denoise,
+                vram_free_mib,
+                denoise_pixels,
+                nframes,
+            ),
+            _ if nframes < 600 => 1,
+            n => (n as usize).clamp(1, MAX_FASTPASS_JOBS_MANUAL),
+        }
+    }
+
+    /// How many fast-pass workers the free VRAM could hold with a GPU
+    /// denoiser in the chain - for the UI's manual-count memory warning.
+    /// `None` = no GPU denoiser (nothing VRAM-bound to warn about) or
+    /// VRAM unknown.
+    pub fn fastpass_vram_fit(
+        gpu_denoise: bool,
+        vram_free_mib: Option<u64>,
+        denoise_pixels: u64,
+    ) -> Option<usize> {
+        if !gpu_denoise {
+            return None;
+        }
+        let free = vram_free_mib.filter(|f| *f >= 1536)?;
+        let per_worker_mib = (denoise_pixels / 1_000_000).max(2) * 400;
+        Some(((free.saturating_sub(512) / per_worker_mib) as usize).max(1))
+    }
 }
 
 /// VapourSynth budget for one scoring worker process (what the metrics
@@ -204,12 +264,19 @@ pub fn sample_chunks(samples: u64, jobs: usize) -> Vec<(u64, u64)> {
         .collect()
 }
 
-/// Cap on parallel fast-pass workers: throughput scaled near-linearly to
-/// 4 concurrent vspipe+encoder processes on the test box (RTX 4080 SUPER,
-/// 16 threads) before RAM and disk contention flatten it, and 4 already
-/// turns a ~46 s aged-state fast pass into ~15 s. Going higher buys little
-/// and risks VRAM. See `docs/fft3dneocl-diagnostic.md`.
-const MAX_FASTPASS_JOBS: usize = 4;
+/// Cap on automatic parallel fast-pass workers: throughput scaled
+/// near-linearly to 4 concurrent vspipe+encoder processes on the test
+/// box (RTX 4080 SUPER, 16 threads) before RAM and disk contention
+/// flatten it, and 4 already turns a ~46 s aged-state fast pass into
+/// ~15 s. Going higher buys little and risks VRAM.
+/// See `docs/fft3dneocl-diagnostic.md`.
+pub const MAX_FASTPASS_JOBS: usize = 4;
+
+/// Hard cap for a manually requested fast-pass worker count. The auto
+/// sizing stops at `MAX_FASTPASS_JOBS` (the only curve measured); above
+/// it the user chooses knowingly - the UI warns that memory may not
+/// cover it (each FFT3D worker loads ~2 GiB of device buffers at 4K).
+pub const MAX_FASTPASS_JOBS_MANUAL: usize = 8;
 
 /// Worker count for the Auto-Boost fast pass (each one runs
 /// `vspipe -s/-e | SvtAv1EncApp` on its own frame range, merged back into
@@ -866,6 +933,84 @@ mod tests {
         assert_eq!(fastpass_jobs(16, true, Some(1_200), 3840 * 1600, 2000), 1);
         // A short pass is never split (worker start-up eats the gain).
         assert_eq!(fastpass_jobs(16, true, Some(11_776), 3840 * 1600, 100), 1);
+    }
+
+    #[test]
+    fn fastpass_parallel_defaults_off() {
+        let auto = AutoBoostSettings::default();
+        assert!(!auto.fastpass_parallel);
+        assert_eq!(auto.fastpass_workers, 0);
+        // Old job files without the fields stay on the single fast pass.
+        let legacy: AutoBoostSettings = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.fastpass_parallel);
+        assert_eq!(legacy.fastpass_workers, 0);
+        // Off means off, whatever the machine could run.
+        assert_eq!(
+            auto.fastpass_jobs_resolved(16, true, Some(11_776), 3840 * 1600, 2000),
+            1
+        );
+        let on = AutoBoostSettings {
+            fastpass_parallel: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            on.fastpass_jobs_resolved(16, true, Some(11_776), 3840 * 1600, 2000),
+            4
+        );
+    }
+
+    #[test]
+    fn fastpass_manual_workers_honoured_and_bounded() {
+        let six = AutoBoostSettings {
+            fastpass_parallel: true,
+            fastpass_workers: 6,
+            ..Default::default()
+        };
+        // Manual beats the auto VRAM cap (6 instead of 4)...
+        assert_eq!(
+            six.fastpass_jobs_resolved(16, true, Some(11_776), 3840 * 1600, 2000),
+            6
+        );
+        // ...but never past the hard manual cap.
+        let many = AutoBoostSettings {
+            fastpass_parallel: true,
+            fastpass_workers: 99,
+            ..Default::default()
+        };
+        assert_eq!(
+            many.fastpass_jobs_resolved(16, true, Some(11_776), 3840 * 1600, 2000),
+            MAX_FASTPASS_JOBS_MANUAL
+        );
+        // The short-pass floor applies to manual counts too.
+        assert_eq!(
+            six.fastpass_jobs_resolved(16, true, Some(11_776), 3840 * 1600, 300),
+            1
+        );
+    }
+
+    #[test]
+    fn fastpass_vram_fit_for_the_ui_warning() {
+        // No GPU denoiser: nothing VRAM-bound to warn about.
+        assert_eq!(
+            AutoBoostSettings::fastpass_vram_fit(false, Some(4096), 0),
+            None
+        );
+        // Unknown VRAM: the UI must not invent a fit.
+        assert_eq!(
+            AutoBoostSettings::fastpass_vram_fit(true, None, 3840 * 1600),
+            None
+        );
+        // 4K (6.14 MP -> 2400 MiB/worker) on a 16 GB card: 6 workers fit
+        // the free VRAM - the fit is raw, the auto cap is a separate rule.
+        assert_eq!(
+            AutoBoostSettings::fastpass_vram_fit(true, Some(15_018), 3840 * 1600),
+            Some(6)
+        );
+        // A nearly-full card fits one.
+        assert_eq!(
+            AutoBoostSettings::fastpass_vram_fit(true, Some(2_000), 3840 * 1600),
+            Some(1)
+        );
     }
 
     #[test]

@@ -44,6 +44,32 @@ fn scoring_jobs_label(jobs: u32, cores: usize, gpu_metric: bool, gpu_denoise: bo
     }
 }
 
+/// Cached free-VRAM probe for the fast-pass memory hint (a DXGI call,
+/// not worth redoing every frame).
+fn cached_vram_free() -> Option<u64> {
+    static CACHE: std::sync::Mutex<Option<(std::time::Instant, Option<u64>)>> =
+        std::sync::Mutex::new(None);
+    let mut c = CACHE.lock().unwrap();
+    if let Some((at, v)) = *c {
+        if at.elapsed().as_secs_f64() < 5.0 {
+            return v;
+        }
+    }
+    let v = essencoder_runner::dedicated_gpu_free_mib();
+    *c = Some((std::time::Instant::now(), v));
+    v
+}
+
+/// Label for the fast-pass workers combo: "auto" shows the cap the
+/// sizing rule will use, not what is free right now (that is what the
+/// memory hint below checks).
+fn fastpass_jobs_label(jobs: u32) -> String {
+    match jobs {
+        0 => format!("auto (up to {})", essencoder_core::boost::MAX_FASTPASS_JOBS),
+        n => n.to_string(),
+    }
+}
+
 impl EssenCoderApp {
     pub(super) fn boost_tab(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical()
@@ -174,6 +200,86 @@ impl EssenCoderApp {
                                     }
                                 });
                             ui.end_row();
+
+                            ui.label("Fast pass").on_hover_text(
+                                "Split the analysis encode over several vspipe+encoder\n\
+                                 processes, each taking one slice of the movie, merged\n\
+                                 back into one file. It mainly pays off with the FFT3D\n\
+                                 denoiser on (one process leaves the graphics card\n\
+                                 mostly idle; several overlap - measured ~2x on the\n\
+                                 fast pass). Off by default on purpose: every slice\n\
+                                 starts with a keyframe, which adds a few zone\n\
+                                 boundaries to the final encode - the CRFs on both\n\
+                                 sides of such a boundary are nearly always\n\
+                                 identical, so the picture impact is nil, but it is\n\
+                                 a difference.",
+                            );
+                            ui.checkbox(
+                                &mut self.encode.settings.boost.fastpass_parallel,
+                                "parallel (segmented)",
+                            );
+                            ui.end_row();
+
+                            if self.encode.settings.boost.fastpass_parallel {
+                                ui.label("Fast pass workers").on_hover_text(
+                                    "How many analysis processes to run. Auto sizes by\n\
+                                     free VRAM with FFT3D on (each worker loads ~2 GB\n\
+                                     of device buffers at 4K) and by cores otherwise.\n\
+                                     A manual count is honoured even beyond what auto\n\
+                                     would pick - make sure the memory warning below\n\
+                                     stays quiet, or the run can crash with out of\n\
+                                     memory. Never splits a pass under 600 frames.",
+                                );
+                                egui::ComboBox::from_id_salt("boost_fastpass_jobs_combo")
+                                    .selected_text(fastpass_jobs_label(
+                                        self.encode.settings.boost.fastpass_workers,
+                                    ))
+                                    .show_ui(ui, |ui| {
+                                        for jobs in [0u32, 2, 3, 4, 6, 8] {
+                                            ui.selectable_value(
+                                                &mut self.encode.settings.boost.fastpass_workers,
+                                                jobs,
+                                                fastpass_jobs_label(jobs),
+                                            );
+                                        }
+                                    });
+                                ui.end_row();
+
+                                // A manual count skips the VRAM sizing rule:
+                                // warn when it does not fit the free VRAM.
+                                let wanted = self.encode.settings.boost.fastpass_workers;
+                                let gpu_denoise = self.encode.settings.filters.denoise.enabled;
+                                let (src_w, src_h) = self
+                                    .encode
+                                    .info
+                                    .as_ref()
+                                    .map(|i| (i.width, i.height))
+                                    .unwrap_or((0, 0));
+                                let (dw, dh) = self
+                                    .encode
+                                    .settings
+                                    .filters
+                                    .denoise_resolution(src_w, src_h);
+                                let per_worker_mib =
+                                    (dw as u64 * dh as u64 / 1_000_000).max(2) * 400;
+                                let fit = essencoder_core::boost::AutoBoostSettings::fastpass_vram_fit(
+                                    gpu_denoise,
+                                    gpu_denoise.then(cached_vram_free).flatten(),
+                                    dw as u64 * dh as u64,
+                                );
+                                if wanted > 0 && fit.is_some_and(|f| (wanted as usize) > f) {
+                                    ui.label(" ");
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(220, 80, 60),
+                                        format!(
+                                            "warning: {wanted} FFT3D workers (~{per_worker_mib} \
+                                             MiB VRAM each) exceed the free VRAM - a memory \
+                                             crash is possible"
+                                        ),
+                                    );
+                                    ui.end_row();
+                                }
+                            }
 
                             ui.label("Corrections");
                             ui.checkbox(&mut self.encode.settings.boost.aggressive, "aggressive")

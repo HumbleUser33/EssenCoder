@@ -14,9 +14,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use essencoder_core::boost::{
-    aggregate, fastpass_jobs, generate_zones, merge_props_json, parse_keyframe_pts,
-    parse_vspipe_progress, sample_chunks, samples_to_frames, scores_from_props_json,
-    scoring_worker_budget, zones_summary, BoostMetric, BoostState,
+    aggregate, generate_zones, merge_props_json, parse_keyframe_pts, parse_vspipe_progress,
+    sample_chunks, samples_to_frames, scores_from_props_json, scoring_worker_budget, zones_summary,
+    BoostMetric, BoostState,
 };
 use essencoder_core::encode::{build_encode_args, ColorMeta, EncodeSettings, HdrMeta, Zone};
 use essencoder_core::filters::render_boost_vpy;
@@ -133,11 +133,12 @@ fn vspipe_command(exe: &Path, vs_root: &Path) -> Command {
 
 /// Stage 1: encode the whole (filtered) source quickly to an IVF.
 ///
-/// With a `.vpy` chain the pass is split across `fastpass_jobs` segment
-/// workers: measured 2026-12-08, one process caps at ~30 fps once the GPU
-/// driver session has aged while four reach ~120 fps aggregate
-/// (`docs/fft3dneocl-diagnostic.md`). Filter-less jobs stay single -
-/// there is no per-frame GPU stall to hide there.
+/// With a `.vpy` chain and the opt-in `fastpass_parallel` setting the
+/// pass is split across segment workers: measured 2026-12-08, one
+/// process caps at ~30 fps once the GPU driver session has aged while
+/// four reach ~120 fps aggregate (`docs/fft3dneocl-diagnostic.md`).
+/// Filter-less jobs stay single - there is no per-frame GPU stall to
+/// hide there.
 fn run_fast_pass(ctx: &BoostContext, fastpass: &Path) -> Result<(), String> {
     let boost = ctx.settings.boost;
     let mut fast_settings = ctx.settings.clone();
@@ -152,6 +153,9 @@ fn run_fast_pass(ctx: &BoostContext, fastpass: &Path) -> Result<(), String> {
         return run_fast_pass_single(ctx, &fast_settings, None, fastpass);
     };
     let (exe, vs_root) = vapoursynth_paths().ok_or(FASTPASS_NO_VS_MSG)?;
+    if !boost.fastpass_parallel {
+        return run_fast_pass_single(ctx, &fast_settings, Some((&exe, &vs_root)), fastpass);
+    }
     // One `vspipe --info` first: it builds the shared LSMAS index before
     // the workers can race on its creation (the scoring lesson of
     // 4784463) and reports the filtered clip's exact frame count, which
@@ -170,7 +174,7 @@ fn run_fast_pass(ctx: &BoostContext, fastpass: &Path) -> Result<(), String> {
         .settings
         .filters
         .denoise_resolution(ctx.dims.0, ctx.dims.1);
-    let jobs = fastpass_jobs(
+    let jobs = boost.fastpass_jobs_resolved(
         cores,
         gpu_denoise,
         vram_free_mib,

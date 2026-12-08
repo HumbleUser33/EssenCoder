@@ -120,6 +120,9 @@ Check ((Test-Path $output) -and ((Get-Item $output).Length -gt 5000)) 'output wr
 Check ((Test-Path $abtemp) -and (Test-Path (Join-Path $abtemp 'fastpass.ivf'))) 'analysis folder kept for resume'
 # The encoder must have accepted more than one zone (two scenes).
 Check ($encText -match 'Parsed [2-9] zones|Parsed 1 zones') 'encoder parsed the zones'
+# The parallel fast pass is opt-in: with the option untouched the pass
+# must stay single-process.
+Check ($encText -notmatch 'segment workers') 'fast pass stays single when the option is off'
 Log ""
 
 # ---------------------------------------------------------------------------
@@ -292,7 +295,7 @@ $segJobJson = @"
         "container": "WebM",
         "rate_control": "Crf",
         "crf": 30.0,
-        "boost": { "enabled": true, "fast_speed": "Faster", "metric": "Xpsnr", "scoring_jobs": 0, "aggressive": false, "unshackle": false },
+        "boost": { "enabled": true, "fast_speed": "Faster", "metric": "Xpsnr", "scoring_jobs": 0, "fastpass_parallel": true, "fastpass_workers": 0, "aggressive": false, "unshackle": false },
         "filters": { "resize": { "enabled": true, "width": 256, "height": 192, "kernel": "Spline36", "keep_aspect": false } }
       },
       "state": { "state": "queued" }
@@ -316,6 +319,48 @@ if (Test-Path $mergedIvf) {
 }
 Check (-not (Test-Path (Join-Path $abtempSeg 'fastpass-seg0.ivf'))) 'segment files cleaned up'
 Check ($encText7 -match '--zones [\d]+,[\d]+,') 'segmented run produced zones'
+Log ""
+
+# ---------------------------------------------------------------------------
+# 9. Manual fast-pass worker count: a request for 3 must be honoured
+#    exactly (the "Fast pass workers" combo on the Auto-Boost page).
+# ---------------------------------------------------------------------------
+Log "## 9. manual fast-pass worker count"
+$outMan = Join-Path $work 'manual.webm'
+$jobManFile = Join-Path $work 'manual.job.json'
+$escOutMan = $outMan -replace '\\', '\\'
+$manJobJson = @"
+{
+  "schema_version": 1,
+  "jobs": [
+    {
+      "id": 996,
+      "source": "$escSrcSeg",
+      "output": "$escOutMan",
+      "settings": {
+        "speed": "Faster",
+        "container": "WebM",
+        "rate_control": "Crf",
+        "crf": 30.0,
+        "boost": { "enabled": true, "fast_speed": "Faster", "metric": "Xpsnr", "scoring_jobs": 0, "fastpass_parallel": true, "fastpass_workers": 3, "aggressive": false, "unshackle": false },
+        "filters": { "resize": { "enabled": true, "width": 256, "height": 192, "kernel": "Spline36", "keep_aspect": false } }
+      },
+      "state": { "state": "queued" }
+    }
+  ]
+}
+"@
+[IO.File]::WriteAllText($jobManFile, $manJobJson, $utf8NoBom)
+cmd /c "`"$exe`" --headless `"$jobManFile`"" 1> (Join-Path $work 'run8.out.txt') 2> (Join-Path $work 'run8.err.txt')
+$code8 = $LASTEXITCODE
+$encText8 = ((Get-Content (Join-Path $work 'run8.out.txt') -ErrorAction SilentlyContinue) -join "`n")
+Check ($code8 -eq 0 -and $encText8 -match 'FINAL ok=true') 'manual-count job ok' "exit=$code8"
+Check ($encText8 -match 'fast pass: \d+ frames in 3 segment workers') 'manual count honoured' "wanted 3"
+$mergedMan = Join-Path $work 'manual.abtemp\fastpass.ivf'
+if (Test-Path $mergedMan) {
+    $manFrames = [int](& $ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of csv=p=0 $mergedMan 2>&1 | Select-Object -First 1)
+    Check ($manFrames -eq $longFrames) 'manual-count merge complete' "got=$manFrames expected=$longFrames"
+}
 Log ""
 
 if (-not $Keep -and (Test-Path $work)) { Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue }
