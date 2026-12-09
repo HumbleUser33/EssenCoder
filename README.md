@@ -2,9 +2,10 @@
 
 A light, fast, **portable** Windows front end for [SVT-AV1-Essential](https://github.com/nekotrix/SVT-AV1-Essential),
 built in Rust with [egui](https://github.com/emilk/egui). Think "simplified
-StaxRip": it drives proven console tools (the encoder, FFmpeg, VapourSynth,
-mkv-free Matroska muxing) as child processes — nothing is rewritten — and
-wraps them in a simple, guided pipeline: pick a file, set a few pages, encode.
+StaxRip, only for SVT-AV1-Essential with its special features": it drives
+proven console tools (the encoder, FFmpeg, VapourSynth, mkv-free Matroska
+muxing) as child processes — nothing is rewritten — and wraps them in a
+simple, guided pipeline: pick a file, set a few pages, encode.
 
 Unzip anywhere (even a USB stick) and run. No installer, no registry, no admin.
 
