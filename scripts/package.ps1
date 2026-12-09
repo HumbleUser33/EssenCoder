@@ -95,6 +95,11 @@ Third-party licenses: NOTICE.md.
 $rc = @($ToolsDir, (Join-Path $appDir "tools"), "/E", "/XD", "__pycache__",
         "/R:1", "/W:1", "/NFL", "/NDL", "/NJH", "/NJS")
 $xf = @("*.pdb")
+# The vship release is a whole CLI package; the app only loads its
+# libvship.dll into the VapourSynth runtime, so the CLI and its ffms2
+# source filter (28 MB) never ship. Backups left next to a hand-swapped
+# DLL (*.v10bak) are dev clutter too.
+$xf += @("FFVship.exe", "ffms2.dll", "*.v10bak")
 if (-not $KeepPlay) { $xf += "ffplay.exe" }
 $rc += @("/XF") + $xf
 & robocopy @rc | Out-Null
