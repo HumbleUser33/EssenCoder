@@ -11,7 +11,9 @@
 # Also checks parallel scoring (4 vspipe workers, merged props), GPU scoring
 # (VShip SSIMULACRA2, when libvship.dll is installed) and that with a GPU
 # denoiser (FFT3D) the worker count honours the request under the free-VRAM
-# ceiling (auto would cap at the measured plateau of 2).
+# ceiling (auto would cap at the measured plateau of 2). The last section
+# covers the grain-table analysis running under the scoring (opt-in):
+# ordering, wall-clock gain, one-click cancel without orphans, resume.
 #
 # Needs VapourSynth + vs-zip installed (scripts\install-vapoursynth.ps1).
 # Report -> Test-samples\bench\boost-report.md ; exit code = failures.
@@ -361,6 +363,116 @@ $mergedMan = Join-Path $work 'manual.abtemp\fastpass.ivf'
 if (Test-Path $mergedMan) {
     $manFrames = [int](& $ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of csv=p=0 $mergedMan 2>&1 | Select-Object -First 1)
     Check ($manFrames -eq $longFrames) 'manual-count merge complete' "got=$manFrames expected=$longFrames"
+}
+Log ""
+
+# ---------------------------------------------------------------------------
+# 10. Grain table under the scoring (the Grain page opt-in): the Table-mode
+#     pre-analysis runs beside the scoring stage, cancel-safe, with resume
+#     falling back to sequential. Needs the real Riddick clip (synthetic
+#     frames make SvtFgEssential report "no grain" and no --fgs-table ever
+#     reaches the encoder) and the grain tools. A resize filter keeps the
+#     fast pass and the grain feed on vspipe - the shared LSMAS index case.
+# ---------------------------------------------------------------------------
+Log "## 10. grain table under the scoring (overlap)"
+$fgExe = Join-Path $root 'target\debug\tools\svt-av1-companion\SvtFgEssential.exe'
+$dvClip = Join-Path $root 'Test-samples\Riddick-ORIG.mkv'
+if (-not (Test-Path $fgExe) -or -not (Test-Path $dvClip)) {
+    Log "- [SKIP] SvtFgEssential or Test-samples\Riddick-ORIG.mkv missing"
+} else {
+    $grainSrc = Join-Path $work 'grain60.mp4'
+    cmd /c "`"$ffmpeg`" -hide_banner -loglevel error -y -ss 20 -t 60 -i `"$dvClip`" -vf scale=1280:720 -c:v libx264 -preset fast -crf 12 -pix_fmt yuv420p -an `"$grainSrc`" 2>&1" |
+        ForEach-Object { Log "  ffmpeg: $_" }
+    Check ((Test-Path $grainSrc)) 'grain source cut (60 s 720p)' $grainSrc
+    $escG = $grainSrc -replace '\\', '\\'
+    function New-OverlapJob([int]$id, [string]$outPath, [bool]$overlap) {
+        $ov = if ($overlap) { 'true' } else { 'false' }
+        $escO = $outPath -replace '\\', '\\'
+        @"
+{
+  "schema_version": 1,
+  "jobs": [
+    {
+      "id": $id,
+      "source": "$escG",
+      "output": "$escO",
+      "settings": {
+        "speed": "Faster",
+        "container": "WebM",
+        "rate_control": "Crf",
+        "crf": 30.0,
+        "boost": { "enabled": true, "fast_speed": "Faster", "metric": "Xpsnr", "scoring_jobs": 0, "aggressive": false, "unshackle": false },
+        "filters": { "resize": { "enabled": true, "width": 640, "height": 360, "kernel": "Spline36", "keep_aspect": false } },
+        "grain": { "mode": "Table", "table_diff": false, "overlap_scoring": $ov }
+      },
+      "state": { "state": "queued" }
+    }
+  ]
+}
+"@
+    }
+    # Sequential baseline (option off): the grain line can only appear
+    # after the zone stage.
+    $outSeq = Join-Path $work 'ovl-off.webm'
+    $jobSeqFile = Join-Path $work 'ovl-off.job.json'
+    [IO.File]::WriteAllText($jobSeqFile, (New-OverlapJob 997 $outSeq $false), $utf8NoBom)
+    $tOff = Measure-Command { cmd /c "`"$exe`" --headless `"$jobSeqFile`"" 1> (Join-Path $work 'ovl-off.out.txt') 2> (Join-Path $work 'ovl-off.err.txt') }
+    $codeS = $LASTEXITCODE
+    $encSeq = ((Get-Content (Join-Path $work 'ovl-off.out.txt') -ErrorAction SilentlyContinue) -join "`n")
+    Check ($codeS -eq 0 -and $encSeq -match 'FINAL ok=true') 'sequential job ok' "exit=$codeS"
+    Check ($encSeq -match '--fgs-table') 'sequential final pass got --fgs-table'
+    $iZoneS = $encSeq.IndexOf('Auto-Boost 3/4')
+    $iGrainS = $encSeq.IndexOf('grain table analysis: SvtFgEssential')
+    Check ($iZoneS -ge 0 -and $iGrainS -gt $iZoneS) 'sequential: the analysis starts after the zones'
+
+    # Overlap option on.
+    $outOvl = Join-Path $work 'ovl-on.webm'
+    $jobOvlFile = Join-Path $work 'ovl-on.job.json'
+    [IO.File]::WriteAllText($jobOvlFile, (New-OverlapJob 998 $outOvl $true), $utf8NoBom)
+    $tOn = Measure-Command { cmd /c "`"$exe`" --headless `"$jobOvlFile`"" 1> (Join-Path $work 'ovl-on.out.txt') 2> (Join-Path $work 'ovl-on.err.txt') }
+    $codeO = $LASTEXITCODE
+    $encOvl = ((Get-Content (Join-Path $work 'ovl-on.out.txt') -ErrorAction SilentlyContinue) -join "`n")
+    Check ($codeO -eq 0 -and $encOvl -match 'FINAL ok=true') 'overlap job ok' "exit=$codeO"
+    Check ($encOvl -match 'analysed under the Auto-Boost scoring') 'overlap logged'
+    Check ($encOvl -match 'LSMAS indexes prepared') 'LSMAS prime runs single-process before the grain thread'
+    Check ($encOvl -match '--fgs-table') 'overlap final pass got --fgs-table'
+    $iZoneO = $encOvl.IndexOf('Auto-Boost 3/4')
+    $iGrainO = $encOvl.IndexOf('grain table analysis: SvtFgEssential')
+    Check ($iGrainO -ge 0 -and $iGrainO -lt $iZoneO) 'overlap: the analysis starts before the zones'
+    Log ("  wall clock: sequential {0:N1} s vs overlapped {1:N1} s" -f $tOff.TotalSeconds, $tOn.TotalSeconds)
+    Check ($tOn.TotalSeconds -lt $tOff.TotalSeconds) 'overlap finished earlier'
+
+    # Cancel during the overlap window: the fast-pass duration read from
+    # the ON log + 1 s lands right where scoring and the grain feed run
+    # together. One click must end everything without orphans.
+    Check ($encOvl -match 'fast pass finished \(\d+ frames, ([0-9.]+) s') 'overlap log carries the fast-pass timing'
+    $mFf = [regex]::Match($encOvl, 'fast pass finished \(\d+ frames, ([0-9.]+) s')
+    if ($mFf.Success) {
+        $after = [int][math]::Ceiling([double]$mFf.Groups[1].Value) + 1
+        $outCan = Join-Path $work 'ovl-cancel.webm'
+        $jobCanFile = Join-Path $work 'ovl-cancel.job.json'
+        [IO.File]::WriteAllText($jobCanFile, (New-OverlapJob 999 $outCan $true), $utf8NoBom)
+        $tCan = Measure-Command { cmd /c "`"$exe`" --headless `"$jobCanFile`" --cancel-after $after" 1> (Join-Path $work 'ovl-cancel.out.txt') 2> (Join-Path $work 'ovl-cancel.err.txt') }
+        $codeC = $LASTEXITCODE
+        $encCan = ((Get-Content (Join-Path $work 'ovl-cancel.out.txt') -ErrorAction SilentlyContinue) -join "`n")
+        Check ($codeC -eq 3) 'cancel during the overlap: exit 3' "exit=$codeC cancel-after=$after"
+        Check ($encCan -match 'grain feed: vspipe') 'the cancel window caught the running analysis'
+        Check ($encCan -match 'FINAL ok=false cancelled=true') 'cancel reported as cancelled'
+        Check ($tCan.TotalSeconds -lt ($after + 60)) 'no hung join after the cancel' "wall=$([int]$tCan.TotalSeconds)s cancel-after=$after"
+        $strays = @(Get-Process -Name vspipe, SvtFgEssential -ErrorAction SilentlyContinue)
+        Check ($strays.Count -eq 0) 'no orphan vspipe/SvtFgEssential after the cancel' (($strays | ForEach-Object Name) -join ', ')
+    }
+
+    # Resume (all stages cached): the overlap window does not exist, so the
+    # analysis must fall back to sequential and still produce the table.
+    Remove-Item $outOvl -Force -ErrorAction SilentlyContinue
+    cmd /c "`"$exe`" --headless `"$jobOvlFile`"" 1> (Join-Path $work 'ovl-resume.out.txt') 2> (Join-Path $work 'ovl-resume.err.txt')
+    $codeR = $LASTEXITCODE
+    $encRes = ((Get-Content (Join-Path $work 'ovl-resume.out.txt') -ErrorAction SilentlyContinue) -join "`n")
+    Check ($codeR -eq 0 -and $encRes -match 'FINAL ok=true') 'resume job ok' "exit=$codeR"
+    Check ($encRes -notmatch 'Auto-Boost 2/4') 'resume skipped the scoring'
+    Check ($encRes -notmatch 'analysed under') 'resume fell back to the sequential analysis'
+    Check ($encRes -match '--fgs-table') 'resume regenerated the grain table'
 }
 Log ""
 
