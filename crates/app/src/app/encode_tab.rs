@@ -847,17 +847,15 @@ fn grain_table_pass(g: &mut GrainPass) -> Option<PathBuf> {
         // The counter is a live guess until the end: close the stage at
         // exactly 100% with the measured average speed.
         let secs = began.elapsed().as_secs_f64().max(0.05);
-        (g.send)(WorkerEvent::EncodeProgress(
-            essencoder_core::progress::EncodeProgress {
-                frames_done: feed_total,
-                frames_total: feed_total,
-                fps: feed_total as f64 / secs,
-                kbps: 0.0,
-                size_mb: 0.0,
-                is_analysis: true,
-                stage: essencoder_core::progress::ProgressStage::GrainTable,
-            },
-        ));
+        g.progress(essencoder_core::progress::EncodeProgress {
+            frames_done: feed_total,
+            frames_total: feed_total,
+            fps: feed_total as f64 / secs,
+            kbps: 0.0,
+            size_mb: 0.0,
+            is_analysis: true,
+            stage: essencoder_core::progress::ProgressStage::GrainTable,
+        });
     }
 
     // Drop the producer handle explicitly (its process ends with the pipe).
@@ -2080,10 +2078,6 @@ pub(crate) fn spawn_worker(
                 send: boost_send,
             };
             let boost_outcome = if overlap_grain {
-                send(WorkerEvent::EncodeLine(
-                    "grain table: analysed under the Auto-Boost scoring (own progress bar)"
-                        .to_string(),
-                ));
                 let mut joined: Option<(Option<PathBuf>, Vec<PathBuf>)> = None;
                 let outcome = std::thread::scope(|s| {
                     let mut handle: Option<
@@ -2094,6 +2088,14 @@ pub(crate) fn spawn_worker(
                     // owns its temp-file list (merged back after the join)
                     // and reports on the grain event lane at low priority.
                     let mut spawn_grain = || {
+                        // Logged only when the scoring entry really fires:
+                        // a resume with cached scores never spawns the
+                        // thread, and the log must not claim an overlap
+                        // that did not happen.
+                        send(WorkerEvent::EncodeLine(
+                            "grain table: analysed under the Auto-Boost scoring (own progress bar)"
+                                .to_string(),
+                        ));
                         handle = Some(s.spawn(|| {
                             let mut grain_temps: Vec<PathBuf> = Vec::new();
                             let ffmpeg = ffprobe
