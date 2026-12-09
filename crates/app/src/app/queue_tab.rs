@@ -144,6 +144,9 @@ impl EssenCoderApp {
         }
         for job in &self.queue.jobs {
             let selected = self.queue.selected == Some(job.id);
+            // Left edge + width of the main progress bar (Running state):
+            // the grain lane's bar gets its own line, aligned to this.
+            let mut bar_align: Option<(f32, f32)> = None;
             // One line per job: id, files, then the state on the same row.
             ui.horizontal(|ui| {
                 if ui
@@ -204,15 +207,12 @@ impl EssenCoderApp {
                         // exactly what is left: a wider bar (or the default
                         // one) spills over the separator below.
                         let bar_width = (ui.available_width() - 6.0).max(140.0);
-                        ui.add(
+                        let bar = ui.add(
                             egui::ProgressBar::new(frac)
                                 .desired_width(bar_width)
                                 .text(text),
                         );
-                        // Overlapped grain analysis: its bar right under.
-                        if let Some(gp) = self.encode.grain_progress {
-                            super::encode_tab::grain_progress_ui(ui, gp, Some(bar_width));
-                        }
+                        bar_align = Some((bar.rect.left(), bar_width));
                     }
                     JobState::Done { size_bytes, secs } => {
                         ui.colored_label(
@@ -236,6 +236,18 @@ impl EssenCoderApp {
                     }
                 }
             });
+            // Overlapped grain analysis: its bar on its own line, directly
+            // under the main bar and aligned with it. Inside the row's
+            // horizontal it would sit to the right, past the window edge.
+            if let (Some(gp), Some((left, width))) = (self.encode.grain_progress, bar_align) {
+                ui.horizontal(|ui| {
+                    let indent = (left - ui.cursor().min.x).max(0.0);
+                    if indent > 0.5 {
+                        ui.add_space(indent);
+                    }
+                    super::encode_tab::grain_progress_ui(ui, gp, Some(width));
+                });
+            }
             // Running job: the newest encoder line, so the startup phase is
             // not a black hole (its own line, never crowding the bar).
             if matches!(job.state, JobState::Running) {

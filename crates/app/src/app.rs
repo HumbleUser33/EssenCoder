@@ -591,6 +591,42 @@ mod tests {
             });
             out.textures_delta.clear();
         }
+        // Queue-row variant (the reported layout bug): with a running queue
+        // job, the grain bar must land under the main bar and aligned with
+        // it - never to its right, past the window edge.
+        app.encode.running = false;
+        app.queue.running_id = Some(1);
+        app.queue.jobs = vec![essencoder_core::job::Job {
+            id: 1,
+            source: std::path::PathBuf::from("C:\\v\\Sample.mkv"),
+            output: std::path::PathBuf::from("C:\\v\\Sample.av1.mkv"),
+            settings: essencoder_core::encode::EncodeSettings::default(),
+            state: essencoder_core::job::JobState::Running,
+        }];
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 700.0),
+            )),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            let ctx = ui.ctx().clone();
+            egui::CentralPanel::default().show(ui, |ui| {
+                app.page(ui, &ctx, Section::Encode);
+            });
+        });
+        out.textures_delta.clear();
+        for shape in out.shapes.iter() {
+            let vb = shape.shape.visual_bounding_rect();
+            if !vb.is_finite() {
+                continue; // Some shape kinds report no bounds (meshes).
+            }
+            assert!(
+                vb.max.x <= 901.0,
+                "shape past the right edge of the 900-px window: {vb:?}"
+            );
+        }
         // Queue-row variant (fixed width): same helper, sized bar.
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             encode_tab::grain_progress_ui(
