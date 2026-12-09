@@ -652,13 +652,17 @@ fn run_fast_pass_segments(
 /// frames (ceil(nframes/step)); 0 disables the props polling (fallback to
 /// the stderr lines only). `jobs` > 1 splits the sampled frame range over
 /// that many vspipe processes (`-s`/`-e`); their props files are merged
-/// into `props.json` in chunk order.
+/// into `props.json` in chunk order. `primed` says the LSMAS indexes were
+/// already built single-process by the caller (the overlap path primes
+/// before starting the grain thread) and `run_metrics_parallel` may skip
+/// its own `vspipe --info`.
 fn run_metrics(
     ctx: &BoostContext,
     vpy: &Path,
     props: &Path,
     expected_samples: u64,
     jobs: usize,
+    primed: bool,
 ) -> Result<(), String> {
     let exe_root = vapoursynth_paths().ok_or(METRICS_NO_VS_MSG)?;
     let (exe, vs_root) = exe_root;
@@ -668,7 +672,16 @@ fn run_metrics(
     }
     let chunks = sample_chunks(expected_samples, jobs);
     if chunks.len() > 1 {
-        return run_metrics_parallel(ctx, &exe, &vs_root, vpy, props, expected_samples, &chunks);
+        return run_metrics_parallel(
+            ctx,
+            &exe,
+            &vs_root,
+            vpy,
+            props,
+            expected_samples,
+            &chunks,
+            primed,
+        );
     }
     run_metrics_single(ctx, &exe, &vs_root, vpy, props, expected_samples)
 }
@@ -885,6 +898,7 @@ fn run_metrics_single(
 /// reading index entry", "lsmas: failed to get video track", exit 1).
 /// `prime_lsmas_indices` therefore runs first; the workers then only
 /// ever read a finished index.
+#[allow(clippy::too_many_arguments)] // one vspipe bundle + its stage data
 fn run_metrics_parallel(
     ctx: &BoostContext,
     exe: &Path,
@@ -893,9 +907,12 @@ fn run_metrics_parallel(
     props: &Path,
     expected_samples: u64,
     chunks: &[(u64, u64)],
+    primed: bool,
 ) -> Result<(), String> {
     let stage_start = Instant::now();
-    prime_lsmas_indices(ctx, exe, vs_root, vpy)?;
+    if !primed {
+        prime_lsmas_indices(ctx, exe, vs_root, vpy)?;
+    }
     let dir = props.parent().unwrap_or_else(|| Path::new("."));
     let chunk_files: Vec<PathBuf> = (0..chunks.len())
         .map(|i| dir.join(format!("props-{i}.json")))
@@ -1057,7 +1074,16 @@ fn run_metrics_parallel(
 
 /// Run the stages that are not complete yet and return the zones for the
 /// final pass. Errors carry `CANCELLED` when the user hit Cancel.
-pub fn run_stages(ctx: &BoostContext) -> Result<Vec<Zone>, String> {
+/// `on_scoring_start` (grain-under-scoring overlap) is called exactly once,
+/// right before the scoring stage, and only when this run actually enters
+/// it: the fast pass file exists and the LSMAS indexes were primed
+/// single-process first, so a thread started there can read the source
+/// without racing index creation. A resume with cached scores never calls
+/// it (there is no scoring to overlap).
+pub fn run_stages(
+    ctx: &BoostContext,
+    mut on_scoring_start: Option<&mut dyn FnMut()>,
+) -> Result<Vec<Zone>, String> {
     let boost = ctx.settings.boost;
     let dir = temp_dir_for(ctx.output);
     std::fs::create_dir_all(&dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
@@ -1140,6 +1166,20 @@ pub fn run_stages(ctx: &BoostContext) -> Result<Vec<Zone>, String> {
             budget,
         );
         std::fs::write(&vpy, &script).map_err(|e| format!("writing metrics.vpy: {e}"))?;
+        // Overlap hook: the grain thread reads the source through the same
+        // LSMAS `.lwi` the scoring script uses, and concurrent index
+        // *creation* corrupts it (roadmap item 8) - so build every index
+        // once, here, single-process, before the thread starts. With no
+        // VapourSynth there is no grain pipe either (FFMS2 reads the file
+        // directly), so the hook can fire as-is.
+        let mut primed = false;
+        if let Some(spawn) = on_scoring_start.as_mut() {
+            if let Some((exe, vs_root)) = vapoursynth_paths() {
+                prime_lsmas_indices(ctx, &exe, &vs_root, &vpy)?;
+                primed = true;
+            }
+            spawn();
+        }
         let step_words = match step {
             1 => "every frame".to_string(),
             2 => "every 2nd frame".to_string(),
@@ -1170,7 +1210,7 @@ pub fn run_stages(ctx: &BoostContext) -> Result<Vec<Zone>, String> {
         )));
         // One scored frame per step (vspipe -p counts these too).
         let expected_samples = state.nframes.div_ceil(step);
-        run_metrics(ctx, &vpy, &props, expected_samples, jobs)?;
+        run_metrics(ctx, &vpy, &props, expected_samples, jobs, primed)?;
         if std::fs::metadata(&props).map(|m| m.len()).unwrap_or(0) == 0 {
             return Err("the metrics pass produced no scores (empty props.json)".to_string());
         }

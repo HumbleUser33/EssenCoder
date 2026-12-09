@@ -120,8 +120,35 @@ impl StreamedChild {
         self.inner.id()
     }
 
+    /// See the free function: run this child below normal priority.
+    pub fn set_below_normal_priority(&self) {
+        set_below_normal_priority(&self.inner);
+    }
+
     pub fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
         self.inner.wait()
+    }
+}
+
+/// Lowers a running child to `BELOW_NORMAL_PRIORITY_CLASS` so a background
+/// helper (e.g. the overlapped grain-table analysis) never steals CPU from
+/// the stage it runs beside (the Auto-Boost scoring). Best effort: a failed
+/// SetPriorityClass simply leaves the child at normal priority.
+pub fn set_below_normal_priority(child: &std::process::Child) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::Threading::{SetPriorityClass, BELOW_NORMAL_PRIORITY_CLASS};
+        // SAFETY: the child is alive, so its raw handle is valid; the
+        // return value is ignored on purpose (best effort).
+        unsafe {
+            let _ = SetPriorityClass(HANDLE(child.as_raw_handle()), BELOW_NORMAL_PRIORITY_CLASS);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = child;
     }
 }
 

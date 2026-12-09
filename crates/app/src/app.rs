@@ -51,6 +51,9 @@ pub enum WorkerEvent {
     /// Exact command line of the final pass (for the "Command line" block).
     CommandLine(Vec<String>),
     EncodeProgress(EncodeProgress),
+    /// Progress of an overlapped grain-table pre-analysis: same payload on
+    /// its own lane so the UI can stack a second bar under the main one.
+    GrainProgress(EncodeProgress),
     /// Frame-count fallback for the progress bar (piped input).
     EncodeTotalHint(u64),
     EncodeDone(Box<EncodeDoneReport>),
@@ -398,6 +401,9 @@ impl EssenCoderApp {
                 WorkerEvent::EncodeProgress(progress) => {
                     self.encode.progress = Some(progress);
                 }
+                WorkerEvent::GrainProgress(progress) => {
+                    self.encode.grain_progress = Some(progress);
+                }
                 WorkerEvent::EncodeTotalHint(total) => {
                     self.encode.total_hint = Some(total);
                 }
@@ -540,6 +546,69 @@ mod tests {
 
     /// Same, with a source and every option turned on: the pages then show
     /// their full set of widgets (and the Video page all its detail cards).
+    /// The overlapped grain analysis draws a second bar under the main one:
+    /// the Encode page must lay out both lanes (counter and no-counter
+    /// variants) and the queue's fixed-width bar variant must too.
+    #[test]
+    fn encode_page_renders_both_progress_lanes() {
+        use essencoder_core::progress::{EncodeProgress, ProgressStage};
+        let mut app = EssenCoderApp::default();
+        app.encode.running = true;
+        app.encode.started_at = Some(std::time::Instant::now());
+        app.encode.progress = Some(EncodeProgress {
+            frames_done: 800,
+            frames_total: 1507,
+            fps: 41.2,
+            kbps: 0.0,
+            size_mb: 0.0,
+            is_analysis: true,
+            stage: ProgressStage::Scoring,
+        });
+        let ctx = egui::Context::default();
+        for grain in [
+            EncodeProgress {
+                frames_done: 610,
+                frames_total: 1507,
+                fps: 96.0,
+                is_analysis: true,
+                stage: ProgressStage::GrainTable,
+                ..Default::default()
+            },
+            EncodeProgress {
+                frames_done: 0,
+                frames_total: 0,
+                is_analysis: true,
+                stage: ProgressStage::GrainTable,
+                ..Default::default()
+            },
+        ] {
+            app.encode.grain_progress = Some(grain);
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let ctx = ui.ctx().clone();
+                egui::CentralPanel::default().show(ui, |ui| {
+                    app.page(ui, &ctx, Section::Encode);
+                });
+            });
+            out.textures_delta.clear();
+        }
+        // Queue-row variant (fixed width): same helper, sized bar.
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            encode_tab::grain_progress_ui(
+                ui,
+                EncodeProgress {
+                    frames_done: 610,
+                    frames_total: 1507,
+                    fps: 96.0,
+                    is_analysis: true,
+                    stage: ProgressStage::GrainTable,
+                    ..Default::default()
+                },
+                Some(300.0),
+            );
+        });
+        out.textures_delta.clear();
+    }
+
     #[test]
     fn every_page_renders_with_a_loaded_setup() {
         use essencoder_core::encode::{Container, GrainMode, RateControl, Zone};

@@ -102,6 +102,10 @@ pub(crate) struct EncodeRun {
     /// Cancel plumbing shared with the worker.
     pub cancel: Arc<AtomicBool>,
     pub pids: Arc<Mutex<Vec<u32>>>,
+    /// Pids of the grain pre-analysis children only: a stage must never
+    /// drain the other stage's slot (they can run concurrently), and
+    /// Cancel kills both lists.
+    pub grain_pids: Arc<Mutex<Vec<u32>>>,
 }
 
 /// Screen state for the Encode page.
@@ -118,6 +122,9 @@ pub struct EncodeState {
     pub test_length_sec: f64,
     pub running: bool,
     pub progress: Option<EncodeProgress>,
+    /// Live progress of an overlapped grain-table pre-analysis (its own
+    /// bar under the main one; `None` while sequential).
+    pub grain_progress: Option<EncodeProgress>,
     /// Frame count fallback for the progress bar when the encoder does not
     /// know the total (piped y4m input).
     pub total_hint: Option<u64>,
@@ -131,6 +138,9 @@ pub struct EncodeState {
     pub cancel: Arc<AtomicBool>,
     /// Pids of all running child processes (encoder + vspipe).
     pub pids: Arc<Mutex<Vec<u32>>>,
+    /// Grain pre-analysis pids (kept apart: the analysis can run while
+    /// the scoring children occupy `pids`; see `EncodeRun::grain_pids`).
+    pub grain_pids: Arc<Mutex<Vec<u32>>>,
     /// Output file already exists: Some(test) while the confirmation dialog
     /// is open.
     pub confirm_overwrite: Option<bool>,
@@ -402,8 +412,45 @@ struct GrainPass<'a> {
     encode_out: &'a Path,
     dyn_temps: &'a mut Vec<PathBuf>,
     cancel: &'a std::sync::atomic::AtomicBool,
+    /// Grain's own pid slot (never the pipeline/scoring one): the two
+    /// stages may run concurrently and each drains only its own list.
     pids: &'a std::sync::Mutex<Vec<u32>>,
+    /// Overlapped run: give the children below-normal priority so the
+    /// concurrent scoring keeps the CPU.
+    low_priority: bool,
+    /// Overlapped run: progress events go to `WorkerEvent::GrainProgress`
+    /// so they drive the second bar instead of the main one.
+    grain_lane: bool,
     send: &'a (dyn Fn(WorkerEvent) + Send + Sync),
+}
+
+/// Registers a freshly spawned child so Cancel can kill it, then re-reads
+/// the cancel flag. A click landing between the spawn and this push would
+/// otherwise have drained the list before the pid was in it, and the child
+/// would survive the cancel - so self-kill when the flag is already set
+/// (the cancel side stores the flag *before* draining, which makes the
+/// two orders cover each other with no gap). Returns true when the pid was
+/// killed here.
+fn register_pid(
+    pids: &std::sync::Mutex<Vec<u32>>,
+    cancel: &std::sync::atomic::AtomicBool,
+    pid: u32,
+    kill: &dyn Fn(u32) -> bool,
+) -> bool {
+    pids.lock().unwrap().push(pid);
+    cancel.load(std::sync::atomic::Ordering::Relaxed) && kill(pid)
+}
+
+impl GrainPass<'_> {
+    /// Sends one progress event on this pass' lane (grain bar or main bar).
+    fn progress(&self, p: essencoder_core::progress::EncodeProgress) {
+        let event = if self.grain_lane {
+            WorkerEvent::GrainProgress(p)
+        } else {
+            WorkerEvent::EncodeProgress(p)
+        };
+        (self.send)(event);
+    }
 }
 
 /// Runs the `SvtFgEssential` pre-analysis pass before the encode.
@@ -419,6 +466,7 @@ fn grain_table_pass(g: &mut GrainPass) -> Option<PathBuf> {
         return None;
     }
     let line = |m: String| (g.send)(WorkerEvent::EncodeLine(m));
+    let kill_pid_ok = |pid: u32| essencoder_runner::kill_pid(pid).is_ok();
     // The frames to analyse arrive as a y4m pipe whenever a producer exists:
     // the analysis must see exactly what gets encoded (crop and filters
     // included), and the pipe is also the only place a frame counter lives -
@@ -428,11 +476,9 @@ fn grain_table_pass(g: &mut GrainPass) -> Option<PathBuf> {
     let use_pipe = g.ffmpeg.is_some() || g.pipeline.is_some() || g.grain.table_diff;
     // The stage starts with what has no counter yet (scene-cut detection, the
     // Diff-mode raw copy); counting begins with the analysis itself.
-    (g.send)(WorkerEvent::EncodeProgress(
-        essencoder_core::progress::stage_start(
-            0,
-            essencoder_core::progress::ProgressStage::GrainTable,
-        ),
+    g.progress(essencoder_core::progress::stage_start(
+        0,
+        essencoder_core::progress::ProgressStage::GrainTable,
     ));
     let table = dyn_meta_temp_path(g.encode_out, "grain-temp.tbl");
     g.dyn_temps.push(table.clone());
@@ -597,11 +643,9 @@ fn grain_table_pass(g: &mut GrainPass) -> Option<PathBuf> {
     // `SvtFgEssential` prints nothing before its summary, vspipe prints
     // only with -p, and both stderr counters sit in block buffers.
     let feed_total = g.frame_count.unwrap_or(0);
-    (g.send)(WorkerEvent::EncodeProgress(
-        essencoder_core::progress::stage_start(
-            if use_pipe { feed_total } else { 0 },
-            essencoder_core::progress::ProgressStage::GrainTable,
-        ),
+    g.progress(essencoder_core::progress::stage_start(
+        if use_pipe { feed_total } else { 0 },
+        essencoder_core::progress::ProgressStage::GrainTable,
     ));
 
     // Producer of the stdin y4m stream. Diff mode: the grainy original
@@ -672,7 +716,14 @@ fn grain_table_pass(g: &mut GrainPass) -> Option<PathBuf> {
                 return None;
             }
         };
-        g.pids.lock().unwrap().push(prod.pid());
+        if g.low_priority {
+            prod.set_below_normal_priority();
+        }
+        if register_pid(g.pids, g.cancel, prod.pid(), &kill_pid_ok) {
+            let _ = prod.kill();
+            line("grain table: cancelled before the analysis could start".to_string());
+            return None;
+        }
         feed_stdout = prod.take_stdout();
         producer = Some(prod);
     }
@@ -705,7 +756,17 @@ fn grain_table_pass(g: &mut GrainPass) -> Option<PathBuf> {
             return None;
         }
     };
-    g.pids.lock().unwrap().push(child.pid());
+    if g.low_priority {
+        child.set_below_normal_priority();
+    }
+    if register_pid(g.pids, g.cancel, child.pid(), &kill_pid_ok) {
+        let _ = child.kill();
+        if let Some(mut p) = producer {
+            let _ = p.kill();
+        }
+        line("grain table: cancelled before the analysis could start".to_string());
+        return None;
+    }
     // stdout is not used by SvtFgEssential here - drain so it cannot block.
     let mut feed_stdout_unused = child.take_stdout();
 
@@ -714,6 +775,7 @@ fn grain_table_pass(g: &mut GrainPass) -> Option<PathBuf> {
     // stderr drained on another, and the analysis' stderr read here -
     // that is what its verdict is built from.
     let send = g.send;
+    let grain_lane = g.grain_lane;
     let began = std::time::Instant::now();
     let mut pumped = essencoder_core::y4m::Pumped::default();
     let mut feed_error: Option<String> = None;
@@ -725,17 +787,20 @@ fn grain_table_pass(g: &mut GrainPass) -> Option<PathBuf> {
                 let mut stdin = stdin;
                 essencoder_core::y4m::pump_frames(&mut out, &mut stdin, |n| {
                     let secs = began.elapsed().as_secs_f64().max(0.05);
-                    (send)(WorkerEvent::EncodeProgress(
-                        essencoder_core::progress::EncodeProgress {
-                            frames_done: n,
-                            frames_total: feed_total,
-                            fps: n as f64 / secs,
-                            kbps: 0.0,
-                            size_mb: 0.0,
-                            is_analysis: true,
-                            stage: essencoder_core::progress::ProgressStage::GrainTable,
-                        },
-                    ));
+                    let p = essencoder_core::progress::EncodeProgress {
+                        frames_done: n,
+                        frames_total: feed_total,
+                        fps: n as f64 / secs,
+                        kbps: 0.0,
+                        size_mb: 0.0,
+                        is_analysis: true,
+                        stage: essencoder_core::progress::ProgressStage::GrainTable,
+                    };
+                    (send)(if grain_lane {
+                        WorkerEvent::GrainProgress(p)
+                    } else {
+                        WorkerEvent::EncodeProgress(p)
+                    });
                 })
             })),
             _ => None,
@@ -993,6 +1058,26 @@ pub(super) fn fmt_secs(total: f64) -> String {
     } else {
         format!("{m}:{s:02}")
     }
+}
+
+/// The grain lane's bar: shown while an overlapped pre-analysis runs
+/// (and frozen where it stopped once it finished, until the job ends).
+/// Same wording as the main bar with a softer fill so the two lanes are
+/// easy to tell apart.
+pub(super) fn grain_progress_ui(ui: &mut egui::Ui, p: EncodeProgress, width: Option<f32>) {
+    let (total, done) = (p.frames_total, p.frames_done);
+    if total == 0 {
+        // No counter to build a bar from: plain text (like the main bar).
+        ui.label(progress_text(&p, total, done));
+        return;
+    }
+    let mut bar = egui::ProgressBar::new((done as f32 / total as f32).min(1.0))
+        .text(progress_text(&p, total, done))
+        .fill(egui::Color32::from_rgb(96, 140, 190));
+    if let Some(w) = width {
+        bar = bar.desired_width(w);
+    }
+    ui.add(bar);
 }
 
 /// One-line progress text shared by the Encode page and its queue. Analysis
@@ -1438,6 +1523,15 @@ impl EssenCoderApp {
     }
 
     fn progress_ui(&self, ui: &mut egui::Ui) {
+        self.main_progress_ui(ui);
+        // Second lane: the overlapped grain-table analysis (own event
+        // stream, `WorkerEvent::GrainProgress`), stacked under the main bar.
+        if let Some(gp) = self.encode.grain_progress {
+            grain_progress_ui(ui, gp, None);
+        }
+    }
+
+    fn main_progress_ui(&self, ui: &mut egui::Ui) {
         let total = self
             .encode
             .progress
@@ -1567,6 +1661,7 @@ impl EssenCoderApp {
 
         self.encode.running = true;
         self.encode.progress = None;
+        self.encode.grain_progress = None;
         self.encode.total_hint = None;
         self.encode.done_msg = None;
         self.encode.started_at = Some(Instant::now());
@@ -1633,6 +1728,7 @@ impl EssenCoderApp {
             job_id: None,
             cancel: self.encode.cancel.clone(),
             pids: self.encode.pids.clone(),
+            grain_pids: self.encode.grain_pids.clone(),
         };
         self.spawn_encode_worker(ctx, run);
     }
@@ -1674,6 +1770,7 @@ pub(crate) fn spawn_worker(
             job_id,
             cancel,
             pids: pid_slot,
+            grain_pids: grain_slot,
         } = run;
         let started = Instant::now();
         let log = Arc::new(JobLog::open(started));
@@ -1939,7 +2036,20 @@ pub(crate) fn spawn_worker(
         // Auto-Boost-Essential: run the analysis stages (fast pass,
         // metrics, zone maths) before the real encode, then hand the zones
         // to the normal path. CRF rate control only; test samples skip it.
-        if settings.boost.enabled && settings.rate_control == RateControl::Crf && sample.is_none() {
+        let boost_runs =
+            settings.boost.enabled && settings.rate_control == RateControl::Crf && sample.is_none();
+        // Grain under scoring (Grain page option): the Table-mode
+        // pre-analysis runs on a scoped thread beside the scoring stage.
+        // `run_stages` starts it right after the fast pass and the
+        // single-process LSMAS prime, so it never races index creation;
+        // a resume on cached scores falls back to the sequential pass.
+        let overlap_grain = boost_runs
+            && settings.grain.mode == GrainMode::Table
+            && svt_fg.is_some()
+            && settings.grain.overlap_scoring_active(true);
+        let mut grain_table: Option<PathBuf> = None;
+        let mut grain_ran_under_scoring = false;
+        if boost_runs {
             if let Some(fc) = frame_count {
                 send(WorkerEvent::EncodeTotalHint(fc));
             }
@@ -1969,7 +2079,83 @@ pub(crate) fn spawn_worker(
                 pids: &pid_slot,
                 send: boost_send,
             };
-            match super::boost_passes::run_stages(&ctx) {
+            let boost_outcome = if overlap_grain {
+                send(WorkerEvent::EncodeLine(
+                    "grain table: analysed under the Auto-Boost scoring (own progress bar)"
+                        .to_string(),
+                ));
+                let mut joined: Option<(Option<PathBuf>, Vec<PathBuf>)> = None;
+                let outcome = std::thread::scope(|s| {
+                    let mut handle: Option<
+                        std::thread::ScopedJoinHandle<'_, (Option<PathBuf>, Vec<PathBuf>)>,
+                    > = None;
+                    // Called by run_stages right after the LSMAS prime:
+                    // from there the grain pass may read the source. It
+                    // owns its temp-file list (merged back after the join)
+                    // and reports on the grain event lane at low priority.
+                    let mut spawn_grain = || {
+                        handle = Some(s.spawn(|| {
+                            let mut grain_temps: Vec<PathBuf> = Vec::new();
+                            let ffmpeg = ffprobe
+                                .as_ref()
+                                .map(|p| p.with_file_name("ffmpeg.exe"))
+                                .filter(|p| p.is_file());
+                            let table = grain_table_pass(&mut GrainPass {
+                                svt_fg: svt_fg
+                                    .as_ref()
+                                    .expect("the overlap option requires SvtFgEssential"),
+                                svt_scd: svt_scd.as_deref(),
+                                ffmpeg: ffmpeg.as_deref(),
+                                pipeline: pipeline
+                                    .as_ref()
+                                    .map(|(e, v)| (e.as_path(), v.as_path())),
+                                filters: &settings.filters,
+                                crop_vf: crop_arg.as_deref(),
+                                source: &source,
+                                grain: &settings.grain,
+                                frame_count,
+                                dims: dims.unwrap_or((0, 0)),
+                                encode_out: &encode_out,
+                                dyn_temps: &mut grain_temps,
+                                cancel: &cancel,
+                                pids: &grain_slot,
+                                low_priority: true,
+                                grain_lane: true,
+                                send: &send,
+                            });
+                            (table, grain_temps)
+                        }));
+                    };
+                    let outcome = super::boost_passes::run_stages(&ctx, Some(&mut spawn_grain));
+                    grain_ran_under_scoring = handle.is_some();
+                    if outcome.is_err() {
+                        // Scoring failed or was cancelled: cut the grain
+                        // children short, or the scope's join would wait
+                        // a full analysis out before propagating.
+                        for pid in std::mem::take(&mut *grain_slot.lock().unwrap()) {
+                            let _ = essencoder_runner::kill_pid(pid);
+                        }
+                    }
+                    if let Some(h) = handle.take() {
+                        match h.join() {
+                            Ok(pair) => joined = Some(pair),
+                            Err(_) => send(WorkerEvent::EncodeLine(
+                                "grain table: the overlapped analysis panicked - encoding without it"
+                                    .to_string(),
+                            )),
+                        }
+                    }
+                    outcome
+                });
+                if let Some((table, temps)) = joined {
+                    dyn_temps.extend(temps);
+                    grain_table = table;
+                }
+                outcome
+            } else {
+                super::boost_passes::run_stages(&ctx, None)
+            };
+            match boost_outcome {
                 Ok(zones) => {
                     log.line(&format!("auto-boost: applying {} zones", zones.len()));
                     settings.zones = zones;
@@ -2001,54 +2187,63 @@ pub(crate) fn spawn_worker(
         // Grain table pre-analysis (Table mode): SvtFgEssential writes an
         // AV1 grain table that the encoder embeds with `--fgs-table`. It
         // analyses every frame, so test encodes (with --skip) skip it, and
-        // any problem just drops the grain, never the encode.
-        let grain_table = if settings.grain.mode == GrainMode::Table && sample.is_none() {
-            match svt_fg.as_ref() {
-                Some(fg) => {
-                    let ffmpeg = ffprobe
-                        .as_ref()
-                        .map(|p| p.with_file_name("ffmpeg.exe"))
-                        .filter(|p| p.is_file());
-                    let dims_wh = dims.unwrap_or((0, 0));
-                    grain_table_pass(&mut GrainPass {
-                        svt_fg: fg,
-                        svt_scd: svt_scd.as_deref(),
-                        ffmpeg: ffmpeg.as_deref(),
-                        pipeline: pipeline.as_ref().map(|(e, v)| (e.as_path(), v.as_path())),
-                        filters: &settings.filters,
-                        crop_vf: crop_arg.as_deref(),
-                        source: &source,
-                        grain: &settings.grain,
-                        frame_count,
-                        dims: dims_wh,
-                        encode_out: &encode_out,
-                        dyn_temps: &mut dyn_temps,
-                        cancel: &cancel,
-                        pids: &pid_slot,
-                        send: &send,
-                    })
+        // any problem just drops the grain, never the encode. An analysis
+        // that already ran under the scoring above left its result in
+        // `grain_table`; everything else (option off, resume on cached
+        // scores, Difference strength) takes this sequential path.
+        if !grain_ran_under_scoring {
+            grain_table = if settings.grain.mode == GrainMode::Table && sample.is_none() {
+                match svt_fg.as_ref() {
+                    Some(fg) => {
+                        let ffmpeg = ffprobe
+                            .as_ref()
+                            .map(|p| p.with_file_name("ffmpeg.exe"))
+                            .filter(|p| p.is_file());
+                        let dims_wh = dims.unwrap_or((0, 0));
+                        grain_table_pass(&mut GrainPass {
+                            svt_fg: fg,
+                            svt_scd: svt_scd.as_deref(),
+                            ffmpeg: ffmpeg.as_deref(),
+                            pipeline: pipeline.as_ref().map(|(e, v)| (e.as_path(), v.as_path())),
+                            filters: &settings.filters,
+                            crop_vf: crop_arg.as_deref(),
+                            source: &source,
+                            grain: &settings.grain,
+                            frame_count,
+                            dims: dims_wh,
+                            encode_out: &encode_out,
+                            dyn_temps: &mut dyn_temps,
+                            cancel: &cancel,
+                            pids: &grain_slot,
+                            // Sequential: nothing to protect, normal lane.
+                            low_priority: false,
+                            grain_lane: false,
+                            send: &send,
+                        })
+                    }
+                    None => {
+                        send(WorkerEvent::EncodeLine(
+                            "grain table mode needs SvtFgEssential (install it on the Tools page): encoding without grain"
+                                .to_string(),
+                        ));
+                        None
+                    }
                 }
-                None => {
-                    send(WorkerEvent::EncodeLine(
-                        "grain table mode needs SvtFgEssential (install it on the Tools page): encoding without grain"
-                            .to_string(),
-                    ));
-                    None
-                }
-            }
-        } else if settings.grain.mode == GrainMode::Table {
-            send(WorkerEvent::EncodeLine(
-                "test encode: the grain table pre-analysis is skipped (it reads the whole source)"
-                    .to_string(),
-            ));
-            None
-        } else {
-            None
-        };
+            } else if settings.grain.mode == GrainMode::Table {
+                send(WorkerEvent::EncodeLine(
+                    "test encode: the grain table pre-analysis is skipped (it reads the whole source)"
+                        .to_string(),
+                ));
+                None
+            } else {
+                None
+            };
+        }
 
         // The grain stage is over: its children are reaped, so drop the
-        // slot instead of leaving stale pids for a later cancel to hit.
+        // slots instead of leaving stale pids for a later cancel to hit.
         pid_slot.lock().unwrap().clear();
+        grain_slot.lock().unwrap().clear();
         // One cancel click is enough, even during the grain pre-analysis:
         // the killed children made grain_table_pass report "failed -
         // encoding without it", which used to fall through and start the
@@ -2439,14 +2634,13 @@ impl EssenCoderApp {
             return;
         }
         self.encode.cancel.store(true, Ordering::Relaxed);
-        let pids = std::mem::take(&mut *self.encode.pids.lock().unwrap());
-        if pids.is_empty() {
-            return;
-        }
+        // Both slots: an overlapped grain analysis has its own children.
         let mut killed = 0;
-        for pid in pids {
-            if essencoder_runner::kill_pid(pid).is_ok() {
-                killed += 1;
+        for slot in [&self.encode.pids, &self.encode.grain_pids] {
+            for pid in std::mem::take(&mut *slot.lock().unwrap()) {
+                if essencoder_runner::kill_pid(pid).is_ok() {
+                    killed += 1;
+                }
             }
         }
         self.push_log(format!(
@@ -2482,6 +2676,7 @@ impl EssenCoderApp {
             log_path,
         } = report;
         self.encode.running = false;
+        self.encode.grain_progress = None;
         self.encode.last_log = Some(log_path);
         self.encode.done_msg = Some(if cancelled {
             ("Encode cancelled.".to_string(), false)
@@ -2514,6 +2709,31 @@ impl EssenCoderApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn register_pid_self_kills_when_cancel_arrives_at_registration() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let pids: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+        let cancel = AtomicBool::new(false);
+        let killed: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+        let kill = |pid: u32| {
+            killed.lock().unwrap().push(pid);
+            true
+        };
+        assert!(
+            !register_pid(&pids, &cancel, 10, &kill),
+            "no cancel pending: the child stays"
+        );
+        // The click landed between spawn and registration: the cancel
+        // side already drained, only the self-kill can catch this pid.
+        cancel.store(true, Ordering::Relaxed);
+        assert!(
+            register_pid(&pids, &cancel, 11, &kill),
+            "cancel raced in: the pass must kill its own child"
+        );
+        assert_eq!(*pids.lock().unwrap(), vec![10, 11]);
+        assert_eq!(*killed.lock().unwrap(), vec![11]);
+    }
 
     #[test]
     fn output_paths() {

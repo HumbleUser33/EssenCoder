@@ -56,17 +56,21 @@ pub(crate) fn run(jobs_path: &Path, cancel_after: Option<u64>) -> i32 {
     let (tx, rx) = crossbeam_channel::unbounded();
     let cancel = Arc::new(AtomicBool::new(false));
     let pids = Arc::new(Mutex::new(Vec::new()));
+    let grain_pids = Arc::new(Mutex::new(Vec::new()));
     if let Some(secs) = cancel_after {
-        // Cancel like the GUI does: raise the flag and kill the children.
+        // Cancel like the GUI does: raise the flag and kill the children
+        // (both slots: the overlapped grain analysis has its own children).
         let cancel_flag = cancel.clone();
         let pid_slot = pids.clone();
+        let grain_slot = grain_pids.clone();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_secs(secs));
             println!("cancel-after {secs}s elapsed: cancelling the encode");
             cancel_flag.store(true, std::sync::atomic::Ordering::Relaxed);
-            let pids: Vec<u32> = std::mem::take(&mut *pid_slot.lock().unwrap());
-            for pid in pids {
-                let _ = essencoder_runner::kill_pid(pid);
+            for slot in [&pid_slot, &grain_slot] {
+                for pid in std::mem::take(&mut *slot.lock().unwrap()) {
+                    let _ = essencoder_runner::kill_pid(pid);
+                }
             }
         });
     }
@@ -87,6 +91,7 @@ pub(crate) fn run(jobs_path: &Path, cancel_after: Option<u64>) -> i32 {
         job_id: Some(job.id),
         cancel,
         pids,
+        grain_pids,
     };
     // The repaint calls of the worker are harmless on a detached context
     // (nothing renders it); everything else runs exactly as in the GUI.

@@ -26,6 +26,8 @@ pub struct QueueState {
     /// Cancel plumbing shared with the encode worker (like the Encode page).
     pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub pids: std::sync::Arc<std::sync::Mutex<Vec<u32>>>,
+    /// Grain pre-analysis pids, kept apart from `pids` (see EncodeRun).
+    pub grain_pids: std::sync::Arc<std::sync::Mutex<Vec<u32>>>,
     /// Last jobs.json save failure, shown once in the queue.
     pub persist_error: Option<String>,
 }
@@ -40,6 +42,7 @@ impl Default for QueueState {
             auto: false,
             cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             pids: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            grain_pids: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             persist_error: None,
         }
     }
@@ -206,6 +209,10 @@ impl EssenCoderApp {
                                 .desired_width(bar_width)
                                 .text(text),
                         );
+                        // Overlapped grain analysis: its bar right under.
+                        if let Some(gp) = self.encode.grain_progress {
+                            super::encode_tab::grain_progress_ui(ui, gp, Some(bar_width));
+                        }
                     }
                     JobState::Done { size_bytes, secs } => {
                         ui.colored_label(
@@ -393,9 +400,11 @@ impl EssenCoderApp {
             self.queue.running_id = Some(id);
             self.queue.cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             self.queue.pids = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            self.queue.grain_pids = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             // The Encode page's live widgets (progress bar + log) display the
             // current encode, whoever started it.
             self.encode.progress = None;
+            self.encode.grain_progress = None;
             self.encode.total_hint = None;
             self.encode.started_at = Some(std::time::Instant::now());
             self.encode.encoder_log.clear();
@@ -432,6 +441,7 @@ impl EssenCoderApp {
                 job_id: Some(id),
                 cancel: self.queue.cancel.clone(),
                 pids: self.queue.pids.clone(),
+                grain_pids: self.queue.grain_pids.clone(),
             };
             self.spawn_encode_worker(ctx, run);
             return;
@@ -446,11 +456,13 @@ impl EssenCoderApp {
         };
         self.queue.auto = false;
         self.queue.cancel.store(true, Ordering::Relaxed);
-        let pids = std::mem::take(&mut *self.queue.pids.lock().unwrap());
+        // Both slots: an overlapped grain analysis has its own children.
         let mut killed = 0;
-        for pid in pids {
-            if essencoder_runner::kill_pid(pid).is_ok() {
-                killed += 1;
+        for slot in [&self.queue.pids, &self.queue.grain_pids] {
+            for pid in std::mem::take(&mut *slot.lock().unwrap()) {
+                if essencoder_runner::kill_pid(pid).is_ok() {
+                    killed += 1;
+                }
             }
         }
         self.push_log(format!(
