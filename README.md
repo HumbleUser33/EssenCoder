@@ -1,0 +1,71 @@
+# EssenCoder
+
+A light, fast, **portable** Windows front end for [SVT-AV1-Essential](https://github.com/nekotrix/SVT-AV1-Essential),
+built in Rust with [egui](https://github.com/emilk/egui). Think "simplified
+StaxRip": it drives proven console tools (the encoder, FFmpeg, VapourSynth,
+mkv-free Matroska muxing) as child processes — nothing is rewritten — and
+wraps them in a simple, guided pipeline: pick a file, set a few pages, encode.
+
+Unzip anywhere (even a USB stick) and run. No installer, no registry, no admin.
+
+## Download
+
+Grab the latest portable package on the [Releases page](../../releases/latest):
+unzip, run `EssenCoder.exe`, done. Requires 64-bit Windows 10/11 on an
+x86-64 CPU. Everything the app writes stays inside its own folder.
+
+## Features
+
+- **SVT-AV1-Essential**: quality/preset sliders plus the full option list,
+  generated from the installed encoder (`--full-help`), so it always matches
+  the version you run.
+- **Auto-Boost pipeline**: fast pass → per-frame SSIMULACRA2/XPSNR scoring
+  (multi-process, optional GPU metric) → per-scene CRF zones → final pass,
+  with resume and cancel at any point.
+- **Film grain**: the encoder's own tools (`--photon-noise`, `--film-grain`,
+  `--adaptive-film-grain`) and the Essential grain-table pre-analysis, with an
+  option to run it *under* the Auto-Boost scoring to save a few seconds.
+- **VapourSynth filters**: crop, resize and FFT3D GPU denoise through
+  generated `.vpy` scripts, with reusable filter profiles.
+- **HDR aware**: HDR10/HDR10+ flags, Dolby Vision RPU handling with an
+  active-area guard that re-computes (and verifies) the L5 metadata for any
+  crop — and drops the DV layer rather than ship wrong geometry.
+- **Job queue**: queue several files with frozen settings, persisted between
+  runs; MKV mux keeps source audio and subtitles.
+- **Profiles**: save a whole settings set as JSON, load it on any file.
+- **Built-in updater**: the Tools screen downloads and version-checks every
+  bundled tool from its official repository.
+
+## Building from source
+
+You need Rust stable (MSVC toolchain on Windows) — nothing else:
+
+```
+cargo build --release
+```
+
+The first run opens the Tools screen: click **Update all** and the app
+downloads the encoder, FFmpeg, VapourSynth and friends into its own `tools/`
+folder. Everything else (profiles, logs, queue) lives in `data/`.
+
+Packaging a portable release (release build + `tools/` + smoke test + zip and
+SHA-256) is one command:
+
+```
+powershell -ExecutionPolicy Bypass -File scripts\package.ps1
+```
+
+## Third-party tools and licenses
+
+EssenCoder itself is MIT-licensed (see [`LICENSE`](LICENSE)). The portable
+package bundles separate, unmodified console tools, each under its own
+license — [`NOTICE.md`](NOTICE.md) lists them all with sources. The Auto-Boost
+pipeline is a re-implementation of the documented
+[MIT-licensed algorithm](https://github.com/nekotrix/auto-boost-algorithm).
+
+## Acknowledgements
+
+- [nekotrix](https://github.com/nekotrix) for SVT-AV1-Essential, the
+  Auto-Boost algorithm and the grain-table tools, and for
+  [StaxRip](https://github.com/staxrip/staxrip) as the inspiration.
+- All upstream authors named in [`NOTICE.md`](NOTICE.md).
