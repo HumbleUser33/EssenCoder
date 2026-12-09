@@ -211,6 +211,29 @@ impl EssenCoderApp {
                                          scales it for the whole video.",
                                     );
                                     ui.end_row();
+                                    ui.label("Overlap scoring");
+                                    ui.checkbox(
+                                        &mut self.encode.settings.grain.overlap_scoring,
+                                        "run under the Auto-Boost scoring",
+                                    )
+                                    .on_hover_text(
+                                        "Runs the grain analysis at the same time as the\n\
+                                         Auto-Boost scoring instead of after it: the job\n\
+                                         ends earlier and the analysis gets its own\n\
+                                         progress bar under the scoring one. Needs\n\
+                                         Auto-Boost enabled; on a resume with cached\n\
+                                         scores the analysis stays sequential.",
+                                    );
+                                    if !self.encode.settings.boost.enabled {
+                                        ui.label(
+                                            egui::RichText::new(
+                                                "Auto-Boost is off: the analysis stays sequential.",
+                                            )
+                                            .weak()
+                                            .small(),
+                                        );
+                                    }
+                                    ui.end_row();
                                 }
                             }
                         }

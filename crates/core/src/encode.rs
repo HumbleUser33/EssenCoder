@@ -204,6 +204,10 @@ pub struct GrainSettings {
     /// Table mode: run `SvtScdEssential` first so the estimation resets
     /// on scene cuts (recommended, cheap: one fast pre-analysis pass).
     pub table_scene_cuts: bool,
+    /// Table (Auto) mode: run the pre-analysis concurrently with the
+    /// Auto-Boost scoring instead of after it, with its own progress bar
+    /// (opt-in; needs Auto-Boost on, otherwise it stays sequential).
+    pub overlap_scoring: bool,
 }
 
 impl Default for GrainSettings {
@@ -220,11 +224,21 @@ impl Default for GrainSettings {
             table_diff: false,
             table_reference: None,
             table_scene_cuts: true,
+            overlap_scoring: false,
         }
     }
 }
 
 impl GrainSettings {
+    /// True when the grain-table pre-analysis may overlap the Auto-Boost
+    /// scoring stage: the option is ticked, Auto-Boost is enabled, the mode
+    /// is Table and the strength is Auto (the Diff strength writes a
+    /// multi-gigabyte denoised copy and saturates the GPU - it always stays
+    /// sequential). Single source of truth: the UI must not re-derive it.
+    pub fn overlap_scoring_active(&self, boost_enabled: bool) -> bool {
+        self.overlap_scoring && boost_enabled && self.mode == GrainMode::Table && !self.table_diff
+    }
+
     /// Flags for the selected mode, per the verified `--full-help` text.
     pub fn build_args(&self) -> Vec<String> {
         let mut args = Vec::new();
@@ -838,6 +852,38 @@ mod tests {
             filters: Default::default(),
             boost: Default::default(),
         }
+    }
+
+    #[test]
+    fn grain_overlap_option_defaults_off_and_needs_context() {
+        assert!(!GrainSettings::default().overlap_scoring);
+        let mut t = GrainSettings {
+            mode: GrainMode::Table,
+            overlap_scoring: true,
+            ..Default::default()
+        };
+        assert!(t.overlap_scoring_active(true));
+        assert!(
+            !t.overlap_scoring_active(false),
+            "no Auto-Boost, nothing to overlap"
+        );
+        t.table_diff = true;
+        assert!(
+            !t.overlap_scoring_active(true),
+            "Diff strength stays sequential"
+        );
+        t.table_diff = false;
+        t.mode = GrainMode::Auto;
+        assert!(
+            !t.overlap_scoring_active(true),
+            "only the Table pre-analysis overlaps"
+        );
+        // Job/profile files written before the field load with it off.
+        assert!(
+            !serde_json::from_str::<GrainSettings>("{}")
+                .unwrap()
+                .overlap_scoring
+        );
     }
 
     #[test]
