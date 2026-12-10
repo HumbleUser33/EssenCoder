@@ -100,6 +100,31 @@ reduce the per-scene precision the algorithm exists to provide.
 - bounds-check the token value first and fail with a clear
   `SVT_ERROR("option value too long (N > %d characters)", COMMAND_LINE_MAX_SIZE - 1)`.
 
+## Possible workaround (front-end side, verified)
+
+The config-file path (`read_config_file` → `read_word`) builds each
+word with `realloc` and never touches the 2048 buffer, so a long zone
+list already survives when it is passed through `-c` instead of the
+command line:
+
+```
+# zones.cfg — internal option name, no dashes
+# (writing "--zones" there prints "Config File contains unknown token")
+Zones 0,109,30.5;110,219,32.25;...
+```
+
+```powershell
+SvtAv1EncApp.exe -i in.mkv -b out.ivf --rc 0 --crf 33 -c zones.cfg
+```
+
+Verified on the same v4.3.1-fast binary: a 1378-zone value (24 114
+characters) written to a config file prints `Parsed 1378 zones` and
+encodes normally (exit 0). Command-line options keep priority over the
+file, so a front end can pass everything else on the CLI and only the
+zone list through the file. This is a usable workaround today, not a
+replacement for the fix above — the CLI path should still not
+`__fastfail` on a long value.
+
 ## Environment
 
 - Encoder run exactly as shown above (Windows PowerShell 5.1).

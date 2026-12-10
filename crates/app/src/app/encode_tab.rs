@@ -14,8 +14,8 @@ use essencoder_runner::Cancel;
 use eframe::egui;
 use essencoder_core::crop::CropSettings;
 use essencoder_core::encode::{
-    build_encode_args, build_mux_args, custom_args_problem, fit_zones_arg, parse_custom_args,
-    Container, GrainMode, RateControl, SampleRange, ZONES_ARG_MAX_CHARS,
+    build_encode_args_with_zones_cfg, build_mux_args, custom_args_problem, fit_zones_arg,
+    parse_custom_args, Container, GrainMode, RateControl, SampleRange, ZONES_ARG_MAX_CHARS,
 };
 use essencoder_core::filters::{render_vpy, FilterOrder, FilterSettings};
 use essencoder_core::probe::VideoInfo;
@@ -1708,7 +1708,16 @@ impl EssenCoderApp {
                     .encoder_arg(i.width, i.height)
             })
         };
-        let mut preview = build_encode_args(
+        // Mirror the worker: a too-long zone list shows as the `-c`
+        // config file in the preview, not a merged `--zones` (the file
+        // is only written by the worker at run time).
+        let zones_cfg =
+            if essencoder_core::encode::zones_need_config_file(&self.encode.settings.zones) {
+                Some(dyn_meta_temp_path(&encoder_out, "essencoder-zones.cfg"))
+            } else {
+                None
+            };
+        let mut preview = build_encode_args_with_zones_cfg(
             &self.encode.settings,
             Path::new(&input),
             &encoder_out,
@@ -1719,6 +1728,7 @@ impl EssenCoderApp {
             // worker; it shows in its log, not here.
             None,
             crop.as_deref(),
+            zones_cfg.as_deref(),
         )
         .join(" ");
         if self.encode.settings.container == Container::Mkv {
@@ -2472,21 +2482,11 @@ pub(crate) fn spawn_worker(
             };
             match boost_outcome {
                 Ok(zones) => {
-                    // The encoder fastfails on any option value over
-                    // 2047 chars: merge the generated list down first,
-                    // visibly for the user (build_encode_args fits again
-                    // defensively, so zone-loaded queue jobs are safe too).
-                    let fitted = fit_zones_arg(&zones, ZONES_ARG_MAX_CHARS);
-                    if fitted.len() < zones.len() {
-                        log.line(&format!(
-                            "auto-boost: {} zones merged into {} (the encoder aborts above {} zones-argument characters)",
-                            zones.len(),
-                            fitted.len(),
-                            ZONES_ARG_MAX_CHARS
-                        ));
-                    }
-                    log.line(&format!("auto-boost: applying {} zones", fitted.len()));
-                    settings.zones = fitted;
+                    // Keep the full-resolution list: build_encode_args_with_zones_cfg
+                    // sends long ones through the encoder's `-c` config file
+                    // (the CLI value buffer is 2048 bytes, ZONES_ARG_MAX_CHARS).
+                    log.line(&format!("auto-boost: applying {} zones", zones.len()));
+                    settings.zones = zones;
                 }
                 Err(why) => {
                     clean_dyn_temps(&dyn_temps);
@@ -2592,7 +2592,44 @@ pub(crate) fn spawn_worker(
             return;
         }
 
-        let args = build_encode_args(
+        // Long zone lists cannot ride the command line (the encoder's
+        // option-value buffer is 2048 bytes and overrunning it
+        // fastfails the process, see ZONES_ARG_MAX_CHARS): hand them
+        // to the encoder through its `-c` config file, next to the
+        // other encode temporaries and cleaned up with them. If the
+        // write fails, fall back to merging so the command line stays
+        // safe.
+        let zones_cfg = if essencoder_core::encode::zones_need_config_file(&settings.zones) {
+            let path = dyn_meta_temp_path(&encode_out, "essencoder-zones.cfg");
+            let written = essencoder_core::encode::zones_config_text(&settings.zones).map_or_else(
+                || Err(std::io::Error::other("empty zone list")),
+                |text| std::fs::write(&path, text).map(|()| path),
+            );
+            match written {
+                Ok(p) => {
+                    log.line(&format!(
+                        "auto-boost: {} zones written to the encoder config file {}",
+                        settings.zones.len(),
+                        p.display()
+                    ));
+                    dyn_temps.push(p.clone());
+                    Some(p)
+                }
+                Err(err) => {
+                    let fitted = fit_zones_arg(&settings.zones, ZONES_ARG_MAX_CHARS);
+                    log.line(&format!(
+                        "zone config file could not be written ({err}) - {} zones merged into {} for the command line",
+                        settings.zones.len(),
+                        fitted.len()
+                    ));
+                    settings.zones = fitted;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let args = build_encode_args_with_zones_cfg(
             &settings,
             &encode_input,
             &encode_out,
@@ -2601,6 +2638,7 @@ pub(crate) fn spawn_worker(
             hdr.filter(|h| !h.is_empty()).as_ref(),
             (!dyn_hdr.is_empty()).then_some(&dyn_hdr),
             crop_arg.as_deref(),
+            zones_cfg.as_deref(),
         );
         // Splice `--fgs-table` into the argument list (build_encode_args
         // stays grain-path agnostic - the table is only known here).

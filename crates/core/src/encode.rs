@@ -725,6 +725,23 @@ pub fn fit_zones_arg(zones: &[Zone], max_len: usize) -> Vec<Zone> {
     out
 }
 
+/// True when the zone list is too long for the command line and must
+/// go through the encoder's `-c` config file instead (see
+/// [`ZONES_ARG_MAX_CHARS`] for why).
+pub fn zones_need_config_file(zones: &[Zone]) -> bool {
+    zones_to_arg(zones).is_some_and(|a| a.len() > ZONES_ARG_MAX_CHARS)
+}
+
+/// The `-c` config-file content carrying the zone list: the encoder's
+/// config reader allocates words dynamically (no 2048 cap) and feeds
+/// them to the same zone parser. The token is the internal name,
+/// without dashes - `--zones` is rejected as an unknown token (both
+/// verified against v4.3.1-fast). Command-line options keep priority
+/// over the file, so the caller must NOT also pass `--zones`.
+pub fn zones_config_text(zones: &[Zone]) -> Option<String> {
+    zones_to_arg(zones).map(|arg| format!("Zones {arg}\n"))
+}
+
 /// Builds the full SvtAv1EncApp argument vector (excluding argv[0]).
 ///
 /// `sample` is set for a test encode (`--skip`/`--frames`).
@@ -740,6 +757,14 @@ const BANNED_FLAGS: &[(&str, &str)] = &[
     ("--input", "the source is chosen on the Video page"),
     ("-b", "the output is chosen on the Encode page"),
     ("--output", "the output is chosen on the Encode page"),
+    (
+        "-c",
+        "the app uses the encoder config file for long zone lists",
+    ),
+    (
+        "--config",
+        "the app uses the encoder config file for long zone lists",
+    ),
     (
         "-o",
         "it dumps the raw reconstructed video next to the encode",
@@ -819,8 +844,9 @@ pub fn custom_args_filtered(text: &str) -> Vec<String> {
     out
 }
 
-// One flat list per optional flag keeps the builder dead simple to read
-// and test; a per-flag struct here would only add ceremony.
+/// Same as [`build_encode_args_with_zones_cfg`] with no zone config
+/// file: a zone list longer than [`ZONES_ARG_MAX_CHARS`] is merged
+/// down so the command line stays safe (see [`fit_zones_arg`]).
 #[allow(clippy::too_many_arguments)]
 pub fn build_encode_args(
     settings: &EncodeSettings,
@@ -831,6 +857,25 @@ pub fn build_encode_args(
     hdr: Option<&HdrMeta>,
     dyn_hdr: Option<&DynamicHdr>,
     crop: Option<&str>,
+) -> Vec<String> {
+    build_encode_args_with_zones_cfg(
+        settings, input, output, sample, color, hdr, dyn_hdr, crop, None,
+    )
+}
+
+// One flat list per optional flag keeps the builder dead simple to read
+// and test; a per-flag struct here would only add ceremony.
+#[allow(clippy::too_many_arguments)]
+pub fn build_encode_args_with_zones_cfg(
+    settings: &EncodeSettings,
+    input: &std::path::Path,
+    output: &std::path::Path,
+    sample: Option<SampleRange>,
+    color: Option<&ColorMeta>,
+    hdr: Option<&HdrMeta>,
+    dyn_hdr: Option<&DynamicHdr>,
+    crop: Option<&str>,
+    zones_cfg: Option<&std::path::Path>,
 ) -> Vec<String> {
     let mut args = vec![
         "-i".to_string(),
@@ -879,12 +924,27 @@ pub fn build_encode_args(
             args.extend(["--tbr".into(), settings.target_bitrate.to_string()]);
         }
     }
-    // Defensive fit: the encoder fastfails on any option value over
-    // 2047 chars (see ZONES_ARG_MAX_CHARS) - covers zone lists that
-    // arrived through old queue files, not just fresh Auto-Boost runs.
-    let zones = fit_zones_arg(&settings.zones, ZONES_ARG_MAX_CHARS);
-    if let Some(zones) = zones_to_arg(&zones) {
-        args.extend(["--zones".into(), zones]);
+    if let Some(zones) = zones_to_arg(&settings.zones) {
+        if zones.len() > ZONES_ARG_MAX_CHARS {
+            match zones_cfg {
+                // The encoder CLI copies option values into a 2048-byte
+                // buffer and fastfails on more: hand the long list over
+                // in the `-c` config file the caller wrote from
+                // zones_config_text (see zones_need_config_file).
+                Some(cfg) => args.extend(["-c".into(), cfg.display().to_string()]),
+                // No config-file channel: merge the list down so the
+                // command line stays safe (old queue files, previews).
+                None => {
+                    if let Some(z) =
+                        zones_to_arg(&fit_zones_arg(&settings.zones, ZONES_ARG_MAX_CHARS))
+                    {
+                        args.extend(["--zones".into(), z]);
+                    }
+                }
+            }
+        } else {
+            args.extend(["--zones".into(), zones]);
+        }
     }
     args.extend(settings.grain.build_args());
     if let Some(sample) = sample {
@@ -1555,6 +1615,63 @@ mod tests {
             "len {}",
             zone_arg.len()
         );
+    }
+
+    #[test]
+    fn long_zones_go_through_the_config_file() {
+        let mut s = settings();
+        s.zones = (0..500u64)
+            .map(|i| Zone {
+                start: i * 3,
+                end: i * 3 + 2,
+                quality: 30.0 + (i % 8) as f64 * 0.25,
+            })
+            .collect();
+        assert!(zones_need_config_file(&s.zones));
+        let args = build_encode_args_with_zones_cfg(
+            &s,
+            std::path::Path::new("in.mkv"),
+            std::path::Path::new("out.webm"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(std::path::Path::new("out.essencoder-zones.cfg")),
+        );
+        let joined = args.join(" ");
+        assert!(joined.contains("-c out.essencoder-zones.cfg"), "{joined}");
+        assert!(!joined.contains("--zones"), "{joined}");
+        // The file carries the config token ("Zones", no dashes - the
+        // encoder rejects "--zones" there) and the exact CLI value.
+        let text = zones_config_text(&s.zones).unwrap();
+        assert!(text.starts_with("Zones 0,2,30;"), "{}", &text[..20]);
+        assert!(text.ends_with('\n'));
+        assert_eq!(
+            text.trim_end().strip_prefix("Zones ").unwrap(),
+            zones_to_arg(&s.zones).unwrap()
+        );
+        // Short lists never take the file, even if a path is offered:
+        // no file was written in that case, so -c must not appear.
+        s.zones = vec![Zone {
+            start: 0,
+            end: 5,
+            quality: 30.0,
+        }];
+        assert!(!zones_need_config_file(&s.zones));
+        let args = build_encode_args_with_zones_cfg(
+            &s,
+            std::path::Path::new("in.mkv"),
+            std::path::Path::new("out.webm"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(std::path::Path::new("unused.cfg")),
+        );
+        assert!(args.join(" ").contains("--zones 0,5,30"));
+        assert!(zones_config_text(&[]).is_none());
     }
 
     #[test]
