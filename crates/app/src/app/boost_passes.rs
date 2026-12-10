@@ -228,11 +228,40 @@ fn index_prime(
     if quiet {
         cmd.arg("--");
     }
+    // Real progress while the .lwi builds: LSMAS prints one percent line
+    // per percent (`filters::lsmas_index_percent`). The source's frame
+    // count comes from ffprobe reading the container header (no decode);
+    // without it the bar shows the bare percent. ctx.send repaints.
+    let idx_total = ctx
+        .ffprobe
+        .and_then(|fp| probe_frame_count(fp, ctx.source).ok())
+        .filter(|n| *n > 0);
+    let idx_send = ctx.send.clone();
+    let idx_first = first_run;
+    let idx_start = std::time::Instant::now();
+    let on_index_line = move |line: String| {
+        if let Some(pct) = essencoder_core::filters::lsmas_index_percent(&line) {
+            let fps = match idx_total {
+                Some(total) => {
+                    let secs = idx_start.elapsed().as_secs_f64();
+                    if secs > 0.05 {
+                        (total * u64::from(pct) / 100) as f64 / secs
+                    } else {
+                        0.0
+                    }
+                }
+                None => 0.0,
+            };
+            (idx_send)(WorkerEvent::EncodeProgress(
+                essencoder_core::progress::indexing_progress(pct, idx_total, fps, idx_first),
+            ));
+        }
+    };
     let prep = super::encode_tab::Prep {
         cancel: ctx.cancel,
         pids: ctx.pids,
     };
-    match super::encode_tab::run_prep_tool(&mut cmd, &prep) {
+    match super::encode_tab::run_prep_tool_lines(&mut cmd, &prep, on_index_line) {
         Ok(Some(out)) => Ok(out),
         Ok(None) => Err(CANCELLED.to_string()),
         Err(err) => Err(format!(

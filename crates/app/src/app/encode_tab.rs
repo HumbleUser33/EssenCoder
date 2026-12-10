@@ -564,6 +564,27 @@ pub(super) fn run_prep_tool(
     })
 }
 
+/// [`run_prep_tool`] that also sees the tool's stderr **lines live**: used
+/// for the `vspipe --info` index prime, whose LSMAS progress lines drive a
+/// real bar (`filters::lsmas_index_percent`). The callback runs on the
+/// pipe-reader thread - it must only do cheap work (send an event).
+pub(super) fn run_prep_tool_lines(
+    cmd: &mut Command,
+    prep: &Prep,
+    on_line: impl FnMut(String) + Send + 'static,
+) -> std::io::Result<Option<std::process::Output>> {
+    essencoder_runner::run_capture_cancellable_lines(
+        cmd,
+        prep.cancel,
+        |pid| {
+            register_pid(prep.pids, prep.cancel, pid, &|p| {
+                essencoder_runner::kill_pid(p).is_ok()
+            })
+        },
+        on_line,
+    )
+}
+
 impl GrainPass<'_> {
     /// Sends one progress event on this pass' lane (grain bar or main bar).
     fn progress(&self, p: essencoder_core::progress::EncodeProgress) {
@@ -1203,8 +1224,10 @@ pub(super) fn grain_progress_ui(ui: &mut egui::Ui, p: EncodeProgress, width: Opt
     ui.add(bar);
 }
 
-/// Label of a preparation stage (a silent child process): what runs, and
-/// for how long - there are no frames to count there.
+/// Label of a preparation stage: what runs, and for how long. Indexing
+/// with its live counter (LSMAS percents) adds frames + measured fps, or
+/// a plain percent when the frame total is unknown; HDR extraction stays
+/// silent (its tool reports nothing on a pipe - see `ProgressStage`).
 pub(super) fn pre_stage_text(p: &EncodeProgress, elapsed_s: u64) -> String {
     let what = match p.stage {
         essencoder_core::progress::ProgressStage::HdrExtract => {
@@ -1217,28 +1240,55 @@ pub(super) fn pre_stage_text(p: &EncodeProgress, elapsed_s: u64) -> String {
         // Not reached: only the pre-stages render through here.
         _ => "preparing",
     };
+    if p.stage == essencoder_core::progress::ProgressStage::Indexing && p.frames_total > 0 {
+        if p.frames_total == 100 {
+            // Percent-only mode (no ffprobe frame count).
+            return format!("{what} - {}% - {elapsed_s} s", p.frames_done);
+        }
+        let fps_part = if p.fps > 0.0 {
+            format!(" @ {:.0} fps", p.fps)
+        } else {
+            String::new()
+        };
+        return format!(
+            "{what} - {}/{} frames{fps_part} - {elapsed_s} s",
+            p.frames_done, p.frames_total
+        );
+    }
     format!("{what} - {elapsed_s} s")
 }
 
-/// Draws the bar of a preparation stage. Those tools print nothing per
-/// frame, so rather than a frozen 0 % the bar sweeps and the label counts
-/// the seconds: a slow first index (minutes on a big file) then visibly
-/// works, and Cancel - which now reaches these children - is clearly aimed
-/// at something live.
+/// Draws the bar of a preparation stage. Indexing reports a real percent
+/// as soon as the `.lwi` build starts (see `filters::lsmas_index_percent`)
+/// and gets a determinate bar from that first line. What has no counter -
+/// HDR extraction, and indexing before its first line or on a warm re-
+/// check - gets the sweep so the bar never sits frozen: a slow first
+/// index (minutes on a big file) then visibly works, and Cancel - which
+/// now reaches these children - is clearly aimed at something live.
 pub(super) fn pre_stage_ui(
     ui: &mut egui::Ui,
     p: &EncodeProgress,
     elapsed_s: u64,
     width: Option<f32>,
 ) {
-    // A silent stage sends no events, so nothing else would repaint it:
-    // ask for the frame that keeps the sweep and the seconds moving.
+    // A sweep or a ticking seconds label needs its own repaint; a live
+    // percent repaints when its event lands, but the seconds keep moving
+    // between events, so ask either way.
     ui.ctx()
         .request_repaint_after(std::time::Duration::from_millis(90));
-    let frac = (ui.input(|i| i.time) as f32 % 1.5) / 1.5;
+    let live = p.frames_total > 0;
+    let frac = if live {
+        (p.frames_done as f32 / p.frames_total as f32).min(1.0)
+    } else {
+        (ui.input(|i| i.time) as f32 % 1.5) / 1.5
+    };
     let mut bar = egui::ProgressBar::new(frac)
         .text(pre_stage_text(p, elapsed_s))
-        .fill(egui::Color32::from_rgb(120, 150, 190));
+        .fill(if live {
+            egui::Color32::from_rgb(96, 140, 190)
+        } else {
+            egui::Color32::from_rgb(120, 150, 190)
+        });
     if let Some(w) = width {
         bar = bar.desired_width(w);
     }
@@ -2620,7 +2670,43 @@ pub(crate) fn spawn_worker(
             path_env.push(";");
             path_env.push(std::env::var_os("PATH").unwrap_or_default());
             info_cmd.env("PATH", path_env);
-            match run_prep_tool(&mut info_cmd, &prep) {
+            // Real progress while the .lwi is built: LSMAS prints one
+            // percent line per percent (`filters::lsmas_index_percent`).
+            // With the ffprobe frame count (read at file open) the bar
+            // also shows frames and a measured fps; without it, the bare
+            // percent. A warm index prints nothing and keeps the sweep.
+            let idx_total = video
+                .as_ref()
+                .and_then(|v| v.frame_count)
+                .filter(|n| *n > 0);
+            let idx_tx = tx.clone();
+            let idx_ctx = ctx.clone();
+            let idx_first = index_first_run;
+            let idx_start = std::time::Instant::now();
+            let on_index_line = move |line: String| {
+                if let Some(pct) = essencoder_core::filters::lsmas_index_percent(&line) {
+                    let fps = match idx_total {
+                        Some(total) => {
+                            let secs = idx_start.elapsed().as_secs_f64();
+                            if secs > 0.05 {
+                                (total * u64::from(pct) / 100) as f64 / secs
+                            } else {
+                                0.0
+                            }
+                        }
+                        None => 0.0,
+                    };
+                    idx_tx
+                        .send(WorkerEvent::EncodeProgress(
+                            essencoder_core::progress::indexing_progress(
+                                pct, idx_total, fps, idx_first,
+                            ),
+                        ))
+                        .ok();
+                    idx_ctx.request_repaint();
+                }
+            };
+            match run_prep_tool_lines(&mut info_cmd, &prep, on_index_line) {
                 Ok(None) => {
                     clean_dyn_temps(&dyn_temps);
                     fail_cancelled("the source indexing", &output);

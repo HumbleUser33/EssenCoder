@@ -357,6 +357,18 @@ pub fn lsmas_index_path(source: &std::path::Path) -> std::path::PathBuf {
     std::path::PathBuf::from(p)
 }
 
+/// Percent (0-100) from one LSMAS index-build progress line, None for
+/// anything else. Measured format (VapourSynth R82 + vapoursynth-lsmas,
+/// redirected stderr, segments separated by a bare `\r`):
+/// `Creating lwi index file 1%` ... `Creating lwi index file 100%` -
+/// one line per percent, so the indexing bar can be real while the
+/// `.lwi` is built (a warm index prints nothing: no line, no progress).
+pub fn lsmas_index_percent(line: &str) -> Option<u8> {
+    let rest = line.trim().strip_prefix("Creating lwi index file")?;
+    let num = rest.trim().strip_suffix('%')?.trim();
+    num.parse().ok().filter(|p: &u8| *p <= 100)
+}
+
 /// Formats floats the way the plugin manual writes them (1 -> 1.0), with
 /// slider last-bit noise trimmed: dragging to 0.3 stores
 /// 0.30000000000000004, which would land verbatim in the `.vpy` - we round
@@ -619,6 +631,25 @@ mod tests {
         // the bundled R82 (the first `vspipe --info` writes exactly this).
         let p = lsmas_index_path(std::path::Path::new(r"C:\video\Sample.mkv"));
         assert_eq!(p, std::path::Path::new(r"C:\video\Sample.mkv.lwi"));
+    }
+
+    #[test]
+    fn lsmas_index_percent_reads_the_measured_lines() {
+        // Captured verbatim from a redirected `vspipe --info` (R82): one
+        // line per percent, 1 %..100 %.
+        assert_eq!(lsmas_index_percent("Creating lwi index file 1%"), Some(1));
+        assert_eq!(lsmas_index_percent("Creating lwi index file 37%"), Some(37));
+        assert_eq!(
+            lsmas_index_percent("Creating lwi index file 100%"),
+            Some(100)
+        );
+        // Anything else is not a progress line (a warm index prints no
+        // such line at all, and errors must not fake a percent).
+        assert_eq!(lsmas_index_percent("Creating lwi index file"), None);
+        assert_eq!(lsmas_index_percent("Creating lwi index file 3.7%"), None);
+        assert_eq!(lsmas_index_percent("Creating lwi index file 101%"), None);
+        assert_eq!(lsmas_index_percent("vspipe: could not open input"), None);
+        assert_eq!(lsmas_index_percent(""), None);
     }
 
     #[test]

@@ -704,12 +704,14 @@ mod tests {
         out.textures_delta.clear();
     }
 
-    /// The preparation stages (HDR extraction, source indexing) have no
-    /// frames to count: the page must draw the animated lane (and the
-    /// queue row too) whatever the first-run flag says.
+    /// The preparation stages (HDR extraction, source indexing) must draw
+    /// their lane whatever the state: sweep while silent, a real 0-100 %
+    /// bar once LSMAS reports its first percent (Encode page and queue row).
     #[test]
     fn encode_page_renders_the_pre_stage_bars() {
-        use essencoder_core::progress::{stage_start, stage_start_first_run, ProgressStage};
+        use essencoder_core::progress::{
+            indexing_progress, stage_start, stage_start_first_run, ProgressStage,
+        };
         // The labels are the contract with the user: they say what runs.
         assert_eq!(
             encode_tab::pre_stage_text(&stage_start(0, ProgressStage::HdrExtract), 12),
@@ -723,13 +725,28 @@ mod tests {
             encode_tab::pre_stage_text(&stage_start(0, ProgressStage::Indexing), 1),
             "checking the source index - 1 s"
         );
-        // Main page: both preparation stages must draw.
+        // Live index build with the ffprobe frame count: frames + fps.
+        assert_eq!(
+            encode_tab::pre_stage_text(&indexing_progress(37, Some(1000), 456.7, true), 4),
+            "building the source index (first run only) - 370/1000 frames @ 457 fps - 4 s"
+        );
+        // Without the frame count: the plain percent LSMAS reported.
+        assert_eq!(
+            encode_tab::pre_stage_text(&indexing_progress(45, None, 0.0, false), 12),
+            "checking the source index - 45% - 12 s"
+        );
+        // Main page: every preparation lane state must draw.
         let mut app = EssenCoderApp::default();
         app.encode.running = true;
         app.encode.stage_started_at = Some(std::time::Instant::now());
         let ctx = egui::Context::default();
-        for stage in [ProgressStage::HdrExtract, ProgressStage::Indexing] {
-            app.encode.progress = Some(stage_start_first_run(0, stage));
+        for p in [
+            stage_start_first_run(0, ProgressStage::HdrExtract),
+            stage_start_first_run(0, ProgressStage::Indexing),
+            indexing_progress(45, Some(1000), 300.0, true),
+            indexing_progress(8, None, 0.0, false),
+        ] {
+            app.encode.progress = Some(p);
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                 let ctx = ui.ctx().clone();
                 egui::CentralPanel::default().show(ui, |ui| {
@@ -740,6 +757,7 @@ mod tests {
         }
         // Queue row: the same lane inside the job list.
         app.encode.running = false;
+        app.encode.progress = Some(indexing_progress(45, Some(1000), 300.0, true));
         app.queue.running_id = Some(1);
         app.queue.jobs = vec![essencoder_core::job::Job {
             id: 1,

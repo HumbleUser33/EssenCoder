@@ -171,13 +171,14 @@ impl EssenCoderApp {
                     JobState::Running => {
                         // Live progress of the worker (shared with
                         // the Encode page: only one encode runs).
-                        // A silent preparation stage (HDR extraction,
-                        // source indexing) animates instead of counting.
-                        let pre_stage = self
+                        // A preparation stage without a live counter
+                        // (HDR extraction, indexing before its first
+                        // LSMAS percent) animates instead of counting.
+                        let (pre_stage, live) = self
                             .encode
                             .progress
-                            .map(|p| p.stage.is_pre_stage())
-                            .unwrap_or(false);
+                            .map(|p| (p.stage.is_pre_stage(), p.frames_total > 0))
+                            .unwrap_or((false, false));
                         if pre_stage {
                             ui.ctx()
                                 .request_repaint_after(std::time::Duration::from_millis(90));
@@ -190,7 +191,7 @@ impl EssenCoderApp {
                             .or(self.encode.total_hint)
                             .unwrap_or(0);
                         let done = self.encode.progress.map(|p| p.frames_done).unwrap_or(0);
-                        let frac = if pre_stage {
+                        let frac = if pre_stage && !live {
                             (ui.input(|i| i.time) as f32 % 1.5) / 1.5
                         } else if total > 0 {
                             (done as f32 / total as f32).min(1.0)

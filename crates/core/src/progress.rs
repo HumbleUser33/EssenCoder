@@ -30,17 +30,24 @@ pub enum ProgressStage {
     /// there is nothing a progress bar could show.
     GrainTable,
     /// Dynamic HDR metadata extraction (`dovi_tool` / `hdr10plus_tool`).
-    /// One silent child process: no counters, an animated bar.
+    /// One silent child process: their progress bars hide themselves when
+    /// stderr is a pipe (indicatif, verified with dovi_tool 2.3.4: nothing
+    /// at all reaches the pipe, and upstream offers no flag to force it),
+    /// so this stage has no counters - an animated bar.
     HdrExtract,
     /// Source indexing: the `vspipe --info` that builds the shared LSMAS
     /// `.lwi` before the first real pass (fast on a warm index, slow on
-    /// the first run - see `EncodeProgress::first_run`).
+    /// the first run - see `EncodeProgress::first_run`). LSMAS *does*
+    /// report a real percent on a pipe (`filters::lsmas_index_percent`),
+    /// so a building index drives a determinate bar.
     Indexing,
 }
 
 impl ProgressStage {
-    /// The preparation stages: one silent child process, so the bar has
-    /// nothing to count and sweeps while the elapsed time ticks.
+    /// The preparation stages: children that start before any counted
+    /// work. Indexing reports a live percent while it builds (see
+    /// `indexing_progress`); HDR extraction stays silent (its tool hides
+    /// its progress on a pipe) - the UI sweeps those without a counter.
     pub fn is_pre_stage(self) -> bool {
         matches!(self, Self::HdrExtract | Self::Indexing)
     }
@@ -93,6 +100,32 @@ pub fn stage_start_first_run(frames_total: u64, stage: ProgressStage) -> EncodeP
     EncodeProgress {
         first_run: true,
         ..stage_start(frames_total, stage)
+    }
+}
+
+/// One live update of a building LSMAS index: the percent its stderr line
+/// just reported (see `filters::lsmas_index_percent`). With the source's
+/// frame count the bar carries real frames and the caller's measured fps;
+/// without it the pair carries the percent itself (`frames_total = 100`),
+/// which the UI renders as a plain "37%".
+pub fn indexing_progress(
+    percent: u8,
+    frame_total: Option<u64>,
+    fps: f64,
+    first_run: bool,
+) -> EncodeProgress {
+    let (frames_done, frames_total) = match frame_total {
+        Some(total) if total > 0 => (total * u64::from(percent) / 100, total),
+        _ => (u64::from(percent), 100),
+    };
+    EncodeProgress {
+        frames_done,
+        frames_total,
+        fps,
+        is_analysis: true,
+        stage: ProgressStage::Indexing,
+        first_run,
+        ..Default::default()
     }
 }
 
@@ -232,6 +265,24 @@ mod tests {
         let legacy: EncodeProgress = serde_json::from_str(r#"{"frames_done": 3, "frames_total": 9, "fps": 1.0, "kbps": 0.0, "size_mb": 0.0, "is_analysis": true, "stage": "Indexing"}"#).unwrap();
         assert_eq!(legacy.stage, ProgressStage::Indexing);
         assert!(!legacy.first_run);
+    }
+
+    #[test]
+    fn indexing_progress_maps_the_lsmas_percent() {
+        // With the source's frame count: real frames, caller's fps.
+        let p = indexing_progress(37, Some(1000), 456.7, true);
+        assert_eq!((p.frames_done, p.frames_total), (370, 1000));
+        assert_eq!(p.fps, 456.7);
+        assert!(p.is_analysis && p.first_run && p.stage.is_pre_stage());
+        // Without it: the percent itself, rendered as a plain percentage.
+        let p = indexing_progress(45, None, 0.0, false);
+        assert_eq!((p.frames_done, p.frames_total), (45, 100));
+        // A zero probe count must not divide into a zero bar.
+        let p = indexing_progress(80, Some(0), 0.0, false);
+        assert_eq!((p.frames_done, p.frames_total), (80, 100));
+        // 100 % lands exactly on the full bar.
+        let p = indexing_progress(100, Some(1234), 900.0, true);
+        assert_eq!((p.frames_done, p.frames_total), (1234, 1234));
     }
 
     #[test]

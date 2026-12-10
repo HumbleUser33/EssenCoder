@@ -142,6 +142,21 @@ pub fn run_capture_cancellable(
     cancel: &Cancel,
     on_spawn: impl FnOnce(u32) -> bool,
 ) -> io::Result<Option<Output>> {
+    run_capture_cancellable_lines(cmd, cancel, on_spawn, |_| {})
+}
+
+/// [`run_capture_cancellable`] plus **live stderr lines**: every CR- or
+/// LF-terminated line the child prints on stderr goes to `on_stderr_line`
+/// as it arrives (progress tools rewrite their status with a bare `\r`,
+/// which `BufRead::lines()` would never cut). stdout is still captured
+/// whole, and `Output.stderr` keeps every byte: the live reader never
+/// loses the final error text.
+pub fn run_capture_cancellable_lines(
+    cmd: &mut Command,
+    cancel: &Cancel,
+    on_spawn: impl FnOnce(u32) -> bool,
+    on_stderr_line: impl FnMut(String) + Send + 'static,
+) -> io::Result<Option<Output>> {
     configure(cmd);
     let mut child = cmd
         .stdin(std::process::Stdio::null())
@@ -161,10 +176,7 @@ pub fn run_capture_cancellable(
         let mut buf = Vec::new();
         std::io::Read::read_to_end(&mut out_pipe, &mut buf).map(|_| buf)
     });
-    let err_thread = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        std::io::Read::read_to_end(&mut err_pipe, &mut buf).map(|_| buf)
-    });
+    let err_thread = std::thread::spawn(move || stream_err(&mut err_pipe, on_stderr_line));
     if on_spawn(child.id()) {
         // The caller killed it at registration. Reap the child; the pipe
         // reader threads are detached on purpose (see `wait_cancellable`:
@@ -175,6 +187,40 @@ pub fn run_capture_cancellable(
         return Ok(None);
     }
     wait_cancellable(&mut child, cancel, out_thread, err_thread)
+}
+
+/// Read `pipe` to EOF: every byte lands in the returned buffer (the final
+/// `Output.stderr`) and every CR/LF-terminated line also goes to `on_line`
+/// live. Same split rule as `essencoder_core::lineio`, copied here because
+/// the runner must not depend on the core crate.
+fn stream_err(
+    mut pipe: impl std::io::Read,
+    mut on_line: impl FnMut(String),
+) -> io::Result<Vec<u8>> {
+    let mut raw = Vec::new();
+    let mut pending: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = std::io::Read::read(&mut pipe, &mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        raw.extend_from_slice(&chunk[..n]);
+        for &b in &chunk[..n] {
+            if b == b'\n' || b == b'\r' {
+                if !pending.is_empty() {
+                    let line = std::mem::take(&mut pending);
+                    on_line(String::from_utf8_lossy(&line).into_owned());
+                }
+            } else {
+                pending.push(b);
+            }
+        }
+    }
+    if !pending.is_empty() {
+        on_line(String::from_utf8_lossy(&pending).into_owned());
+    }
+    Ok(raw)
 }
 
 /// Waits for `child` (reading both pipes to EOF) until it exits or the
@@ -631,6 +677,55 @@ mod tests {
         assert!(out.status.success());
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(text.contains("runner-test"), "got: {text:?}");
+    }
+
+    #[test]
+    fn stream_err_splits_cr_lf_and_keeps_every_byte() {
+        let data =
+            b"Creating lwi index file 1%\rCreating lwi index file 2%\r\ntail without newline";
+        let mut lines = Vec::new();
+        let raw = stream_err(&data[..], |l| lines.push(l)).unwrap();
+        assert_eq!(
+            lines,
+            [
+                "Creating lwi index file 1%",
+                "Creating lwi index file 2%",
+                "tail without newline"
+            ]
+        );
+        // The final Output.stderr must be untouched by the splitting.
+        assert_eq!(raw, data);
+    }
+
+    #[test]
+    fn lines_stream_from_a_real_child_stderr() {
+        // The whole streaming path on a real OS child: the callback runs
+        // before the child exits, and the captured stderr is complete.
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let mut cmd = Command::new("cmd");
+        cmd.args([
+            "/C",
+            "echo first-err-line 1>&2 && echo second-err-line 1>&2",
+        ]);
+        let out = run_capture_cancellable_lines(
+            &mut cmd,
+            &Cancel::new(),
+            |_| false,
+            move |l| {
+                tx.send(l).ok();
+            },
+        )
+        .unwrap()
+        .expect("not cancelled");
+        assert!(out.status.success());
+        let lines: Vec<String> = rx.iter().collect(); // sender dropped with the reader thread
+        assert!(
+            lines.iter().any(|l| l.trim() == "first-err-line")
+                && lines.iter().any(|l| l.trim() == "second-err-line"),
+            "streamed: {lines:?}"
+        );
+        let captured = String::from_utf8_lossy(&out.stderr);
+        assert!(captured.contains("first-err-line"), "stderr: {captured:?}");
     }
 
     #[test]
