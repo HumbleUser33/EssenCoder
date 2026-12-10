@@ -12,6 +12,16 @@ use essencoder_core::job::{self, Job, JobState};
 use super::encode_tab::{EncodeDoneReport, EncodeRun};
 use super::EssenCoderApp;
 
+/// A planned "start the queue at HH:MM": the wall-clock time is resolved
+/// once into a monotonic deadline (immune to the clock being changed
+/// during the wait), `tomorrow` only feeds the label. Deliberately not
+/// persisted: the window has to stay open for the plan anyway, and this
+/// way a closed app can never start the machine at night.
+pub struct ScheduledStart {
+    pub at: std::time::Instant,
+    pub tomorrow: bool,
+}
+
 /// Screen + runtime state for the queue shown on the Encode page.
 pub struct QueueState {
     pub jobs: Vec<Job>,
@@ -21,6 +31,11 @@ pub struct QueueState {
     pub running_id: Option<u64>,
     /// Keep starting queued jobs until the queue empties or the user cancels.
     pub auto: bool,
+    /// Planned queue start (see `ScheduledStart`).
+    pub schedule: Option<ScheduledStart>,
+    /// The HH:MM the picker shows; remembered between schedulings.
+    pub sched_hh: u32,
+    pub sched_mm: u32,
     /// Cancel plumbing shared with the encode worker (like the Encode page).
     pub cancel: std::sync::Arc<essencoder_runner::Cancel>,
     pub pids: std::sync::Arc<std::sync::Mutex<Vec<u32>>>,
@@ -38,6 +53,9 @@ impl Default for QueueState {
             selected: None,
             running_id: None,
             auto: false,
+            schedule: None,
+            sched_hh: 23,
+            sched_mm: 0,
             cancel: std::sync::Arc::new(essencoder_runner::Cancel::new()),
             pids: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             grain_pids: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -127,6 +145,65 @@ impl EssenCoderApp {
                     want_clear = true;
                 }
             });
+        });
+        // ---- scheduled start ------------------------------------------------
+        // The queue begins by itself at the picked time while the window
+        // stays open (queue_tick fires it from any page).
+        let mut want_schedule = false;
+        let mut want_unschedule = false;
+        let has_queued_now = self.queue.jobs.iter().any(|j| j.state == JobState::Queued);
+        let scheduled = self.queue.schedule.is_some();
+        ui.horizontal(|ui| {
+            ui.label("Scheduled start");
+            ui.add_enabled_ui(has_queued_now && !something_running && !scheduled, |ui| {
+                ui.add(
+                    egui::DragValue::new(&mut self.queue.sched_hh)
+                        .range(0..=23)
+                        .suffix(" h"),
+                );
+                ui.add(
+                    egui::DragValue::new(&mut self.queue.sched_mm)
+                        .range(0..=59)
+                        .suffix(" min"),
+                );
+                if ui
+                    .button("Schedule")
+                    .on_hover_text(
+                        "Start the queue by itself at that time of day (on the next day \
+                         when it is already past).\nThe window must stay open: closing \
+                         EssenCoder drops the plan. Windows is asked to keep the PC \
+                         awake while the plan waits (the screen may still turn off).",
+                    )
+                    .clicked()
+                {
+                    want_schedule = true;
+                }
+            });
+            if let Some(s) = &self.queue.schedule {
+                // Countdown from the monotonic deadline: a wall-clock move
+                // (DST, manual) never triggers or skips the start.
+                let rem = s.at.saturating_duration_since(std::time::Instant::now());
+                let (h, m, sec) = (
+                    rem.as_secs() / 3600,
+                    rem.as_secs() % 3600 / 60,
+                    rem.as_secs() % 60,
+                );
+                let left = if h > 0 {
+                    format!("{h} h {m:02} min")
+                } else if m > 0 {
+                    format!("{m} min {sec:02} s")
+                } else {
+                    format!("{sec} s")
+                };
+                let day = if s.tomorrow { " tomorrow" } else { "" };
+                ui.colored_label(
+                    egui::Color32::from_rgb(120, 170, 220),
+                    format!("starts in {left}{day}"),
+                );
+                if ui.button("Cancel plan").clicked() {
+                    want_unschedule = true;
+                }
+            }
         });
         if let Some(err) = self.queue.persist_error.take() {
             ui.colored_label(egui::Color32::from_rgb(230, 140, 90), err);
@@ -290,11 +367,22 @@ impl EssenCoderApp {
             self.add_current_job();
         }
         if want_start {
+            // Starting now overrides a waiting plan (and says so).
+            if self.queue.schedule.take().is_some() {
+                self.push_log("queue started now - the scheduled start is dropped");
+            }
             self.queue.auto = true;
             self.start_next_queued(ctx);
         }
         if want_cancel {
             self.cancel_queue();
+        }
+        if want_schedule {
+            self.schedule_queue_start();
+        }
+        if want_unschedule {
+            self.queue.schedule = None;
+            self.push_log("scheduled queue start cancelled");
         }
         if want_remove {
             if let Some(id) = self.queue.selected {
@@ -364,6 +452,65 @@ impl EssenCoderApp {
 
     /// Start the first queued job, skipping (failing fast) jobs whose
     /// output already exists.
+    /// Arm the scheduled start: resolve the picker's HH:MM against the
+    /// local clock (one read, at click time) into a monotonic deadline,
+    /// so the fire moment is immune to later clock moves.
+    fn schedule_queue_start(&mut self) {
+        let (hh, mm) = (self.queue.sched_hh, self.queue.sched_mm);
+        match essencoder_runner::local_time_of_day() {
+            None => self.push_log("ERROR: cannot read the clock - scheduling unavailable"),
+            Some((now_h, now_m, now_s)) => {
+                let (secs, tomorrow) =
+                    essencoder_core::job::seconds_until(hh, mm, now_h, now_m, now_s);
+                self.queue.schedule = Some(ScheduledStart {
+                    at: std::time::Instant::now() + std::time::Duration::from_secs(secs),
+                    tomorrow,
+                });
+                self.push_log(format!(
+                    "queue scheduled to start at {hh:02}:{mm:02}{}",
+                    if tomorrow { " tomorrow" } else { "" }
+                ));
+            }
+        }
+    }
+
+    /// Per-frame housekeeping, called from `logic` so it works on every
+    /// page: fires a due scheduled start, and asks Windows to hold the
+    /// system awake while work is pending (running encode or waiting
+    /// plan) - a queue planned for the night must actually wake up.
+    pub(super) fn queue_tick(&mut self, ctx: &egui::Context) {
+        let want_awake =
+            self.encode.running || self.queue.running_id.is_some() || self.queue.schedule.is_some();
+        if want_awake != self.keep_awake {
+            essencoder_runner::set_system_awake(want_awake);
+            self.keep_awake = want_awake;
+        }
+        if self.queue.schedule.is_some() {
+            // Both the countdown label and the deadline check tick here.
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        }
+        let due = self
+            .queue
+            .schedule
+            .as_ref()
+            .is_some_and(|s| std::time::Instant::now() >= s.at);
+        if due {
+            let plan = self.queue.schedule.take().expect("checked due");
+            let day = if plan.tomorrow { " tomorrow" } else { "" };
+            if self.encode.running || self.queue.running_id.is_some() {
+                self.push_log(format!(
+                    "scheduled start{day}: a job is already running - plan dropped"
+                ));
+            } else if job::next_queued(&self.queue.jobs).is_none() {
+                self.push_log(format!("scheduled start{day}: no queued job left"));
+            } else {
+                self.push_log(format!("scheduled start{day}: starting the queue"));
+                self.queue.auto = true;
+                self.start_next_queued(ctx);
+            }
+        }
+    }
+
     fn start_next_queued(&mut self, ctx: &egui::Context) {
         while let Some(id) = self
             .queue

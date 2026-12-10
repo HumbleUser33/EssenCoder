@@ -132,6 +132,9 @@ pub struct EssenCoderApp {
     /// and "Check for updates" waits for the fresh answers (it plans from
     /// them).
     scan_busy: bool,
+    /// `SetThreadExecutionState` is currently held (a scheduled queue
+    /// start is waiting or an encode runs); flipped only on transitions.
+    keep_awake: bool,
     log: Vec<String>,
     section: Section,
     encode: EncodeState,
@@ -198,6 +201,7 @@ impl Default for EssenCoderApp {
             // construction) sets it - a pre-set true would make its
             // "one scan at a time" guard skip the very first scan.
             scan_busy: false,
+            keep_awake: false,
             log: Vec::new(),
             section: Section::Tools,
             encode,
@@ -502,6 +506,7 @@ impl EssenCoderApp {
 impl eframe::App for EssenCoderApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events(ctx);
+        self.queue_tick(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -895,6 +900,35 @@ mod tests {
             });
             // No painter in a test: the font/texture deltas are dropped on
             // purpose (epaint asserts they were handled otherwise).
+            out.textures_delta.clear();
+        }
+    }
+
+    /// The queue's scheduled-start row must draw both ways: the picker
+    /// while unarmed, the countdown while a plan waits. (The fire logic
+    /// itself is `queue_tick`, tested through its pure time maths in
+    /// `core::job::seconds_until` - firing it here would spawn a worker.)
+    #[test]
+    fn encode_page_renders_the_scheduled_start_row() {
+        let mut app = EssenCoderApp::default();
+        app.queue.jobs.push(essencoder_core::job::Job {
+            id: 3,
+            ..Default::default()
+        });
+        app.queue.sched_hh = 23;
+        app.queue.sched_mm = 30;
+        let ctx = egui::Context::default();
+        for armed in [false, true] {
+            app.queue.schedule = armed.then_some(queue_tab::ScheduledStart {
+                at: std::time::Instant::now() + std::time::Duration::from_secs(9000),
+                tomorrow: true,
+            });
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let ctx = ui.ctx().clone();
+                egui::CentralPanel::default().show(ui, |ui| {
+                    app.page(ui, &ctx, Section::Encode);
+                });
+            });
             out.textures_delta.clear();
         }
     }

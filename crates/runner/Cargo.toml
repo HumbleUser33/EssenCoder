@@ -11,6 +11,7 @@ windows = { version = "0.61", features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Security",
     "Win32_System_JobObjects",
+    "Win32_System_Power",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
 ] }

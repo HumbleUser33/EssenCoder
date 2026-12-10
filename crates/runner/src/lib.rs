@@ -643,6 +643,52 @@ pub fn dedicated_gpu_free_mib() -> Option<u64> {
     }
 }
 
+/// Current local wall-clock time of day (hour, minute, second) for
+/// resolving a scheduled queue start. `None` on non-Windows (CI only -
+/// the app targets Windows).
+pub fn local_time_of_day() -> Option<(u32, u32, u32)> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::SystemInformation::GetLocalTime;
+        let st = unsafe { GetLocalTime() };
+        Some((
+            u32::from(st.wHour),
+            u32::from(st.wMinute),
+            u32::from(st.wSecond),
+        ))
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Keep the machine awake (system sleep blocked; the display may still
+/// turn off) while `awake`, restoring the normal policy on `false`. The
+/// flag is process-wide and dies with the process, so no cleanup is
+/// needed at exit. Idempotent - callers only need to call on a
+/// transition (a scheduled queue start waiting, or an encode running).
+pub fn set_system_awake(awake: bool) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Power::{
+            SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED,
+        };
+        unsafe {
+            if awake {
+                SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+            } else {
+                // Drop the request, keep the continuous-reset semantic.
+                SetThreadExecutionState(ES_CONTINUOUS);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = awake;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

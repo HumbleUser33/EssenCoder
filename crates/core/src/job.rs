@@ -121,6 +121,24 @@ pub fn clear_finished(jobs: &mut Vec<Job>) -> usize {
     before - jobs.len()
 }
 
+/// Seconds from "now" (hours/minutes/seconds after local midnight) until
+/// the next occurrence of `hh:mm` - for the queue's scheduled start -
+/// and whether that occurrence is on the **following day**. An exact
+/// match waits a full day: a plan is made ahead of time, never
+/// re-triggered on itself. The caller turns the answer into a monotonic
+/// deadline from the instant it asks; a DST shift during the wait then
+/// moves the wall-clock arrival by an hour, the accepted price of not
+/// shipping a calendar library.
+pub fn seconds_until(hh: u32, mm: u32, now_hh: u32, now_mm: u32, now_ss: u32) -> (u64, bool) {
+    let target = u64::from(hh) * 3600 + u64::from(mm) * 60;
+    let now = u64::from(now_hh) * 3600 + u64::from(now_mm) * 60 + u64::from(now_ss);
+    if target > now {
+        (target - now, false)
+    } else {
+        (86_400 - now + target, true)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -136,6 +154,20 @@ mod tests {
     fn missing_file_is_an_empty_queue() {
         let jobs = load_jobs(&PathBuf::from("nonexistent-dir/jobs.json")).unwrap();
         assert!(jobs.is_empty());
+    }
+
+    #[test]
+    fn scheduled_start_time_resolves_to_the_next_occurrence() {
+        // Later today: 22:00:00 -> 23:30 is 1 h 30 min, today.
+        assert_eq!(seconds_until(23, 30, 22, 0, 0), (5400, false));
+        // Past: 23:00:00 -> 06:00 is 7 h, tomorrow.
+        assert_eq!(seconds_until(6, 0, 23, 0, 0), (25200, true));
+        // Exact match waits a full day, tomorrow.
+        assert_eq!(seconds_until(12, 0, 12, 0, 0), (86400, true));
+        // Seconds count: 00:04:30 -> 00:05 is 30 s, today.
+        assert_eq!(seconds_until(0, 5, 0, 4, 30), (30, false));
+        // Last second of the day -> midnight is 1 s, tomorrow.
+        assert_eq!(seconds_until(0, 0, 23, 59, 59), (1, true));
     }
 
     #[test]
