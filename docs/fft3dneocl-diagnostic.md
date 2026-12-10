@@ -281,8 +281,10 @@ Note the tension: 2026-12-07 measured the FFT3D chain scaling to 4 workers
 (30/43/51/59 fps), 2026-12-08 measured it flat past 2 in a different session.
 Whether multi-process overlaps *the doubled wait* of the slow state at all is
 apparently part of what the session decides. The app now auto-selects 2
-scoring workers (`boost::GPU_SCORING_PLATEAU_WORKERS`), manual up to 8, VRAM
-as hard ceiling.
+scoring workers (`boost::GPU_SCORING_PLATEAU_WORKERS`, since renamed
+`GPU_SCORING_AUTO_WORKERS` and lowered to auto = 1 by the 2026-12-10
+production follow-up, see `docs/scoring-parallel-vship.md`), manual up
+to 8, VRAM as hard ceiling.
 
 Production follow-up 15:06 with the new auto value (2 workers, 8 threads
 each): scoring took 18.8 s = **26.8 sampled-fps** on the same clip - zones
@@ -312,7 +314,8 @@ re-derive:
   (`filters::render_grain_vpy`) deliberately *never* runs the denoiser.
 - **Process topology defaults**: fast pass single-process (parallel is
   opt-in; auto caps at `MAX_FASTPASS_JOBS`=4, manual ≤8); scoring auto =
-  2 workers with a GPU denoiser (`GPU_SCORING_PLATEAU_WORKERS`, manual
+  1 worker with a GPU denoiser (`GPU_SCORING_AUTO_WORKERS`, lowered from
+  2 on 2026-12-10, manual
   ≤8), each pinned to `core.num_threads = cores/workers` and a
   RAM-derived cache. Worker counts live in `crates/core/src/boost.rs`,
   the scripts in `crates/core/src/filters.rs`.

@@ -233,6 +233,38 @@ impl EssenCoderApp {
             });
         }
 
+        // ---- metadata cache ------------------------------------------------
+        // The DV RPU / HDR10+ extractions live in `data/hdrcache` and are
+        // kept forever by design: re-encoding the same source (or with
+        // other settings) then skips the extraction. Removing them is a
+        // manual click, never automatic.
+        let cache_dir = essencoder_tools::paths::data_dir().join("hdrcache");
+        let cache_files = std::fs::read_dir(&cache_dir)
+            .map(|rd| rd.flatten().filter(|e| e.path().is_file()).count())
+            .unwrap_or(0);
+        ui.horizontal(|ui| {
+            ui.label(format!(
+                "Metadata cache: {cache_files} file(s) - Dolby Vision / HDR10+ \
+                 extractions, kept so re-encodes skip the extraction"
+            ));
+            if cache_files > 0
+                && ui
+                    .button("Clear metadata cache")
+                    .on_hover_text(
+                        "delete every cached extraction (they will be \
+                                    re-extracted on the next encode that needs them)",
+                    )
+                    .clicked()
+            {
+                match essencoder_core::hdrcache::clear(&cache_dir) {
+                    Ok(n) => self.push_log(format!(
+                        "metadata cache cleared ({n} extraction(s) removed)"
+                    )),
+                    Err(err) => self.push_log(format!("ERROR clearing the metadata cache: {err}")),
+                }
+            }
+        });
+
         ui.separator();
         ui.strong("Log");
         egui::ScrollArea::vertical()

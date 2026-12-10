@@ -81,11 +81,15 @@ aggregate row is a harness floor, not a hardware ceiling. Re-measured
    whether scaling continues past 2 seems to be session-dependent,
    see `docs/scoring-parallel-vship.md` ("Worker-count scaling").
 
-## What EssenCoder does (implemented 2026-12-07, auto count amended 2026-12-08)
+## What EssenCoder does (implemented 2026-12-07, auto count amended 2026-12-08 and 2026-12-10)
 
-- **Auto-Boost scoring**: auto = 2 workers (`boost::GPU_SCORING_PLATEAU_WORKERS`,
-  the measured plateau of the follow-up above); a manual count is honoured
-  up to 8. Either way free VRAM caps the count from `dedicated_gpu_free_mib()`
+- **Auto-Boost scoring**: auto = 1 worker (`boost::GPU_SCORING_AUTO_WORKERS`) -
+  the 2026-12-08 sweep above first set auto to 2, but the 2026-12-10
+  follow-up dropped it to 1: in production the second FFT3D worker gained
+  nothing and slowed the overlapped grain analysis
+  (`docs/scoring-parallel-vship.md`, "Follow-up: auto dropped to 1");
+  a manual count is honoured up to 8. Either way free VRAM caps the count
+  from `dedicated_gpu_free_mib()`
   (DXGI local-memory budget minus current usage) - 400 MiB per megapixel
   of the frames the denoiser receives, 512 MiB desktop margin. VRAM
   unknown -> 1 worker (the old crash-proof behaviour). See

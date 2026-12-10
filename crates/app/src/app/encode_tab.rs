@@ -239,14 +239,23 @@ fn dyn_meta_temp_path(encode_out: &Path, suffix: &str) -> PathBuf {
 
 /// Outcome of one dynamic-HDR extraction attempt.
 enum LayerOutcome {
-    /// The metadata file is ready to hand to the encoder.
-    Extracted(PathBuf),
+    /// The metadata file is ready to hand to the encoder. `cached` marks
+    /// a hit in `data/hdrcache` (or a fresh copy written into it): that
+    /// file is permanent and must never join the temp cleanup list.
+    Extracted { file: PathBuf, cached: bool },
     /// No tool installed, or the tool failed: encode without that layer
     /// (a logged note, never a failure).
     Skipped,
     /// The user pressed Cancel: the whole job must stop now (unlike a tool
     /// failure, continuing would start an encode the user asked to stop).
     Cancelled,
+}
+
+/// `data/hdrcache` plus the source being encoded: everything an extraction
+/// needs to look its entry up and write it back (see `essencoder_core::hdrcache`).
+struct DynCache<'a> {
+    dir: &'a Path,
+    source: &'a Path,
 }
 
 /// What one dynamic-HDR extraction is named for: the tool, the layer and
@@ -256,6 +265,7 @@ struct LayerSpec<'a> {
     tool: &'a str,
     layer: &'a str,
     missing_msg: &'a str,
+    kind: essencoder_core::hdrcache::LayerKind,
 }
 
 /// Runs one dynamic-HDR extraction tool (`dovi_tool` / `hdr10plus_tool`)
@@ -263,12 +273,17 @@ struct LayerSpec<'a> {
 /// non-zero exit, empty output) is only logged: the encode continues
 /// without that metadata layer, never fails because of it. The tool gets a
 /// pid registration so Cancel stops it (see `run_prep_tool`).
+///
+/// A still-valid `data/hdrcache` entry skips the tool entirely, and a fresh
+/// extraction is copied into the cache (then its temp dropped): the same
+/// source re-encoded with other settings pays for the extraction once.
 fn extract_dyn_hdr_layer(
     exe: Option<&PathBuf>,
     args: &[String],
     out: &Path,
     spec: &LayerSpec,
     prep: &Prep,
+    cache: &DynCache,
     send: &impl Fn(WorkerEvent),
 ) -> LayerOutcome {
     let (tool, layer) = (spec.tool, spec.layer);
@@ -276,6 +291,16 @@ fn extract_dyn_hdr_layer(
         send(WorkerEvent::EncodeLine(spec.missing_msg.to_string()));
         return LayerOutcome::Skipped;
     };
+    if let Some(hit) = essencoder_core::hdrcache::lookup(cache.dir, spec.kind, cache.source, exe) {
+        send(WorkerEvent::EncodeLine(format!(
+            "extracting {layer}: reusing the cached {tool} extraction ({})",
+            hit.display()
+        )));
+        return LayerOutcome::Extracted {
+            file: hit,
+            cached: true,
+        };
+    }
     send(WorkerEvent::EncodeLine(format!(
         "extracting {layer}: {tool} {}",
         args.join(" ")
@@ -285,7 +310,12 @@ fn extract_dyn_hdr_layer(
     let run = match run_prep_tool(&mut cmd, prep) {
         Ok(Some(o)) => o,
         // Cancelled mid-extraction: stop, do not fall through as "no layer".
-        Ok(None) => return LayerOutcome::Cancelled,
+        // A killed tool can leave a half-written file: it is nobody's cache,
+        // so drop it here (the job reports "cancelled", the folder stays clean).
+        Ok(None) => {
+            let _ = std::fs::remove_file(out);
+            return LayerOutcome::Cancelled;
+        }
         Err(err) => {
             send(WorkerEvent::EncodeLine(format!(
                 "could not start {tool} ({err}): encoding without {layer}"
@@ -294,8 +324,32 @@ fn extract_dyn_hdr_layer(
         }
     };
     if run.status.success() && out.is_file() {
-        return LayerOutcome::Extracted(out.to_path_buf());
+        return match essencoder_core::hdrcache::store(cache.dir, spec.kind, cache.source, exe, out)
+        {
+            Ok(cached) => {
+                // The cached copy is the one to read; its temp twin is done.
+                let _ = std::fs::remove_file(out);
+                LayerOutcome::Extracted {
+                    file: cached,
+                    cached: true,
+                }
+            }
+            Err(err) => {
+                // The cache is an optimization: never fail an encode over it.
+                send(WorkerEvent::EncodeLine(format!(
+                    "{layer}: could not write the metadata cache ({err}) - \
+                     using the temp extraction"
+                )));
+                LayerOutcome::Extracted {
+                    file: out.to_path_buf(),
+                    cached: false,
+                }
+            }
+        };
     }
+    // Failed tool or empty output: a partial file must not survive either
+    // (this path used to leave it in the output folder).
+    let _ = std::fs::remove_file(out);
     send(WorkerEvent::EncodeLine(format!(
         "{tool} failed ({}): encoding without {layer}",
         String::from_utf8_lossy(&run.stderr)
@@ -2111,6 +2165,11 @@ pub(crate) fn spawn_worker(
             cancel: &cancel,
             pids: &pid_slot,
         };
+        let hdrcache_dir = essencoder_tools::paths::data_dir().join("hdrcache");
+        let dyn_cache = DynCache {
+            dir: &hdrcache_dir,
+            source: &source,
+        };
         if plan.extract_rpu || plan.extract_hdr10plus {
             send(WorkerEvent::EncodeProgress(
                 essencoder_core::progress::stage_start(
@@ -2127,11 +2186,22 @@ pub(crate) fn spawn_worker(
                 layer: "the DV layer",
                 missing_msg: "Dolby Vision source but dovi_tool is not installed: \
                               encoding without the DV layer",
+                kind: essencoder_core::hdrcache::LayerKind::DolbyVisionRpu,
             };
-            match extract_dyn_hdr_layer(dovi_tool.as_ref(), &a, &out, &spec, &prep, &send) {
-                LayerOutcome::Extracted(p) => {
-                    dyn_hdr.rpu = Some(p.clone());
-                    dyn_temps.push(p);
+            match extract_dyn_hdr_layer(
+                dovi_tool.as_ref(),
+                &a,
+                &out,
+                &spec,
+                &prep,
+                &dyn_cache,
+                &send,
+            ) {
+                LayerOutcome::Extracted { file, cached } => {
+                    dyn_hdr.rpu = Some(file.clone());
+                    if !cached {
+                        dyn_temps.push(file);
+                    }
                 }
                 LayerOutcome::Skipped => {}
                 LayerOutcome::Cancelled => {
@@ -2179,11 +2249,22 @@ pub(crate) fn spawn_worker(
                 layer: "the HDR10+ layer",
                 missing_msg: "HDR10+ source but hdr10plus_tool is not installed: \
                               encoding without the dynamic layer",
+                kind: essencoder_core::hdrcache::LayerKind::Hdr10PlusJson,
             };
-            match extract_dyn_hdr_layer(hdr10plus_tool.as_ref(), &a, &out, &spec, &prep, &send) {
-                LayerOutcome::Extracted(p) => {
-                    dyn_hdr.hdr10plus_json = Some(p.clone());
-                    dyn_temps.push(p);
+            match extract_dyn_hdr_layer(
+                hdr10plus_tool.as_ref(),
+                &a,
+                &out,
+                &spec,
+                &prep,
+                &dyn_cache,
+                &send,
+            ) {
+                LayerOutcome::Extracted { file, cached } => {
+                    dyn_hdr.hdr10plus_json = Some(file.clone());
+                    if !cached {
+                        dyn_temps.push(file);
+                    }
                 }
                 LayerOutcome::Skipped => {}
                 LayerOutcome::Cancelled => {

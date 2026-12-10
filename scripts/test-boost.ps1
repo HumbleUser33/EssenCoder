@@ -487,6 +487,116 @@ if (-not (Test-Path $fgExe) -or -not (Test-Path $dvClip)) {
 }
 Log ""
 
+# ---------------------------------------------------------------------------
+# 11. Prep lane: the dynamic HDR extraction cache (data/hdrcache) and Cancel
+#     reaching the silent extraction tool. Needs dovi_tool and the real DV
+#     clip (a 10 s -c copy cut keeps the RPU NALs; the cut is re-probed and
+#     the section skips itself if the mux lost the DOVI config). The cancel
+#     run fires at t=0: the flag is already raised when dovi_tool spawns, so
+#     the spawn-vs-registration guard must kill it there - deterministic,
+#     and it proves the job stops instead of encoding without the layer.
+# ---------------------------------------------------------------------------
+Log "## 11. HDR extraction cache and cancel during extraction"
+$doviExe = Join-Path $root 'target\debug\tools\dovi_tool\dovi_tool.exe'
+if (-not (Test-Path $doviExe) -or -not (Test-Path $dvClip)) {
+    Log "- [SKIP] dovi_tool or Test-samples\Riddick-ORIG.mkv missing"
+} else {
+    $dvSrc = Join-Path $work 'dv-cut.mkv'
+    cmd /c "`"$ffmpeg`" -hide_banner -loglevel error -y -ss 20 -t 10 -i `"$dvClip`" -c copy `"$dvSrc`" 2>&1" |
+        ForEach-Object { Log "  ffmpeg: $_" }
+    $dvProbe = (cmd /c "`"$ffprobe`" -hide_banner -select_streams v:0 -show_streams `"$dvSrc`" 2>&1") | Out-String
+    if ($dvProbe -notmatch 'DOVI configuration record') {
+        Log "- [SKIP] the -c copy cut lost the DOVI configuration record"
+    } else {
+        $cacheDir = Join-Path $root 'target\debug\data\hdrcache'
+        function New-DvJob([int]$id, [string]$outPath, [string]$filtersJson) {
+            $escO = $outPath -replace '\\', '\\'
+            @"
+{
+  "schema_version": 1,
+  "jobs": [
+    {
+      "id": $id,
+      "source": "$escD",
+      "output": "$escO",
+      "settings": {
+        "speed": "Faster",
+        "container": "WebM",
+        "rate_control": "Crf",
+        "crf": 32.0,
+        "filters": $filtersJson
+      },
+      "state": { "state": "queued" }
+    }
+  ]
+}
+"@
+        }
+        $escD = $dvSrc -replace '\\', '\\'
+        # Cold: extraction runs (logged command line), lands in the cache,
+        # and the encoder reads it (no *.dvtemp.* left in the output folder).
+        if (Test-Path $cacheDir) {
+            Remove-Item (Join-Path $cacheDir '*') -Force -ErrorAction SilentlyContinue
+        }
+        $outD1 = Join-Path $work 'dv-cold.webm'
+        $jobD1 = Join-Path $work 'dv-cold.job.json'
+        [IO.File]::WriteAllText($jobD1, (New-DvJob 1010 $outD1 '{}'), $utf8NoBom)
+        cmd /c "`"$exe`" --headless `"$jobD1`"" 1> (Join-Path $work 'dv1.out.txt') 2> (Join-Path $work 'dv1.err.txt')
+        $codeD1 = $LASTEXITCODE
+        $encD1 = ((Get-Content (Join-Path $work 'dv1.out.txt') -ErrorAction SilentlyContinue) -join "`n")
+        Check ($codeD1 -eq 0 -and $encD1 -match 'FINAL ok=true') 'cold DV job ok' "exit=$codeD1"
+        Check ($encD1 -match 'extracting the DV layer: dovi_tool extract-') 'cold run extracts with dovi_tool'
+        Check ($encD1 -match '--dolby-vision-rpu') 'final pass got --dolby-vision-rpu'
+        $cached = @(Get-ChildItem $cacheDir -Filter 'dovi-*.rpu' -ErrorAction SilentlyContinue)
+        Check ($cached.Count -eq 1) 'one RPU entry in data/hdrcache' "count=$($cached.Count)"
+        Check (($cached | Where-Object { Test-Path ($_.FullName + '.json') }).Count -eq 1) 'the stamp records the source and tool'
+        Check (@(Get-ChildItem $work -Filter '*.dvtemp.*' -ErrorAction SilentlyContinue).Count -eq 0) 'no dvtemp left in the output folder'
+        # Warm: same source -> the tool never runs again.
+        $outD2 = Join-Path $work 'dv-warm.webm'
+        $jobD2 = Join-Path $work 'dv-warm.job.json'
+        [IO.File]::WriteAllText($jobD2, (New-DvJob 1011 $outD2 '{}'), $utf8NoBom)
+        cmd /c "`"$exe`" --headless `"$jobD2`"" 1> (Join-Path $work 'dv2.out.txt') 2> (Join-Path $work 'dv2.err.txt')
+        $codeD2 = $LASTEXITCODE
+        $encD2 = ((Get-Content (Join-Path $work 'dv2.out.txt') -ErrorAction SilentlyContinue) -join "`n")
+        Check ($codeD2 -eq 0 -and $encD2 -match 'FINAL ok=true') 'warm DV job ok' "exit=$codeD2"
+        Check ($encD2 -match 'reusing the cached dovi_tool extraction') 'warm run reused the cache'
+        # "dovi_tool extract-rpu" = the tool really ran; "dovi_tool extraction"
+        # in the reuse line must not be mistaken for it, hence the dash.
+        Check ($encD2 -notmatch 'dovi_tool extract-') 'warm run never ran the tool'
+        $stillCached = @($cached | Where-Object { Test-Path $_.FullName }).Count
+        Check ($stillCached -eq 1) 'the cache file survives the encode'
+        # Touch the source -> the stamp no longer matches -> re-extraction,
+        # cancelled at spawn (t=0): the guard must kill dovi_tool and the
+        # job must stop with "cancelled" (not quietly encode without DV).
+        (Get-Item $dvSrc).LastWriteTime = Get-Date
+        $outD3 = Join-Path $work 'dv-cancel.webm'
+        $jobD3 = Join-Path $work 'dv-cancel.job.json'
+        [IO.File]::WriteAllText($jobD3, (New-DvJob 1012 $outD3 '{}'), $utf8NoBom)
+        cmd /c "`"$exe`" --headless `"$jobD3`" --cancel-after 0" 1> (Join-Path $work 'dv3.out.txt') 2> (Join-Path $work 'dv3.err.txt')
+        $codeD3 = $LASTEXITCODE
+        $encD3 = ((Get-Content (Join-Path $work 'dv3.out.txt') -ErrorAction SilentlyContinue) -join "`n")
+        Check ($codeD3 -eq 3) 'cancel at extraction spawn: exit 3' "exit=$codeD3"
+        Check ($encD3 -match 'extracting the DV layer: dovi_tool extract-') 'the touched source invalidated the stamp'
+        Check ($encD3 -match 'cancelled during the HDR metadata extraction') 'cancel stops the job, not just the layer'
+        Check (@(Get-Process -Name dovi_tool -ErrorAction SilentlyContinue).Count -eq 0) 'no orphan dovi_tool after the cancel'
+        Check (-not (Test-Path $outD3)) 'the cancelled run left no output'
+        Check (@(Get-ChildItem $work -Filter '*.dvtemp.*' -ErrorAction SilentlyContinue).Count -eq 0) 'the killed extraction left no temp'
+        # The indexing lane always shows for a filtered encode (warm or not).
+        $outD4 = Join-Path $work 'index-lane.webm'
+        $jobD4 = Join-Path $work 'index-lane.job.json'
+        $escD = $source -replace '\\', '\\'
+        $resize = '{ "resize": { "enabled": true, "width": 640, "height": 360, "kernel": "Spline36", "keep_aspect": false } }'
+        [IO.File]::WriteAllText($jobD4, (New-DvJob 1013 $outD4 $resize), $utf8NoBom)
+        cmd /c "`"$exe`" --headless `"$jobD4`"" 1> (Join-Path $work 'dv4.out.txt') 2> (Join-Path $work 'dv4.err.txt')
+        $codeD4 = $LASTEXITCODE
+        $encD4 = ((Get-Content (Join-Path $work 'dv4.out.txt') -ErrorAction SilentlyContinue) -join "`n")
+        Check ($codeD4 -eq 0 -and $encD4 -match 'FINAL ok=true') 'filtered lane job ok' "exit=$codeD4"
+        Check ($encD4 -match 'checking filter pipeline') 'the indexing preflight ran and is announced'
+        Check (Test-Path "$source.lwi") 'the LSMAS index sits next to the source'
+    }
+}
+Log ""
+
 if (-not $Keep -and (Test-Path $work)) { Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue }
 
 Log "## Result: $($script:failures) failure(s)"

@@ -54,10 +54,10 @@ wheel, vs-zip wheel, ffmpeg BtbN) and VShip 5.1.2.
 - **GPU filters and worker count.** A GPU metric (VShip) always scores
   in a single process. A GPU denoiser (FFT3D) no longer does: its frames
   are serialized per process while the card idles, so overlapping
-  workers pay off - but only up to the measured plateau of 2 (section
-  "Worker-count scaling" below); **auto** stops there, a manual count is
-  honoured, and free VRAM (measured ~2.1 GiB of OpenCL buffers per
-  process at 4K) is the hard safety ceiling either way. The metrics
+  workers *can* pay off - but the measured plateau is low and the auto
+  choice is now **1** (section "Worker-count scaling" below); a manual
+  count is honoured, and free VRAM (measured ~2.1 GiB of OpenCL buffers
+  per process at 4K) is the hard safety ceiling either way. The metrics
   `.vpy` runs the same filter chain as the encode, so FFT3D (OpenCL) is
   in it too: each vspipe loads its own device buffers (~1.9 GiB at 4K
   with three planes), and over-filling VRAM is what crashed 8 workers
@@ -99,10 +99,22 @@ per range as the app runs them):
 - This partially contradicts 2026-12-07 (`docs/fft3d-performance.md`:
   1/2/3/4 = 30/43/51/59, scaling to 4). Whether scaling continues past
   2 appears session-dependent, like the two-speed anomaly itself. The
-  consequence chosen: **auto = 2** (`boost::GPU_SCORING_PLATEAU_WORKERS`)
-  - it forfeits nothing in the flat sessions, and a manual count up to
-  8 remains for the sessions that do scale, still under the free-VRAM
-  cap.
+  first consequence chosen was **auto = 2** - and the follow-up below
+  moved it to **auto = 1** (`boost::GPU_SCORING_AUTO_WORKERS`); a manual
+  count up to 8 remains for the sessions that do scale, still under the
+  free-VRAM cap.
+
+## Follow-up: auto dropped to 1 (2026-12-10)
+
+The N-sweep above measured scoring alone. In production the scoring
+often runs **beside the grain-table pre-analysis**
+(`docs/grain-scoring-overlap.md`), and there the extra FFT3D scoring
+worker was net negative: real jobs showed no scoring gain past 1 (the
+sweep's 1->2 +50 % did not reproduce once the grain feed shared the
+card) while the second vspipe stole device and RAM from the overlapped
+analysis. So the auto sizing for a GPU denoiser is now **1**; the
+manual range (1..8) still buys the multi-worker behaviour on the
+sessions and CPUs where the sweep above does hold.
 
 ## VShip (GPU SSIMULACRA2, upstream `--ssimu2 gpu`)
 
