@@ -29,6 +29,21 @@ pub enum ProgressStage {
     /// Grain-table pre-analysis: the tool prints nothing per frame, so
     /// there is nothing a progress bar could show.
     GrainTable,
+    /// Dynamic HDR metadata extraction (`dovi_tool` / `hdr10plus_tool`).
+    /// One silent child process: no counters, an animated bar.
+    HdrExtract,
+    /// Source indexing: the `vspipe --info` that builds the shared LSMAS
+    /// `.lwi` before the first real pass (fast on a warm index, slow on
+    /// the first run - see `EncodeProgress::first_run`).
+    Indexing,
+}
+
+impl ProgressStage {
+    /// The preparation stages: one silent child process, so the bar has
+    /// nothing to count and sweeps while the elapsed time ticks.
+    pub fn is_pre_stage(self) -> bool {
+        matches!(self, Self::HdrExtract | Self::Indexing)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
@@ -48,6 +63,10 @@ pub struct EncodeProgress {
     /// Which stage emitted the event (labels the UI).
     #[serde(default)]
     pub stage: ProgressStage,
+    /// True when an `Indexing` stage found no `.lwi` yet: the label says
+    /// the first index build takes a while (a warm one is a second).
+    #[serde(default)]
+    pub first_run: bool,
 }
 
 /// A synthetic event marking the start of a stage (0 frames done, speed
@@ -64,6 +83,16 @@ pub fn stage_start(frames_total: u64, stage: ProgressStage) -> EncodeProgress {
         size_mb: 0.0,
         is_analysis: stage != ProgressStage::Encode,
         stage,
+        first_run: false,
+    }
+}
+
+/// `stage_start` for an indexing stage that found no `.lwi` yet: the UI
+/// label warns that this first build takes a while.
+pub fn stage_start_first_run(frames_total: u64, stage: ProgressStage) -> EncodeProgress {
+    EncodeProgress {
+        first_run: true,
+        ..stage_start(frames_total, stage)
     }
 }
 
@@ -94,6 +123,7 @@ pub fn parse_progress_line(line: &str) -> Option<EncodeProgress> {
         size_mb,
         is_analysis: false,
         stage: ProgressStage::default(),
+        first_run: false,
     })
 }
 
@@ -177,6 +207,31 @@ mod tests {
         let p = parse_progress_line(fps).unwrap();
         assert_eq!(p.frames_done, 102);
         assert_eq!(p.fps, 6.15);
+    }
+
+    #[test]
+    fn pre_stage_knows_the_silent_stages() {
+        // The preparation stages have no counters: the UI animates them.
+        assert!(ProgressStage::HdrExtract.is_pre_stage());
+        assert!(ProgressStage::Indexing.is_pre_stage());
+        // Everything else reports frames and keeps the counted bar.
+        assert!(!ProgressStage::Encode.is_pre_stage());
+        assert!(!ProgressStage::FastPass.is_pre_stage());
+        assert!(!ProgressStage::Scoring.is_pre_stage());
+        assert!(!ProgressStage::GrainTable.is_pre_stage());
+        // A pre-stage start is an analysis event with no frame to show.
+        let p = stage_start(0, ProgressStage::Indexing);
+        assert!(p.is_analysis && p.stage.is_pre_stage() && !p.first_run);
+        // The first-run flag survives the serde round trip a queue job makes.
+        let first = stage_start_first_run(0, ProgressStage::Indexing);
+        assert!(first.first_run);
+        let json = serde_json::to_string(&first).unwrap();
+        let back: EncodeProgress = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, first);
+        // Older files without the field still load (default false).
+        let legacy: EncodeProgress = serde_json::from_str(r#"{"frames_done": 3, "frames_total": 9, "fps": 1.0, "kbps": 0.0, "size_mb": 0.0, "is_analysis": true, "stage": "Indexing"}"#).unwrap();
+        assert_eq!(legacy.stage, ProgressStage::Indexing);
+        assert!(!legacy.first_run);
     }
 
     #[test]

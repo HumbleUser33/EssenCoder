@@ -7,7 +7,6 @@
 //! 3 cancelled. Built for scripted end-to-end tests and unattended batches.
 
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 pub(crate) fn run(jobs_path: &Path, cancel_after: Option<u64>) -> i32 {
@@ -54,7 +53,7 @@ pub(crate) fn run(jobs_path: &Path, cancel_after: Option<u64>) -> i32 {
         job.output.display()
     );
     let (tx, rx) = crossbeam_channel::unbounded();
-    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel = Arc::new(essencoder_runner::Cancel::new());
     let pids = Arc::new(Mutex::new(Vec::new()));
     let grain_pids = Arc::new(Mutex::new(Vec::new()));
     if let Some(secs) = cancel_after {
@@ -66,7 +65,7 @@ pub(crate) fn run(jobs_path: &Path, cancel_after: Option<u64>) -> i32 {
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_secs(secs));
             println!("cancel-after {secs}s elapsed: cancelling the encode");
-            cancel_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            cancel_flag.signal();
             for slot in [&pid_slot, &grain_slot] {
                 for pid in std::mem::take(&mut *slot.lock().unwrap()) {
                     let _ = essencoder_runner::kill_pid(pid);

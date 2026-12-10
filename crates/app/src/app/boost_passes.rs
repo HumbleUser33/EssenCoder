@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use essencoder_runner::Cancel;
+
 use essencoder_core::boost::{
     aggregate, generate_zones, merge_props_json, parse_keyframe_pts, parse_vspipe_progress,
     sample_chunks, samples_to_frames, scores_from_props_json, scoring_worker_budget, zones_summary,
@@ -52,7 +54,7 @@ pub struct BoostContext<'a> {
     pub dims: (u32, u32),
     pub color: Option<&'a ColorMeta>,
     pub hdr: Option<&'a HdrMeta>,
-    pub cancel: &'a AtomicBool,
+    pub cancel: &'a Cancel,
     pub pids: &'a Mutex<Vec<u32>>,
     pub send: Arc<dyn Fn(WorkerEvent) + Send + Sync>,
 }
@@ -154,6 +156,10 @@ fn run_fast_pass(ctx: &BoostContext, fastpass: &Path) -> Result<(), String> {
     };
     let (exe, vs_root) = vapoursynth_paths().ok_or(FASTPASS_NO_VS_MSG)?;
     if !boost.fastpass_parallel {
+        // Prime the index first even single-process: inside the pass there
+        // is no way to tell "still indexing" from "encoding at 0 fps", and
+        // a source seen for the first time spends real minutes there.
+        index_prime(ctx, &exe, &vs_root, vpy, true)?;
         return run_fast_pass_single(ctx, &fast_settings, Some((&exe, &vs_root)), fastpass);
     }
     // One `vspipe --info` first: it builds the shared LSMAS index before
@@ -197,6 +203,44 @@ fn run_fast_pass(ctx: &BoostContext, fastpass: &Path) -> Result<(), String> {
     run_fast_pass_single(ctx, &fast_settings, Some((&exe, &vs_root)), fastpass)
 }
 
+/// Runs one `vspipe --info` prime under its own progress lane (the silent
+/// index build used to leave the bar frozen at "waiting"), with the pid
+/// registered so Cancel reaches it. `quiet` adds the trailing `--`: R82's
+/// vspipe then prints no report, which is fine when only the index matters
+/// (the fast-pass sizing call must read `Frames:` back, so it passes
+/// `false`). A warm source re-checks in about a second; the bar says so.
+/// Returns the child's output; `Err(CANCELLED)` when the user cancelled.
+fn index_prime(
+    ctx: &BoostContext,
+    exe: &Path,
+    vs_root: &Path,
+    vpy: &Path,
+    quiet: bool,
+) -> Result<std::process::Output, String> {
+    let first_run = !essencoder_core::filters::lsmas_index_path(ctx.source).exists();
+    (ctx.send)(WorkerEvent::EncodeProgress(if first_run {
+        essencoder_core::progress::stage_start_first_run(0, ProgressStage::Indexing)
+    } else {
+        essencoder_core::progress::stage_start(0, ProgressStage::Indexing)
+    }));
+    let mut cmd = vspipe_command(exe, vs_root);
+    cmd.arg("--info").arg(vpy);
+    if quiet {
+        cmd.arg("--");
+    }
+    let prep = super::encode_tab::Prep {
+        cancel: ctx.cancel,
+        pids: ctx.pids,
+    };
+    match super::encode_tab::run_prep_tool(&mut cmd, &prep) {
+        Ok(Some(out)) => Ok(out),
+        Ok(None) => Err(CANCELLED.to_string()),
+        Err(err) => Err(format!(
+            "could not run vspipe to build the LSMAS indexes: {err}"
+        )),
+    }
+}
+
 /// `vspipe --info` on the fast-pass `.vpy`: returns the clip's frame
 /// count and, as a side effect, builds the LSMAS `.lwi` index
 /// single-process so segment workers only read finished indexes
@@ -208,17 +252,15 @@ fn vspipe_frame_count(
     vs_root: &Path,
     vpy: &Path,
 ) -> Result<u64, String> {
-    // Note: no trailing `--` here, unlike `prime_lsmas_indices`. R82's
-    // vspipe accepts the separator but then prints nothing to stdout for
-    // `--info`, and this call must read the "Frames:" line back.
-    let mut cmd = vspipe_command(exe, vs_root);
-    cmd.arg("--info");
-    cmd.arg(vpy);
-    let out = essencoder_runner::run_capture(&mut cmd)
-        .map_err(|e| format!("could not size the fast pass: {e}"))?;
-    if ctx.cancel.load(Ordering::Relaxed) {
-        return Err(CANCELLED.to_string());
-    }
+    // Note: no trailing `--` here, unlike `prime_lsmas_indices`: this call
+    // must read the "Frames:" line back.
+    let out = index_prime(ctx, exe, vs_root, vpy, false).map_err(|e| {
+        if e == CANCELLED {
+            e
+        } else {
+            format!("could not size the fast pass: {e}")
+        }
+    })?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         let first = err
@@ -365,7 +407,7 @@ fn run_fast_pass_single(
         let _ = vp.wait();
     }
     ctx.pids.lock().unwrap().clear();
-    if ctx.cancel.load(Ordering::Relaxed) {
+    if ctx.cancel.is_cancelled() {
         return Err(CANCELLED.to_string());
     }
     match status {
@@ -443,7 +485,7 @@ fn run_fast_pass_segments(
     let hdr = ctx.hdr.filter(|h| !h.is_empty());
 
     for (i, ((start, end), seg)) in chunks.iter().zip(&seg_files).enumerate() {
-        if ctx.cancel.load(Ordering::Relaxed) {
+        if ctx.cancel.is_cancelled() {
             kill_fastpass_pipes(&mut pipes);
             ctx.pids.lock().unwrap().clear();
             return Err(CANCELLED.to_string());
@@ -606,7 +648,7 @@ fn run_fast_pass_segments(
         let _ = t.join();
     }
     ctx.pids.lock().unwrap().clear();
-    if ctx.cancel.load(Ordering::Relaxed) {
+    if ctx.cancel.is_cancelled() {
         return Err(CANCELLED.to_string());
     }
     if let Some((i, msg)) = failed {
@@ -707,15 +749,7 @@ fn prime_lsmas_indices(
     vs_root: &Path,
     vpy: &Path,
 ) -> Result<(), String> {
-    let mut cmd = vspipe_command(exe, vs_root);
-    cmd.arg("--info");
-    cmd.arg(vpy);
-    cmd.arg("--");
-    let out = essencoder_runner::run_capture(&mut cmd)
-        .map_err(|e| format!("could not run vspipe to build the LSMAS indexes: {e}"))?;
-    if ctx.cancel.load(Ordering::Relaxed) {
-        return Err(CANCELLED.to_string());
-    }
+    let out = index_prime(ctx, exe, vs_root, vpy, true)?;
     if out.status.success() {
         (ctx.send)(WorkerEvent::EncodeLine(
             "LSMAS indexes prepared (single process) for the scoring workers".to_string(),
@@ -775,6 +809,7 @@ fn scoring_progress(done: u64, total: u64, started: &Instant) -> WorkerEvent {
         size_mb: 0.0,
         is_analysis: true,
         stage: essencoder_core::progress::ProgressStage::Scoring,
+        first_run: false,
     })
 }
 
@@ -868,7 +903,7 @@ fn run_metrics_single(
         ));
     }
     ctx.pids.lock().unwrap().clear();
-    if ctx.cancel.load(Ordering::Relaxed) {
+    if ctx.cancel.is_cancelled() {
         return Err(CANCELLED.to_string());
     }
     match status {
@@ -1052,7 +1087,7 @@ fn run_metrics_parallel(
         ));
     }
     ctx.pids.lock().unwrap().clear();
-    if ctx.cancel.load(Ordering::Relaxed) {
+    if ctx.cancel.is_cancelled() {
         return Err(CANCELLED.to_string());
     }
     if let Some(err) = first_error {

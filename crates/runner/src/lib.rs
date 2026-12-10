@@ -39,6 +39,250 @@ pub fn run_status(cmd: &mut Command) -> io::Result<std::process::ExitStatus> {
         .status()
 }
 
+/// A cancel request shared between the UI and the worker threads.
+///
+/// The Windows build never polls: `run_capture_cancellable` sleeps in
+/// `WaitForMultipleObjects` on the child process handle *and* an event
+/// handle, so `signal` wakes a waiting worker immediately while it
+/// consumes no CPU during the wait. Non-Windows targets (CI only) poll
+/// the flag every 200 ms instead.
+pub struct Cancel {
+    flag: std::sync::atomic::AtomicBool,
+    #[cfg(windows)]
+    event: CancelEvent,
+}
+
+impl Cancel {
+    pub fn new() -> Self {
+        Self {
+            flag: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(windows)]
+            event: CancelEvent::create(),
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.flag.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Raises the flag, then wakes the kernel waits. The flag goes up
+    /// *before* the event fires: a child registering its pid right now
+    /// (see the spawn-vs-click race) still sees it.
+    pub fn signal(&self) {
+        self.flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(windows)]
+        self.event.fire();
+    }
+}
+
+impl Default for Cancel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A manual-reset event (never auto): every wait that starts after the
+/// click - a later stage, another thread - sees it raised too.
+#[cfg(windows)]
+struct CancelEvent(windows::Win32::Foundation::HANDLE);
+#[cfg(windows)]
+unsafe impl Send for CancelEvent {}
+#[cfg(windows)]
+unsafe impl Sync for CancelEvent {}
+
+#[cfg(windows)]
+impl CancelEvent {
+    fn create() -> Self {
+        use windows::Win32::System::Threading::CreateEventW;
+        // SAFETY: no security attributes, no name; the returned handle
+        // is checked. On failure (a handle that reports invalid) the
+        // type degrades `run_capture_cancellable` to its poll fallback
+        // instead of failing the app.
+        match unsafe { CreateEventW(None, true, false, None) } {
+            Ok(handle) if !handle.is_invalid() => Self(handle),
+            _ => Self(windows::Win32::Foundation::HANDLE::default()),
+        }
+    }
+
+    fn fire(&self) {
+        use windows::Win32::System::Threading::SetEvent;
+        // SAFETY: the handle is either valid or null (never used by the
+        // wait); SetEvent on a null handle simply fails harmlessly.
+        unsafe {
+            let _ = SetEvent(self.0);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for CancelEvent {
+    fn drop(&mut self) {
+        use windows::Win32::Foundation::CloseHandle;
+        // SAFETY: the handle was created by `create` and closed nowhere
+        // else; null/invalid handles are skipped.
+        unsafe {
+            if !self.0.is_invalid() {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Run a command to completion capturing stdout/stderr, but kill it as
+/// soon as `cancel` is raised: `Ok(None)` means cancelled. `on_spawn`
+/// receives the child pid so the caller can register it (and return
+/// true when it killed the child itself, closing the spawn-vs-click
+/// race); a child killed that way is still reaped and reported as
+/// cancelled.
+///
+/// stdout/stderr are drained on helper threads the whole time (a tool
+/// printing more than the pipe buffer must never stall the wait).
+pub fn run_capture_cancellable(
+    cmd: &mut Command,
+    cancel: &Cancel,
+    on_spawn: impl FnOnce(u32) -> bool,
+) -> io::Result<Option<Output>> {
+    configure(cmd);
+    let mut child = cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    assign_child(&child);
+    let mut out_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("the child has no stdout pipe"))?;
+    let mut err_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| io::Error::other("the child has no stderr pipe"))?;
+    let out_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        std::io::Read::read_to_end(&mut out_pipe, &mut buf).map(|_| buf)
+    });
+    let err_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        std::io::Read::read_to_end(&mut err_pipe, &mut buf).map(|_| buf)
+    });
+    if on_spawn(child.id()) {
+        // The caller killed it at registration. Reap the child; the pipe
+        // reader threads are detached on purpose (see `wait_cancellable`:
+        // a grandchild could hold the pipes open, and the output of a
+        // cancelled run is discarded anyway).
+        let _ = child.wait();
+        drop((out_thread, err_thread));
+        return Ok(None);
+    }
+    wait_cancellable(&mut child, cancel, out_thread, err_thread)
+}
+
+/// Waits for `child` (reading both pipes to EOF) until it exits or the
+/// cancel wakes us. Windows: one kernel wait on the two handles.
+/// Other platforms: a 200 ms poll, nothing here targets them for real.
+#[cfg(windows)]
+fn wait_cancellable(
+    child: &mut std::process::Child,
+    cancel: &Cancel,
+    out_thread: std::thread::JoinHandle<io::Result<Vec<u8>>>,
+    err_thread: std::thread::JoinHandle<io::Result<Vec<u8>>>,
+) -> io::Result<Option<Output>> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{WaitForMultipleObjects, INFINITE};
+
+    // Drain first if the cancel already happened (flag check before
+    // the wait so a click between spawn and here cannot be missed).
+    if cancel.is_cancelled() {
+        let _ = child.kill();
+        let _ = child.wait()?;
+        // Detach: a grandchild of the killed child can keep the pipes
+        // open for a while, and a cancelled run's output is discarded.
+        drop((out_thread, err_thread));
+        return Ok(None);
+    }
+    if cancel.event.0.is_invalid() {
+        // Event creation failed: fall back to the portable poll.
+        return wait_cancellable_poll(child, cancel, out_thread, err_thread);
+    }
+    let handles = [HANDLE(child.as_raw_handle()), cancel.event.0];
+    // SAFETY: both handles are valid for the duration (the child is
+    // alive until reaped below, the event lives in `cancel`); the
+    // result is matched against WAIT_OBJECT_0/...+1 and everything
+    // else goes through the defensive fallback.
+    let w = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+    if w == WAIT_OBJECT_0 {
+        let status = child.wait()?;
+        let stdout = out_thread
+            .join()
+            .map_err(|_| io::Error::other("stdout reader thread panicked"))??;
+        let stderr = err_thread
+            .join()
+            .map_err(|_| io::Error::other("stderr reader thread panicked"))??;
+        return Ok(Some(Output {
+            status,
+            stdout,
+            stderr,
+        }));
+    }
+    if w.0 == WAIT_OBJECT_0.0 + 1 {
+        let _ = child.kill();
+        let _ = child.wait()?;
+        drop((out_thread, err_thread));
+        return Ok(None);
+    }
+    // WAIT_FAILED or anything unexpected: never hang on it.
+    if cancel.is_cancelled() {
+        let _ = child.kill();
+        let _ = child.wait()?;
+        drop((out_thread, err_thread));
+        return Ok(None);
+    }
+    wait_cancellable_poll(child, cancel, out_thread, err_thread)
+}
+
+/// The 200 ms poll: the non-Windows path (CI) and the fallback when a
+/// kernel wait is unavailable.
+#[cfg(not(windows))]
+fn wait_cancellable(
+    child: &mut std::process::Child,
+    cancel: &Cancel,
+    out_thread: std::thread::JoinHandle<io::Result<Vec<u8>>>,
+    err_thread: std::thread::JoinHandle<io::Result<Vec<u8>>>,
+) -> io::Result<Option<Output>> {
+    wait_cancellable_poll(child, cancel, out_thread, err_thread)
+}
+
+fn wait_cancellable_poll(
+    child: &mut std::process::Child,
+    cancel: &Cancel,
+    out_thread: std::thread::JoinHandle<io::Result<Vec<u8>>>,
+    err_thread: std::thread::JoinHandle<io::Result<Vec<u8>>>,
+) -> io::Result<Option<Output>> {
+    loop {
+        if let Some(status) = child.try_wait()? {
+            let stdout = out_thread
+                .join()
+                .map_err(|_| io::Error::other("stdout reader thread panicked"))??;
+            let stderr = err_thread
+                .join()
+                .map_err(|_| io::Error::other("stderr reader thread panicked"))??;
+            return Ok(Some(Output {
+                status,
+                stdout,
+                stderr,
+            }));
+        }
+        if cancel.is_cancelled() {
+            let _ = child.kill();
+            let _ = child.wait()?;
+            drop((out_thread, err_thread));
+            return Ok(None);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
 /// A child process with piped stdout/stderr, for live progress reading.
 /// Take the pipes once (`take_stdout`/`take_stderr`), read them on helper
 /// threads, then `wait`. `kill` stops a running encode.
@@ -435,5 +679,71 @@ mod tests {
         let status = child.wait().unwrap();
         assert!(status.success());
         assert!(out.contains("streamed"), "got: {out:?}");
+    }
+
+    #[test]
+    fn cancellable_run_reports_a_normal_exit() {
+        let cancel = Cancel::new();
+        let out = run_capture_cancellable(
+            Command::new("cmd").args(["/C", "echo cancellable"]),
+            &cancel,
+            |_| false,
+        )
+        .unwrap()
+        .expect("not cancelled");
+        assert!(out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("cancellable"),
+            "stdout: {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+
+    /// A long-running child **directly** (not through `cmd /C`): exactly
+    /// the production shape - dovi_tool, hdr10plus_tool and vspipe are our
+    /// own children, and `cmd` would leave a grandchild holding the pipes.
+    #[cfg(windows)]
+    fn slow_child() -> Command {
+        let mut cmd = Command::new("ping");
+        cmd.args(["-n", "300", "127.0.0.1"]);
+        cmd
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cancel_wakes_a_cancellable_run_immediately() {
+        // `ping -n 300` would run five minutes: the kernel wait must end
+        // the moment the event fires, not when the child does.
+        let cancel = std::sync::Arc::new(Cancel::new());
+        let cancel2 = cancel.clone();
+        let killer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            cancel2.signal();
+        });
+        let at = std::time::Instant::now();
+        let result = run_capture_cancellable(&mut slow_child(), &cancel, |_| false).unwrap();
+        killer.join().unwrap();
+        assert!(result.is_none(), "a cancelled run must report None");
+        let secs = at.elapsed().as_secs_f64();
+        assert!(secs < 10.0, "the cancel took {secs:.1} s to take effect");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cancel_racing_the_spawn_kills_at_registration() {
+        // The register-vs-click race: the flag is already raised when
+        // `on_spawn` runs, so the caller's registration kills the child;
+        // the helper must reap it and report cancelled.
+        let cancel = Cancel::new();
+        cancel.signal();
+        let at = std::time::Instant::now();
+        let result =
+            run_capture_cancellable(&mut slow_child(), &cancel, |pid| kill_pid(pid).is_ok())
+                .unwrap();
+        assert!(
+            result.is_none(),
+            "a killed-at-registration run must report None"
+        );
+        assert!(at.elapsed().as_secs_f64() < 10.0, "reaping took too long");
     }
 }

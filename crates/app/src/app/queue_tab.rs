@@ -6,8 +6,6 @@
 //! Queued jobs never overwrite an existing output: the job fails fast with
 //! a clear message instead of asking mid-chain (no dialog in a sequence).
 
-use std::sync::atomic::Ordering;
-
 use eframe::egui;
 use essencoder_core::job::{self, Job, JobState};
 
@@ -24,7 +22,7 @@ pub struct QueueState {
     /// Keep starting queued jobs until the queue empties or the user cancels.
     pub auto: bool,
     /// Cancel plumbing shared with the encode worker (like the Encode page).
-    pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub cancel: std::sync::Arc<essencoder_runner::Cancel>,
     pub pids: std::sync::Arc<std::sync::Mutex<Vec<u32>>>,
     /// Grain pre-analysis pids, kept apart from `pids` (see EncodeRun).
     pub grain_pids: std::sync::Arc<std::sync::Mutex<Vec<u32>>>,
@@ -40,7 +38,7 @@ impl Default for QueueState {
             selected: None,
             running_id: None,
             auto: false,
-            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            cancel: std::sync::Arc::new(essencoder_runner::Cancel::new()),
             pids: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             grain_pids: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             persist_error: None,
@@ -173,6 +171,17 @@ impl EssenCoderApp {
                     JobState::Running => {
                         // Live progress of the worker (shared with
                         // the Encode page: only one encode runs).
+                        // A silent preparation stage (HDR extraction,
+                        // source indexing) animates instead of counting.
+                        let pre_stage = self
+                            .encode
+                            .progress
+                            .map(|p| p.stage.is_pre_stage())
+                            .unwrap_or(false);
+                        if pre_stage {
+                            ui.ctx()
+                                .request_repaint_after(std::time::Duration::from_millis(90));
+                        }
                         let total = self
                             .encode
                             .progress
@@ -181,12 +190,22 @@ impl EssenCoderApp {
                             .or(self.encode.total_hint)
                             .unwrap_or(0);
                         let done = self.encode.progress.map(|p| p.frames_done).unwrap_or(0);
-                        let frac = if total > 0 {
+                        let frac = if pre_stage {
+                            (ui.input(|i| i.time) as f32 % 1.5) / 1.5
+                        } else if total > 0 {
                             (done as f32 / total as f32).min(1.0)
                         } else {
                             0.0
                         };
                         let text = match self.encode.progress {
+                            Some(p) if pre_stage => {
+                                let elapsed = self
+                                    .encode
+                                    .stage_started_at
+                                    .map(|t| t.elapsed().as_secs())
+                                    .unwrap_or(0);
+                                super::encode_tab::pre_stage_text(&p, elapsed)
+                            }
                             Some(p) => super::encode_tab::progress_text(&p, total, done),
                             None => {
                                 // Long silence here is normal with
@@ -410,7 +429,7 @@ impl EssenCoderApp {
                 job.state = JobState::Running;
             }
             self.queue.running_id = Some(id);
-            self.queue.cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            self.queue.cancel = std::sync::Arc::new(essencoder_runner::Cancel::new());
             self.queue.pids = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             self.queue.grain_pids = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             // The Encode page's live widgets (progress bar + log) display the
@@ -419,6 +438,8 @@ impl EssenCoderApp {
             self.encode.grain_progress = None;
             self.encode.total_hint = None;
             self.encode.started_at = Some(std::time::Instant::now());
+            self.encode.stage_started_at = Some(std::time::Instant::now());
+            self.encode.stage_shown = None;
             self.encode.encoder_log.clear();
             self.encode.command_line = None;
             self.push_log(format!("job #{id} started: {}", output.display()));
@@ -467,7 +488,7 @@ impl EssenCoderApp {
             return;
         };
         self.queue.auto = false;
-        self.queue.cancel.store(true, Ordering::Relaxed);
+        self.queue.cancel.signal();
         // Both slots: an overlapped grain analysis has its own children.
         let mut killed = 0;
         for slot in [&self.queue.pids, &self.queue.grain_pids] {

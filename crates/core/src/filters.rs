@@ -345,6 +345,18 @@ impl FilterSettings {
     }
 }
 
+/// Where LSMAS keeps the index of `source`: its name plus `.lwi`, next to
+/// the file itself (`clip.mkv` -> `clip.mkv.lwi` - verified against the
+/// bundled VapourSynth R82 + vapoursynth-lsmas: the first `vspipe --info`
+/// writes that exact file and prints "Creating lwi index file", a warm
+/// one writes nothing). Existence tells the UI whether the indexing stage
+/// is a slow first run or a quick warm check.
+pub fn lsmas_index_path(source: &std::path::Path) -> std::path::PathBuf {
+    let mut p = source.as_os_str().to_os_string();
+    p.push(".lwi");
+    std::path::PathBuf::from(p)
+}
+
 /// Formats floats the way the plugin manual writes them (1 -> 1.0), with
 /// slider last-bit noise trimmed: dragging to 0.3 stores
 /// 0.30000000000000004, which would land verbatim in the `.vpy` - we round
@@ -599,6 +611,14 @@ mod tests {
         assert!(!vpy.contains("FFT3D"));
         assert!(!vpy.contains("resize"));
         assert!(vpy.contains("clip.set_output()"));
+    }
+
+    #[test]
+    fn lsmas_index_is_the_source_name_plus_lwi() {
+        // The `.lwi` name drives the "first run" label: verified against
+        // the bundled R82 (the first `vspipe --info` writes exactly this).
+        let p = lsmas_index_path(std::path::Path::new(r"C:\video\Sample.mkv"));
+        assert_eq!(p, std::path::Path::new(r"C:\video\Sample.mkv.lwi"));
     }
 
     #[test]

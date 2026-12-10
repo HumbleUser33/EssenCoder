@@ -399,6 +399,12 @@ impl EssenCoderApp {
                     self.encode.command_line = Some(args.join(" "));
                 }
                 WorkerEvent::EncodeProgress(progress) => {
+                    // A stage change restarts the stage clock: the silent
+                    // preparation bars show how long *their* stage runs.
+                    if self.encode.stage_shown != Some(progress.stage) {
+                        self.encode.stage_shown = Some(progress.stage);
+                        self.encode.stage_started_at = Some(std::time::Instant::now());
+                    }
                     self.encode.progress = Some(progress);
                 }
                 WorkerEvent::GrainProgress(progress) => {
@@ -563,6 +569,7 @@ mod tests {
             size_mb: 0.0,
             is_analysis: true,
             stage: ProgressStage::Scoring,
+            first_run: false,
         });
         let ctx = egui::Context::default();
         for grain in [
@@ -641,6 +648,59 @@ mod tests {
                 },
                 Some(300.0),
             );
+        });
+        out.textures_delta.clear();
+    }
+
+    /// The preparation stages (HDR extraction, source indexing) have no
+    /// frames to count: the page must draw the animated lane (and the
+    /// queue row too) whatever the first-run flag says.
+    #[test]
+    fn encode_page_renders_the_pre_stage_bars() {
+        use essencoder_core::progress::{stage_start, stage_start_first_run, ProgressStage};
+        // The labels are the contract with the user: they say what runs.
+        assert_eq!(
+            encode_tab::pre_stage_text(&stage_start(0, ProgressStage::HdrExtract), 12),
+            "extracting the Dolby Vision / HDR10+ metadata - 12 s"
+        );
+        assert_eq!(
+            encode_tab::pre_stage_text(&stage_start_first_run(0, ProgressStage::Indexing), 187),
+            "building the source index (first run only) - 187 s"
+        );
+        assert_eq!(
+            encode_tab::pre_stage_text(&stage_start(0, ProgressStage::Indexing), 1),
+            "checking the source index - 1 s"
+        );
+        // Main page: both preparation stages must draw.
+        let mut app = EssenCoderApp::default();
+        app.encode.running = true;
+        app.encode.stage_started_at = Some(std::time::Instant::now());
+        let ctx = egui::Context::default();
+        for stage in [ProgressStage::HdrExtract, ProgressStage::Indexing] {
+            app.encode.progress = Some(stage_start_first_run(0, stage));
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let ctx = ui.ctx().clone();
+                egui::CentralPanel::default().show(ui, |ui| {
+                    app.page(ui, &ctx, Section::Encode);
+                });
+            });
+            out.textures_delta.clear();
+        }
+        // Queue row: the same lane inside the job list.
+        app.encode.running = false;
+        app.queue.running_id = Some(1);
+        app.queue.jobs = vec![essencoder_core::job::Job {
+            id: 1,
+            source: std::path::PathBuf::from("C:\\v\\Sample.mkv"),
+            output: std::path::PathBuf::from("C:\\v\\Sample.av1.mkv"),
+            settings: essencoder_core::encode::EncodeSettings::default(),
+            state: essencoder_core::job::JobState::Running,
+        }];
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let ctx = ui.ctx().clone();
+            egui::CentralPanel::default().show(ui, |ui| {
+                app.page(ui, &ctx, Section::Encode);
+            });
         });
         out.textures_delta.clear();
     }

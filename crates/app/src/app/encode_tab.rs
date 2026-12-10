@@ -6,9 +6,10 @@ use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
+
+use essencoder_runner::Cancel;
 
 use eframe::egui;
 use essencoder_core::crop::CropSettings;
@@ -100,7 +101,7 @@ pub(crate) struct EncodeRun {
     pub svt_scd: Option<PathBuf>,
     pub job_id: Option<u64>,
     /// Cancel plumbing shared with the worker.
-    pub cancel: Arc<AtomicBool>,
+    pub cancel: Arc<Cancel>,
     pub pids: Arc<Mutex<Vec<u32>>>,
     /// Pids of the grain pre-analysis children only: a stage must never
     /// drain the other stage's slot (they can run concurrently), and
@@ -134,8 +135,13 @@ pub struct EncodeState {
     /// (shown in the "Command line" block; empty until an encode ran).
     pub command_line: Option<String>,
     pub started_at: Option<Instant>,
+    /// When the *current* progress stage started: the silent preparation
+    /// bars count these (`started_at` is the whole job).
+    pub stage_started_at: Option<Instant>,
+    /// Which stage `stage_started_at` belongs to - a stage change resets it.
+    pub stage_shown: Option<essencoder_core::progress::ProgressStage>,
     /// Cancel plumbing shared with the encode worker.
-    pub cancel: Arc<AtomicBool>,
+    pub cancel: Arc<Cancel>,
     /// Pids of all running child processes (encoder + vspipe).
     pub pids: Arc<Mutex<Vec<u32>>>,
     /// Grain pre-analysis pids (kept apart: the analysis can run while
@@ -231,46 +237,73 @@ fn dyn_meta_temp_path(encode_out: &Path, suffix: &str) -> PathBuf {
     encode_out.with_file_name(format!("{stem}.{suffix}"))
 }
 
+/// Outcome of one dynamic-HDR extraction attempt.
+enum LayerOutcome {
+    /// The metadata file is ready to hand to the encoder.
+    Extracted(PathBuf),
+    /// No tool installed, or the tool failed: encode without that layer
+    /// (a logged note, never a failure).
+    Skipped,
+    /// The user pressed Cancel: the whole job must stop now (unlike a tool
+    /// failure, continuing would start an encode the user asked to stop).
+    Cancelled,
+}
+
+/// What one dynamic-HDR extraction is named for: the tool, the layer and
+/// the log line shown when the tool is not installed (bundled so the
+/// helper below keeps a short signature).
+struct LayerSpec<'a> {
+    tool: &'a str,
+    layer: &'a str,
+    missing_msg: &'a str,
+}
+
 /// Runs one dynamic-HDR extraction tool (`dovi_tool` / `hdr10plus_tool`)
 /// and returns its output file on success. Any problem (missing tool,
 /// non-zero exit, empty output) is only logged: the encode continues
-/// without that metadata layer, never fails because of it.
+/// without that metadata layer, never fails because of it. The tool gets a
+/// pid registration so Cancel stops it (see `run_prep_tool`).
 fn extract_dyn_hdr_layer(
     exe: Option<&PathBuf>,
     args: &[String],
     out: &Path,
-    tool: &str,
-    layer: &str,
-    missing_msg: &str,
+    spec: &LayerSpec,
+    prep: &Prep,
     send: &impl Fn(WorkerEvent),
-) -> Option<PathBuf> {
+) -> LayerOutcome {
+    let (tool, layer) = (spec.tool, spec.layer);
     let Some(exe) = exe else {
-        send(WorkerEvent::EncodeLine(missing_msg.to_string()));
-        return None;
+        send(WorkerEvent::EncodeLine(spec.missing_msg.to_string()));
+        return LayerOutcome::Skipped;
     };
     send(WorkerEvent::EncodeLine(format!(
         "extracting {layer}: {tool} {}",
         args.join(" ")
     )));
-    match essencoder_runner::run_capture(std::process::Command::new(exe).args(args)) {
-        Ok(o) if o.status.success() && out.is_file() => Some(out.to_path_buf()),
-        Ok(o) => {
-            send(WorkerEvent::EncodeLine(format!(
-                "{tool} failed ({}): encoding without {layer}",
-                String::from_utf8_lossy(&o.stderr)
-                    .lines()
-                    .next()
-                    .unwrap_or("no output")
-            )));
-            None
-        }
+    let mut cmd = Command::new(exe);
+    cmd.args(args);
+    let run = match run_prep_tool(&mut cmd, prep) {
+        Ok(Some(o)) => o,
+        // Cancelled mid-extraction: stop, do not fall through as "no layer".
+        Ok(None) => return LayerOutcome::Cancelled,
         Err(err) => {
             send(WorkerEvent::EncodeLine(format!(
                 "could not start {tool} ({err}): encoding without {layer}"
             )));
-            None
+            return LayerOutcome::Skipped;
         }
+    };
+    if run.status.success() && out.is_file() {
+        return LayerOutcome::Extracted(out.to_path_buf());
     }
+    send(WorkerEvent::EncodeLine(format!(
+        "{tool} failed ({}): encoding without {layer}",
+        String::from_utf8_lossy(&run.stderr)
+            .lines()
+            .next()
+            .unwrap_or("no output")
+    )));
+    LayerOutcome::Skipped
 }
 
 /// Re-compute the Dolby Vision L5 active-area metadata for a cropped
@@ -284,16 +317,25 @@ fn guard_dovi_crop(
     crop: &CropSettings,
     encode_out: &Path,
     dyn_temps: &mut Vec<PathBuf>,
+    prep: &Prep,
     send: &impl Fn(WorkerEvent),
 ) -> Option<PathBuf> {
+    // Cancel-aware: the pids are registered, so a click kills a call in
+    // flight. A kill reports an error here (the layer is dropped), and the
+    // caller's cancel check right after this stops the job.
     let run = |args: &[&str]| -> Result<String, String> {
-        match essencoder_runner::run_capture(std::process::Command::new(dovi_tool).args(args)) {
-            Ok(o) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout).into_owned()),
-            Ok(o) => Err(String::from_utf8_lossy(&o.stderr)
+        let mut cmd = Command::new(dovi_tool);
+        cmd.args(args);
+        match run_prep_tool(&mut cmd, prep) {
+            Ok(Some(o)) if o.status.success() => {
+                Ok(String::from_utf8_lossy(&o.stdout).into_owned())
+            }
+            Ok(Some(o)) => Err(String::from_utf8_lossy(&o.stderr)
                 .lines()
                 .next()
                 .unwrap_or("failed")
                 .to_string()),
+            Ok(None) => Err("cancelled".to_string()),
             Err(err) => Err(format!("could not start dovi_tool: {err}")),
         }
     };
@@ -411,7 +453,7 @@ struct GrainPass<'a> {
     dims: (u32, u32),
     encode_out: &'a Path,
     dyn_temps: &'a mut Vec<PathBuf>,
-    cancel: &'a std::sync::atomic::AtomicBool,
+    cancel: &'a Cancel,
     /// Grain's own pid slot (never the pipeline/scoring one): the two
     /// stages may run concurrently and each drains only its own list.
     pids: &'a std::sync::Mutex<Vec<u32>>,
@@ -431,14 +473,41 @@ struct GrainPass<'a> {
 /// (the cancel side stores the flag *before* draining, which makes the
 /// two orders cover each other with no gap). Returns true when the pid was
 /// killed here.
-fn register_pid(
+pub(super) fn register_pid(
     pids: &std::sync::Mutex<Vec<u32>>,
-    cancel: &std::sync::atomic::AtomicBool,
+    cancel: &Cancel,
     pid: u32,
     kill: &dyn Fn(u32) -> bool,
 ) -> bool {
     pids.lock().unwrap().push(pid);
-    cancel.load(std::sync::atomic::Ordering::Relaxed) && kill(pid)
+    cancel.is_cancelled() && kill(pid)
+}
+
+/// The two pieces every silent preparation tool needs to be cancellable:
+/// the flag a Cancel click raises and the pid list the kill walk drains.
+/// Bundled so the prep helpers keep a short signature.
+pub(super) struct Prep<'a> {
+    pub cancel: &'a Cancel,
+    pub pids: &'a Mutex<Vec<u32>>,
+}
+
+/// Runs one **silent** preparation tool (`dovi_tool`, `hdr10plus_tool`,
+/// `vspipe --info`): the tools print nothing per frame, so without this the
+/// bar would sit frozen and Cancel could not reach them. The pid goes into
+/// the caller's slot (with the spawn-vs-click guard), and the child is
+/// killed the instant Cancel fires - no polling on Windows: the wait sleeps
+/// in the kernel on both handles (`essencoder_runner::Cancel`).
+/// `Ok(None)` means cancelled: the caller must abort the job, not treat it
+/// as a tool failure.
+pub(super) fn run_prep_tool(
+    cmd: &mut Command,
+    prep: &Prep,
+) -> std::io::Result<Option<std::process::Output>> {
+    essencoder_runner::run_capture_cancellable(cmd, prep.cancel, |pid| {
+        register_pid(prep.pids, prep.cancel, pid, &|p| {
+            essencoder_runner::kill_pid(p).is_ok()
+        })
+    })
 }
 
 impl GrainPass<'_> {
@@ -462,7 +531,7 @@ fn grain_table_pass(g: &mut GrainPass) -> Option<PathBuf> {
     // A cancel raised while the earlier stages ran (or while a
     // non-killable `run_capture` step was starting): do not even spin
     // the analysis up.
-    if g.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+    if g.cancel.is_cancelled() {
         return None;
     }
     let line = |m: String| (g.send)(WorkerEvent::EncodeLine(m));
@@ -616,7 +685,7 @@ fn grain_table_pass(g: &mut GrainPass) -> Option<PathBuf> {
         None
     };
 
-    if g.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+    if g.cancel.is_cancelled() {
         return None;
     }
 
@@ -795,6 +864,7 @@ fn grain_table_pass(g: &mut GrainPass) -> Option<PathBuf> {
                         size_mb: 0.0,
                         is_analysis: true,
                         stage: essencoder_core::progress::ProgressStage::GrainTable,
+                        first_run: false,
                     };
                     (send)(if grain_lane {
                         WorkerEvent::GrainProgress(p)
@@ -855,13 +925,14 @@ fn grain_table_pass(g: &mut GrainPass) -> Option<PathBuf> {
             size_mb: 0.0,
             is_analysis: true,
             stage: essencoder_core::progress::ProgressStage::GrainTable,
+            first_run: false,
         });
     }
 
     // Drop the producer handle explicitly (its process ends with the pipe).
     drop(producer);
 
-    if g.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+    if g.cancel.is_cancelled() {
         // The killed children make the exit status look like an analysis
         // failure, and the last stderr line is often an unrelated warning:
         // say plainly what happened, and let the caller end the job.
@@ -1072,6 +1143,48 @@ pub(super) fn grain_progress_ui(ui: &mut egui::Ui, p: EncodeProgress, width: Opt
     let mut bar = egui::ProgressBar::new((done as f32 / total as f32).min(1.0))
         .text(progress_text(&p, total, done))
         .fill(egui::Color32::from_rgb(96, 140, 190));
+    if let Some(w) = width {
+        bar = bar.desired_width(w);
+    }
+    ui.add(bar);
+}
+
+/// Label of a preparation stage (a silent child process): what runs, and
+/// for how long - there are no frames to count there.
+pub(super) fn pre_stage_text(p: &EncodeProgress, elapsed_s: u64) -> String {
+    let what = match p.stage {
+        essencoder_core::progress::ProgressStage::HdrExtract => {
+            "extracting the Dolby Vision / HDR10+ metadata"
+        }
+        essencoder_core::progress::ProgressStage::Indexing if p.first_run => {
+            "building the source index (first run only)"
+        }
+        essencoder_core::progress::ProgressStage::Indexing => "checking the source index",
+        // Not reached: only the pre-stages render through here.
+        _ => "preparing",
+    };
+    format!("{what} - {elapsed_s} s")
+}
+
+/// Draws the bar of a preparation stage. Those tools print nothing per
+/// frame, so rather than a frozen 0 % the bar sweeps and the label counts
+/// the seconds: a slow first index (minutes on a big file) then visibly
+/// works, and Cancel - which now reaches these children - is clearly aimed
+/// at something live.
+pub(super) fn pre_stage_ui(
+    ui: &mut egui::Ui,
+    p: &EncodeProgress,
+    elapsed_s: u64,
+    width: Option<f32>,
+) {
+    // A silent stage sends no events, so nothing else would repaint it:
+    // ask for the frame that keeps the sweep and the seconds moving.
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(90));
+    let frac = (ui.input(|i| i.time) as f32 % 1.5) / 1.5;
+    let mut bar = egui::ProgressBar::new(frac)
+        .text(pre_stage_text(p, elapsed_s))
+        .fill(egui::Color32::from_rgb(120, 150, 190));
     if let Some(w) = width {
         bar = bar.desired_width(w);
     }
@@ -1530,6 +1643,19 @@ impl EssenCoderApp {
     }
 
     fn main_progress_ui(&self, ui: &mut egui::Ui) {
+        // Preparation stages (HDR extraction, source indexing): silent
+        // children, so their own animated lane instead of a frozen 0 %.
+        if let Some(p) = self.encode.progress {
+            if p.stage.is_pre_stage() {
+                let elapsed = self
+                    .encode
+                    .stage_started_at
+                    .map(|t| t.elapsed().as_secs())
+                    .unwrap_or(0);
+                pre_stage_ui(ui, &p, elapsed, None);
+                return;
+            }
+        }
         let total = self
             .encode
             .progress
@@ -1663,9 +1789,11 @@ impl EssenCoderApp {
         self.encode.total_hint = None;
         self.encode.done_msg = None;
         self.encode.started_at = Some(Instant::now());
+        self.encode.stage_started_at = Some(Instant::now());
+        self.encode.stage_shown = None;
         self.encode.encoder_log.clear();
         self.encode.command_line = None;
-        self.encode.cancel = Arc::new(AtomicBool::new(false));
+        self.encode.cancel = Arc::new(Cancel::new());
         self.encode.pids = Arc::new(Mutex::new(Vec::new()));
 
         self.push_log(format!(
@@ -1827,6 +1955,22 @@ pub(crate) fn spawn_worker(
                 log_path: log.path.clone().unwrap_or_default(),
             })));
         };
+        // A Cancel click during a preparation stage (HDR extraction, source
+        // indexing) ends the job here - the same "Cancelled" report shape
+        // the later stages use, so the queue and the page show one story.
+        let fail_cancelled = |stage: &str, output: &Path| {
+            log.line(&format!("FAILED: cancelled during {stage}"));
+            send(WorkerEvent::EncodeDone(Box::new(EncodeDoneReport {
+                cancelled: true,
+                ok: false,
+                why: format!("cancelled during {stage}"),
+                output: output.to_path_buf(),
+                size_bytes: 0,
+                secs: started.elapsed().as_secs(),
+                job_id,
+                log_path: log.path.clone().unwrap_or_default(),
+            })));
+        };
 
         // Queued jobs carry no cached probe: fetch the dimensions
         // (needed by the filters), the frame count (progress total),
@@ -1961,20 +2105,40 @@ pub(crate) fn spawn_worker(
         let mut dyn_temps: Vec<PathBuf> = Vec::new();
         let hdr_info = video.as_ref().map(|v| v.hdr.clone()).unwrap_or_default();
         let plan = essencoder_core::encode::dynamic_hdr_plan(&hdr_info, sample.is_some());
+        // The extraction lane: the tools print nothing, so the bar says
+        // what is running (and Cancel can reach them, `run_prep_tool`).
+        let prep = Prep {
+            cancel: &cancel,
+            pids: &pid_slot,
+        };
+        if plan.extract_rpu || plan.extract_hdr10plus {
+            send(WorkerEvent::EncodeProgress(
+                essencoder_core::progress::stage_start(
+                    0,
+                    essencoder_core::progress::ProgressStage::HdrExtract,
+                ),
+            ));
+        }
         if plan.extract_rpu {
             let out = dyn_meta_temp_path(&encode_out, "dvtemp.rpu");
             let a = essencoder_core::encode::dovi_extract_args(&source, &out);
-            if let Some(p) = extract_dyn_hdr_layer(
-                dovi_tool.as_ref(),
-                &a,
-                &out,
-                "dovi_tool",
-                "the DV layer",
-                "Dolby Vision source but dovi_tool is not installed: encoding without the DV layer",
-                &send,
-            ) {
-                dyn_hdr.rpu = Some(p.clone());
-                dyn_temps.push(p);
+            let spec = LayerSpec {
+                tool: "dovi_tool",
+                layer: "the DV layer",
+                missing_msg: "Dolby Vision source but dovi_tool is not installed: \
+                              encoding without the DV layer",
+            };
+            match extract_dyn_hdr_layer(dovi_tool.as_ref(), &a, &out, &spec, &prep, &send) {
+                LayerOutcome::Extracted(p) => {
+                    dyn_hdr.rpu = Some(p.clone());
+                    dyn_temps.push(p);
+                }
+                LayerOutcome::Skipped => {}
+                LayerOutcome::Cancelled => {
+                    clean_dyn_temps(&dyn_temps);
+                    fail_cancelled("the HDR metadata extraction", &output);
+                    return;
+                }
             }
         }
         // Crop guard: the encoder copies RPUs verbatim, so a cropped
@@ -1990,6 +2154,7 @@ pub(crate) fn spawn_worker(
                         &settings.filters.crop,
                         &encode_out,
                         &mut dyn_temps,
+                        &prep,
                         &send,
                     ) {
                         Some(updated) => dyn_hdr.rpu = Some(updated),
@@ -1997,22 +2162,36 @@ pub(crate) fn spawn_worker(
                     }
                 }
             }
+            // A click during the guard killed one of its calls, which only
+            // dropped the layer: stop rather than ship an encode the user
+            // asked to cancel (or one missing the layer they wanted).
+            if cancel.is_cancelled() {
+                clean_dyn_temps(&dyn_temps);
+                fail_cancelled("the Dolby Vision crop check", &output);
+                return;
+            }
         }
         if plan.extract_hdr10plus {
             let out = dyn_meta_temp_path(&encode_out, "hdr10plus-temp.json");
             let a = essencoder_core::encode::hdr10plus_extract_args(&source, &out);
-            if let Some(p) = extract_dyn_hdr_layer(
-                    hdr10plus_tool.as_ref(),
-                    &a,
-                    &out,
-                    "hdr10plus_tool",
-                    "the HDR10+ layer",
-                    "HDR10+ source but hdr10plus_tool is not installed: encoding without the dynamic layer",
-                    &send,
-                ) {
+            let spec = LayerSpec {
+                tool: "hdr10plus_tool",
+                layer: "the HDR10+ layer",
+                missing_msg: "HDR10+ source but hdr10plus_tool is not installed: \
+                              encoding without the dynamic layer",
+            };
+            match extract_dyn_hdr_layer(hdr10plus_tool.as_ref(), &a, &out, &spec, &prep, &send) {
+                LayerOutcome::Extracted(p) => {
                     dyn_hdr.hdr10plus_json = Some(p.clone());
                     dyn_temps.push(p);
                 }
+                LayerOutcome::Skipped => {}
+                LayerOutcome::Cancelled => {
+                    clean_dyn_temps(&dyn_temps);
+                    fail_cancelled("the HDR metadata extraction", &output);
+                    return;
+                }
+            }
         }
         if sample.is_some()
             && (hdr_info.dovi_profile.is_some() || hdr_info.dovi_rpu_present || hdr_info.hdr10_plus)
@@ -2250,7 +2429,7 @@ pub(crate) fn spawn_worker(
         // the killed children made grain_table_pass report "failed -
         // encoding without it", which used to fall through and start the
         // final pass, forcing the user to cancel a second time.
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.is_cancelled() {
             clean_dyn_temps(&dyn_temps);
             log.line("FAILED: cancelled during the grain table pre-analysis");
             send(WorkerEvent::EncodeDone(Box::new(EncodeDoneReport {
@@ -2332,7 +2511,23 @@ pub(crate) fn spawn_worker(
             // Preflight: let vspipe evaluate the script once with --info.
             // A bad source (locked by an encode still running, a stale or
             // corrupt .lwi index) then fails here with a readable message
-            // instead of a broken stream reaching the encoder.
+            // instead of a broken stream reaching the encoder. This call
+            // also *builds* the LSMAS index when the source has none, so it
+            // gets its own bar (and Cancel, `run_prep_tool`): on a big file
+            // that first index is real minutes, and a frozen bar there used
+            // to look like a hang.
+            let index_first_run = !essencoder_core::filters::lsmas_index_path(&source).exists();
+            send(WorkerEvent::EncodeProgress(if index_first_run {
+                essencoder_core::progress::stage_start_first_run(
+                    0,
+                    essencoder_core::progress::ProgressStage::Indexing,
+                )
+            } else {
+                essencoder_core::progress::stage_start(
+                    0,
+                    essencoder_core::progress::ProgressStage::Indexing,
+                )
+            }));
             send(WorkerEvent::EncodeLine(
                 "checking filter pipeline (vspipe --info, first run builds the source index)..."
                     .to_string(),
@@ -2344,8 +2539,13 @@ pub(crate) fn spawn_worker(
             path_env.push(";");
             path_env.push(std::env::var_os("PATH").unwrap_or_default());
             info_cmd.env("PATH", path_env);
-            match info_cmd.output() {
-                Ok(out) if out.status.success() => {
+            match run_prep_tool(&mut info_cmd, &prep) {
+                Ok(None) => {
+                    clean_dyn_temps(&dyn_temps);
+                    fail_cancelled("the source indexing", &output);
+                    return;
+                }
+                Ok(Some(out)) if out.status.success() => {
                     // Log the clip geometry vspipe actually sees: a
                     // mismatch with the ffprobe hint explains odd
                     // progress totals later on.
@@ -2356,7 +2556,7 @@ pub(crate) fn spawn_worker(
                         }
                     }
                 }
-                Ok(out) => {
+                Ok(Some(out)) => {
                     let err = String::from_utf8_lossy(&out.stderr);
                     let detail = err
                         .lines()
@@ -2488,7 +2688,7 @@ pub(crate) fn spawn_worker(
             }
         });
         let status = child.wait();
-        let cancelled = cancel.load(Ordering::Relaxed);
+        let cancelled = cancel.is_cancelled();
         log.line(&format!(
             "encoder exited: {status:?} (cancel requested: {cancelled})"
         ));
@@ -2518,7 +2718,7 @@ pub(crate) fn spawn_worker(
         // re-encoded: -c copy). TrueHD, DTS/DTS-HD, E-AC-3 and PGS are
         // invalid in WebM but fine in Matroska.
         if let Some(final_out) = &mux_target {
-            if ok && !cancel.load(Ordering::Relaxed) {
+            if ok && !cancel.is_cancelled() {
                 let ffmpeg = ffprobe
                     .as_ref()
                     .map(|p| p.with_file_name("ffmpeg.exe"))
@@ -2603,7 +2803,7 @@ pub(crate) fn spawn_worker(
                 let _ = std::fs::remove_file(&encode_out);
             }
         }
-        let cancelled = cancelled || cancel.load(Ordering::Relaxed);
+        let cancelled = cancelled || cancel.is_cancelled();
         // The extracted dynamic-HDR files are done with (the encoder
         // read them during the encode).
         for p in &dyn_temps {
@@ -2635,7 +2835,7 @@ impl EssenCoderApp {
         if !self.encode.running {
             return;
         }
-        self.encode.cancel.store(true, Ordering::Relaxed);
+        self.encode.cancel.signal();
         // Both slots: an overlapped grain analysis has its own children.
         let mut killed = 0;
         for slot in [&self.encode.pids, &self.encode.grain_pids] {
@@ -2714,9 +2914,8 @@ mod tests {
 
     #[test]
     fn register_pid_self_kills_when_cancel_arrives_at_registration() {
-        use std::sync::atomic::{AtomicBool, Ordering};
         let pids: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
-        let cancel = AtomicBool::new(false);
+        let cancel = Cancel::new();
         let killed: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
         let kill = |pid: u32| {
             killed.lock().unwrap().push(pid);
@@ -2728,7 +2927,7 @@ mod tests {
         );
         // The click landed between spawn and registration: the cancel
         // side already drained, only the self-kill can catch this pid.
-        cancel.store(true, Ordering::Relaxed);
+        cancel.signal();
         assert!(
             register_pid(&pids, &cancel, 11, &kill),
             "cancel raced in: the pass must kill its own child"
