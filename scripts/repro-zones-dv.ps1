@@ -150,10 +150,10 @@ $frames = Get-FrameCount $Dv
 Write-Host "DV source: $($Dv | Split-Path -Leaf) - $frames frames"
 
 $steps = [ordered]@{
-    'd-real'  = @{ zones = [math]::Max(2, [math]::Round($frames / 110)); grain = '"grain": { "mode": "Off" },'; win = $WindowSecs }
-    'd-mid'   = @{ zones = [math]::Min(250, [math]::Floor($frames / 2)); grain = '"grain": { "mode": "Off" },'; win = $WindowSecs }
-    'd-dense' = @{ zones = 1000; grain = '"grain": { "mode": "Off" },'; win = $WindowSecs }
-    't-trio'  = @{ zones = 1000; grain = '"grain": { "mode": "Table" },'; win = ($WindowSecs + 600) }
+    'd-real'  = @{ zones = [math]::Max(2, [math]::Round($frames / 110)); grain = ', "grain": { "mode": "Off" }'; win = $WindowSecs }
+    'd-mid'   = @{ zones = [math]::Min(250, [math]::Floor($frames / 2)); grain = ', "grain": { "mode": "Off" }'; win = $WindowSecs }
+    'd-dense' = @{ zones = 1000; grain = ', "grain": { "mode": "Off" }'; win = $WindowSecs }
+    't-trio'  = @{ zones = 1000; grain = ', "grain": { "mode": "Table" }'; win = ($WindowSecs + 600) }
 }
 
 $results = @{}
@@ -170,13 +170,13 @@ try {
     # Control: dense zones without DV (the config alone must be harmless).
     if ($Ctrl) {
         Write-Host "c-ctrl : zones=1000 on non-DV $((Split-Path $Ctrl -Leaf))"
-        Write-Job 'c-ctrl' $Ctrl 1000 (Get-FrameCount $Ctrl) '"grain": { "mode": "Off" },'
+        Write-Job 'c-ctrl' $Ctrl 1000 (Get-FrameCount $Ctrl) ', "grain": { "mode": "Off" }'
         $results['c-ctrl'] = Invoke-Run 'c-ctrl' $WindowSecs
     }
     else { Write-Host "control skipped (no non-DV file found)" }
     # Grain table + DV without zones.
     Write-Host 't-grain : grain Table only (no zones)'
-    Write-Job 't-grain' $Dv 0 (Get-FrameCount $Dv) '"grain": { "mode": "Table" },'
+    Write-Job 't-grain' $Dv 0 (Get-FrameCount $Dv) ', "grain": { "mode": "Table" }'
     $results['t-grain'] = Invoke-Run 't-grain' ($WindowSecs + 600)
 }
 finally {
