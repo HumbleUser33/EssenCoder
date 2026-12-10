@@ -16,3 +16,7 @@ essencoder-core.workspace = true
 essencoder-runner.workspace = true
 essencoder-tools.workspace = true
 rfd = "0.18"
+
+[build-dependencies]
+# Build-time only: compiles resources/EssenCoder.rc (the exe icon).
+embed-resource = "3.0"
