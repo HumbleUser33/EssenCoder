@@ -674,6 +674,57 @@ pub fn zones_to_arg(zones: &[Zone]) -> Option<String> {
     )
 }
 
+/// Hard character limit for the `--zones` argument value.
+///
+/// SvtAv1EncApp copies every command-line value into a fixed
+/// 2048-byte buffer (`COMMAND_LINE_MAX_SIZE` in `app_config.c`) with
+/// `strcpy_s`: a value longer than 2047 characters trips the CRT
+/// parameter check and the encoder `__fastfail`s with `0xc0000409`
+/// before encoding starts. Measured on v4.3.1-fast (2024 chars
+/// encode, 2049 chars crash the process); keep a little margin.
+/// See `docs/report-zones-2048-crash.md`.
+pub const ZONES_ARG_MAX_CHARS: usize = 2000;
+
+/// Merges adjacent zones until the `--zones` argument fits `max_len`
+/// characters (see [`ZONES_ARG_MAX_CHARS`]).
+///
+/// Each merge takes the neighbouring pair with the smallest quality
+/// gap (ties: the shorter combined span) and replaces it with one
+/// zone whose quality is the span-weighted mean, rounded to a quarter
+/// step. Frame coverage is preserved: the first start, the last end
+/// and gapless continuity are identical before and after. Lists that
+/// already fit come back unchanged.
+pub fn fit_zones_arg(zones: &[Zone], max_len: usize) -> Vec<Zone> {
+    let mut out: Vec<Zone> = zones.to_vec();
+    while out.len() > 1 && zones_to_arg(&out).is_some_and(|s| s.len() > max_len) {
+        // Nearest-quality neighbouring pair to fuse.
+        let mut best = 0usize;
+        let mut best_gap = f64::MAX;
+        let mut best_len = u64::MAX;
+        for i in 0..out.len() - 1 {
+            let (a, b) = (out[i], out[i + 1]);
+            let gap = (a.quality - b.quality).abs();
+            let len = a.end.saturating_sub(a.start) + b.end.saturating_sub(b.start) + 2;
+            if gap < best_gap || (gap == best_gap && len < best_len) {
+                best = i;
+                best_gap = gap;
+                best_len = len;
+            }
+        }
+        let (a, b) = (out[best], out[best + 1]);
+        let la = a.end.saturating_sub(a.start) + 1;
+        let lb = b.end.saturating_sub(b.start) + 1;
+        let mean = (a.quality * la as f64 + b.quality * lb as f64) / (la + lb) as f64;
+        out[best] = Zone {
+            start: a.start,
+            end: b.end,
+            quality: (mean * 4.0).round() / 4.0,
+        };
+        out.remove(best + 1);
+    }
+    out
+}
+
 /// Builds the full SvtAv1EncApp argument vector (excluding argv[0]).
 ///
 /// `sample` is set for a test encode (`--skip`/`--frames`).
@@ -828,7 +879,11 @@ pub fn build_encode_args(
             args.extend(["--tbr".into(), settings.target_bitrate.to_string()]);
         }
     }
-    if let Some(zones) = zones_to_arg(&settings.zones) {
+    // Defensive fit: the encoder fastfails on any option value over
+    // 2047 chars (see ZONES_ARG_MAX_CHARS) - covers zone lists that
+    // arrived through old queue files, not just fresh Auto-Boost runs.
+    let zones = fit_zones_arg(&settings.zones, ZONES_ARG_MAX_CHARS);
+    if let Some(zones) = zones_to_arg(&zones) {
         args.extend(["--zones".into(), zones]);
     }
     args.extend(settings.grain.build_args());
@@ -1376,6 +1431,130 @@ mod tests {
         assert!(joined.contains("--film-grain -1"), "{joined}");
         assert!(joined.contains("--fgs-multiplier 1.25"), "{joined}");
         assert!(joined.contains("--fgs-seed 4242"), "{joined}");
+    }
+
+    #[test]
+    fn fit_zones_arg_keeps_short_lists() {
+        let z = vec![
+            Zone {
+                start: 0,
+                end: 9,
+                quality: 30.0,
+            },
+            Zone {
+                start: 10,
+                end: 19,
+                quality: 35.0,
+            },
+        ];
+        assert_eq!(fit_zones_arg(&z, ZONES_ARG_MAX_CHARS), z);
+        assert_eq!(fit_zones_arg(&[], ZONES_ARG_MAX_CHARS), []);
+    }
+
+    #[test]
+    fn fit_zones_arg_merges_the_nearest_pair_first() {
+        let z = vec![
+            Zone {
+                start: 0,
+                end: 9,
+                quality: 30.0,
+            },
+            Zone {
+                start: 10,
+                end: 19,
+                quality: 30.0,
+            },
+            Zone {
+                start: 20,
+                end: 29,
+                quality: 45.0,
+            },
+        ];
+        // "0,9,30;10,19,30;20,29,45" = 29 chars: a limit of 20 forces
+        // exactly one merge, and it must be the identical-quality pair.
+        let f = fit_zones_arg(&z, 20);
+        assert_eq!(f.len(), 2);
+        assert_eq!(
+            f[0],
+            Zone {
+                start: 0,
+                end: 19,
+                quality: 30.0
+            }
+        );
+        assert_eq!(f[1], z[2]);
+    }
+
+    #[test]
+    fn fit_zones_arg_fits_a_movie_sized_list() {
+        // The scale of the crashing feature film: 1378 zones over
+        // 151248 frames, ~110 frames each, 0.25-step CRFs.
+        let mut z = Vec::new();
+        let mut start = 0u64;
+        for i in 0..1378u64 {
+            let end = (start + 109).min(151247);
+            z.push(Zone {
+                start,
+                end,
+                quality: 30.0 + (i % 32) as f64 * 0.25,
+            });
+            start = end + 1;
+        }
+        assert!(zones_to_arg(&z).unwrap().len() > ZONES_ARG_MAX_CHARS);
+        let f = fit_zones_arg(&z, ZONES_ARG_MAX_CHARS);
+        let arg = zones_to_arg(&f).unwrap();
+        assert!(arg.len() <= ZONES_ARG_MAX_CHARS, "arg len {}", arg.len());
+        assert!(f.len() < z.len());
+        // Coverage preserved: same ends, no gaps, no overlaps.
+        assert_eq!(f.first().unwrap().start, z.first().unwrap().start);
+        assert_eq!(f.last().unwrap().end, z.last().unwrap().end);
+        for w in f.windows(2) {
+            assert_eq!(w[0].end + 1, w[1].start);
+        }
+        // Quality stays inside the input range and on quarter steps.
+        let (lo, hi) = z.iter().fold((f64::MAX, f64::MIN), |(lo, hi), q| {
+            (lo.min(q.quality), hi.max(q.quality))
+        });
+        assert!(f
+            .iter()
+            .all(|q| q.quality >= lo - 1e-9 && q.quality <= hi + 1e-9));
+        assert!(f
+            .iter()
+            .all(|q| (q.quality * 4.0 - (q.quality * 4.0).round()).abs() < 1e-9));
+    }
+
+    #[test]
+    fn build_encode_args_fits_giant_zone_lists() {
+        // Zone lists loaded from pre-fix queue files must never reach
+        // the encoder over the strcpy_s limit either.
+        let mut s = settings();
+        s.zones = (0..500u64)
+            .map(|i| Zone {
+                start: i * 3,
+                end: i * 3 + 2,
+                quality: 30.0 + (i % 8) as f64 * 0.25,
+            })
+            .collect();
+        let args = build_encode_args(
+            &s,
+            std::path::Path::new("in.mkv"),
+            std::path::Path::new("out.webm"),
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        let zone_arg = args
+            .windows(2)
+            .find(|w| w[0] == "--zones")
+            .map(|w| w[1].clone())
+            .expect("--zones present");
+        assert!(
+            zone_arg.len() <= ZONES_ARG_MAX_CHARS,
+            "len {}",
+            zone_arg.len()
+        );
     }
 
     #[test]

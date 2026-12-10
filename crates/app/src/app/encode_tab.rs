@@ -14,8 +14,8 @@ use essencoder_runner::Cancel;
 use eframe::egui;
 use essencoder_core::crop::CropSettings;
 use essencoder_core::encode::{
-    build_encode_args, build_mux_args, custom_args_problem, parse_custom_args, Container,
-    GrainMode, RateControl, SampleRange,
+    build_encode_args, build_mux_args, custom_args_problem, fit_zones_arg, parse_custom_args,
+    Container, GrainMode, RateControl, SampleRange, ZONES_ARG_MAX_CHARS,
 };
 use essencoder_core::filters::{render_vpy, FilterOrder, FilterSettings};
 use essencoder_core::probe::VideoInfo;
@@ -2472,8 +2472,21 @@ pub(crate) fn spawn_worker(
             };
             match boost_outcome {
                 Ok(zones) => {
-                    log.line(&format!("auto-boost: applying {} zones", zones.len()));
-                    settings.zones = zones;
+                    // The encoder fastfails on any option value over
+                    // 2047 chars: merge the generated list down first,
+                    // visibly for the user (build_encode_args fits again
+                    // defensively, so zone-loaded queue jobs are safe too).
+                    let fitted = fit_zones_arg(&zones, ZONES_ARG_MAX_CHARS);
+                    if fitted.len() < zones.len() {
+                        log.line(&format!(
+                            "auto-boost: {} zones merged into {} (the encoder aborts above {} zones-argument characters)",
+                            zones.len(),
+                            fitted.len(),
+                            ZONES_ARG_MAX_CHARS
+                        ));
+                    }
+                    log.line(&format!("auto-boost: applying {} zones", fitted.len()));
+                    settings.zones = fitted;
                 }
                 Err(why) => {
                     clean_dyn_temps(&dyn_temps);
