@@ -103,11 +103,14 @@ starting, having consumed ~17 input frames:
 
 The failure was not caused by the front end (no cancel, its process kept
 running and logged everything) and did not reproduce in the 48-frame
-minimal repro above, so this is scale-dependent - the uninitialized
-`start_frame` values are cosmetic with 1 zone, and at least as
-`__fastfail` material with ~1378. Not yet isolated between the zone
-count, this particular RPU, and the concurrent `--fgs-table`; a
-controlled repro is being built (DV source, long slice, option
-bisecting). The user also reports the same failure mode on the final
-pass of the same film with an earlier front-end release, i.e. with the
-same encoder options.
+minimal repro above, so this is scale-dependent.
+
+**Resolution 2026-12-10:** the crash has nothing to do with Dolby
+Vision after all - a controlled repro (1000 zones on a *non*-DV source
+crashes, 250 zones with DV crash, the same 250-zone line through the
+app's own pipe crashes, and the direct CLI crashes at any option value
+over 2047 characters) pinned it on the encoder CLI's fixed
+2048-byte option buffer (`COMMAND_LINE_MAX_SIZE` + `strcpy_s` in
+`app_config.c`) fast-failing on long values. Full minimal repro in
+`docs/report-zones-2048-crash.md`; the `Parsed zones` misprint above
+is a separate, cosmetic bug.
