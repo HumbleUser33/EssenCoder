@@ -70,20 +70,43 @@ pub fn discover_tools_parallel(
 ) -> Vec<ToolStatus> {
     let count = manifest.tools.len();
     let (tx, rx) = std::sync::mpsc::channel::<(usize, ToolStatus)>();
-    std::thread::scope(|scope| {
-        for (index, (id, info)) in manifest.tools.iter().enumerate() {
-            let tx = tx.clone();
-            scope.spawn(move || {
-                // A closed channel only means the app vanished mid-scan.
-                tx.send((index, probe(id, info, tools_root))).ok();
-            });
-        }
-    });
+    // Plain threads (not thread::scope): the receive loop below runs while
+    // they are still working, so answers stream in one by one instead of
+    // all arriving when the slowest probe ends. A panic in one thread only
+    // loses that row - the join below turns it into a failure entry.
+    let handles: Vec<_> = manifest
+        .tools
+        .iter()
+        .enumerate()
+        .map(|(index, (id, info))| {
+            let (tx, id, info, tools_root) = (
+                tx.clone(),
+                id.clone(),
+                info.clone(),
+                tools_root.to_path_buf(),
+            );
+            // A closed channel only means the app vanished mid-scan.
+            (
+                index,
+                std::thread::spawn(move || tx.send((index, probe(&id, &info, &tools_root))).ok()),
+            )
+        })
+        .collect();
     drop(tx);
     let mut slots: Vec<Option<ToolStatus>> = (0..count).map(|_| None).collect();
     for (index, status) in rx {
         on_status(index, status.clone());
         slots[index] = Some(status);
+    }
+    for (index, handle) in handles {
+        if handle.join().is_err() && slots[index].is_none() {
+            let (id, info) = manifest.tools.iter().nth(index).unwrap();
+            let mut s = placeholder_status(id, info);
+            s.scanning = false;
+            s.detail = "version probe failed: the scan thread died".to_string();
+            on_status(index, s.clone());
+            slots[index] = Some(s);
+        }
     }
     slots
         .into_iter()

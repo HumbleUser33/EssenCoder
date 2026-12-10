@@ -190,7 +190,10 @@ impl Default for EssenCoderApp {
             variants: Vec::new(),
             busy: None,
             progress_bytes: 0,
-            scan_busy: true,
+            // false on purpose: start_tools_scan (called right after
+            // construction) sets it - a pre-set true would make its
+            // "one scan at a time" guard skip the very first scan.
+            scan_busy: false,
             log: Vec::new(),
             section: Section::Tools,
             encode,
