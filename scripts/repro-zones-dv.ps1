@@ -68,7 +68,8 @@ function Get-FrameCount([string]$file) {
     $fpsS = ($s | Select-String 'avg_frame_rate=([\d/]+)').Matches[0].Groups[1].Value
     $num, $den = $fpsS -split '/'
     $fps = if ([int]$den -gt 0) { [double]$num / [int]$den } else { 24.0 }
-    $dur = [double]::Parse((cmd /c "`"$ffprobe`" -v error -show_entries format=duration -of csv=p=0 `"$file`" 2>&1") | Select-Object -First 1, $inv)
+    $durOut = cmd /c "`"$ffprobe`" -v error -show_entries format=duration -of csv=p=0 `"$file`" 2>&1"
+    $dur = [double]::Parse(($durOut | Select-Object -First 1), $inv)
     return [math]::Floor($dur * $fps) - 2
 }
 
