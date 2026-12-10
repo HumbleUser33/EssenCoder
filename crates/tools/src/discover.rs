@@ -25,6 +25,9 @@ pub struct ToolStatus {
     /// time: swapped by hand (the usual way to update a plugin DLL) or
     /// damaged. Only meaningful when `installed`.
     pub installed_modified: bool,
+    /// The tool has not been probed yet (the background scan has not
+    /// answered): the UI shows "scanning..." instead of installed/missing.
+    pub scanning: bool,
 }
 
 pub fn discover_tools(manifest: &ToolManifest, tools_root: &Path) -> Vec<ToolStatus> {
@@ -32,6 +35,67 @@ pub fn discover_tools(manifest: &ToolManifest, tools_root: &Path) -> Vec<ToolSta
         .tools
         .iter()
         .map(|(id, info)| probe(id, info, tools_root))
+        .collect()
+}
+
+/// A "not probed yet" status: the Tools page shows it while the
+/// background scan runs, until the tool's real answer arrives.
+pub fn placeholder_status(id: &str, info: &ToolInfo) -> ToolStatus {
+    ToolStatus {
+        id: id.to_string(),
+        display_name: info.display_name.clone(),
+        optional: info.optional,
+        installed: false,
+        missing: Vec::new(),
+        version: None,
+        detail: "scanning...".to_string(),
+        installed_tag: None,
+        installed_modified: false,
+        scanning: true,
+    }
+}
+
+/// [`discover_tools`] answering **in parallel**: one short-lived thread
+/// per manifest tool, so the wall time is the slowest probe (vspipe
+/// starting Python, ~1 s) instead of the sum. `on_status(index, status)`
+/// fires as each answer arrives; the returned Vec keeps the manifest
+/// order, so a UI can fill its rows one by one without ever reordering.
+/// The thread count is bounded by construction (one per tool: 6-8 today).
+/// A probe that panics degrades to a not-installed row instead of
+/// losing the entry.
+pub fn discover_tools_parallel(
+    manifest: &ToolManifest,
+    tools_root: &Path,
+    mut on_status: impl FnMut(usize, ToolStatus),
+) -> Vec<ToolStatus> {
+    let count = manifest.tools.len();
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, ToolStatus)>();
+    std::thread::scope(|scope| {
+        for (index, (id, info)) in manifest.tools.iter().enumerate() {
+            let tx = tx.clone();
+            scope.spawn(move || {
+                // A closed channel only means the app vanished mid-scan.
+                tx.send((index, probe(id, info, tools_root))).ok();
+            });
+        }
+    });
+    drop(tx);
+    let mut slots: Vec<Option<ToolStatus>> = (0..count).map(|_| None).collect();
+    for (index, status) in rx {
+        on_status(index, status.clone());
+        slots[index] = Some(status);
+    }
+    slots
+        .into_iter()
+        .zip(manifest.tools.iter())
+        .map(|(slot, (id, info))| {
+            slot.unwrap_or_else(|| {
+                let mut s = placeholder_status(id, info);
+                s.scanning = false;
+                s.detail = "version probe failed: the scan thread died".to_string();
+                s
+            })
+        })
         .collect()
 }
 
@@ -65,6 +129,7 @@ fn probe(id: &str, info: &ToolInfo, tools_root: &Path) -> ToolStatus {
         detail: String::new(),
         installed_tag: None,
         installed_modified: false,
+        scanning: false,
     };
 
     for bin in &info.binaries {
@@ -151,6 +216,34 @@ mod tests {
             schema_version: MANIFEST_SCHEMA_VERSION,
             tools,
         }
+    }
+
+    #[test]
+    fn parallel_scan_keeps_the_manifest_order() {
+        // Two rows (a DLL that is never executed, so the probes are pure
+        // file IO): every tool must answer once, and the Vec order must be
+        // the manifest order whatever the completion order is.
+        let root = std::env::temp_dir().join("essencoder-discover-parallel");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("plug")).unwrap();
+        std::fs::write(root.join("plug").join("plug.dll"), b"one").unwrap();
+        let mut m = manifest(&["plug.dll"]);
+        let mut second = m.tools["plug"].clone();
+        second.display_name = "Plugin 2".to_string();
+        m.tools.insert("plug2".to_string(), second);
+
+        let answers = std::sync::Mutex::new(Vec::new());
+        let statuses = discover_tools_parallel(&m, &root, |index, status| {
+            assert_eq!(status.id, m.tools.keys().nth(index).unwrap().as_str());
+            assert!(!status.scanning, "an answer must not still say scanning");
+            answers.lock().unwrap().push(index);
+        });
+        let ids: Vec<&str> = statuses.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["plug", "plug2"], "manifest order preserved");
+        assert_eq!(answers.lock().unwrap().len(), 2, "each tool answered");
+        // Same facts as the sequential scan.
+        assert!(statuses[0].installed && statuses[1].installed);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

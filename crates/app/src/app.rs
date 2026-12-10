@@ -57,6 +57,11 @@ pub enum WorkerEvent {
     /// Frame-count fallback for the progress bar (piped input).
     EncodeTotalHint(u64),
     EncodeDone(Box<EncodeDoneReport>),
+    /// One tool answered its version probe (background `tools/` scan):
+    /// index into the placeholder rows, so the table fills in as they arrive.
+    ToolProbeResult(usize, ToolStatus),
+    /// The background `tools/` scan finished (every row has its answer).
+    ToolsScanDone,
 }
 
 /// Left-sidebar pages, in pipeline order: tools first, then the source,
@@ -119,6 +124,10 @@ pub struct EssenCoderApp {
     variants: Vec<String>,
     busy: Option<String>,
     progress_bytes: u64,
+    /// A background `tools/` scan is running: rows still say "scanning...",
+    /// and "Check for updates" waits for the fresh answers (it plans from
+    /// them).
+    scan_busy: bool,
     log: Vec<String>,
     section: Section,
     encode: EncodeState,
@@ -143,8 +152,16 @@ impl Default for EssenCoderApp {
                     Some(err.to_string()),
                 ),
             };
-        let statuses =
-            essencoder_tools::discover_tools(&manifest, &essencoder_tools::paths::tools_dir());
+        // No probe runs here: the Tools table starts with "scanning..."
+        // rows and `start_tools_scan` (called by main right after) fills
+        // them from a background thread. The window must not wait on a
+        // single `--version` child process - on a cold PC under an
+        // antivirus that cost seconds before the first frame.
+        let statuses: Vec<ToolStatus> = manifest
+            .tools
+            .iter()
+            .map(|(id, info)| essencoder_tools::placeholder_status(id, info))
+            .collect();
         let settings = AppSettings::load_or_default(&essencoder_tools::paths::settings_path());
         let encode = EncodeState::new(settings.encode.clone());
         let queue = QueueState::load();
@@ -173,6 +190,7 @@ impl Default for EssenCoderApp {
             variants: Vec::new(),
             busy: None,
             progress_bytes: 0,
+            scan_busy: true,
             log: Vec::new(),
             section: Section::Tools,
             encode,
@@ -233,18 +251,40 @@ impl EssenCoderApp {
         }
     }
 
-    fn rescan(&mut self) {
+    fn rescan(&mut self, ctx: &egui::Context) {
         self.plans.clear();
         self.checked = false;
-        self.refresh_statuses();
+        self.start_tools_scan(ctx);
     }
 
-    /// Re-probe the tools folder without discarding pending update plans
-    /// (used after an install, so the remaining updates stay visible).
-    fn refresh_statuses(&mut self) {
-        self.statuses =
-            essencoder_tools::discover_tools(&self.manifest, &essencoder_tools::paths::tools_dir());
-        self.push_log("scanned tools/ folder");
+    /// Probe the `tools/` folder **in the background**: every version
+    /// query runs on its own short-lived thread (`discover_tools_parallel`)
+    /// and lands in the table as it arrives, via `WorkerEvent::ToolProbeResult`.
+    /// Called at startup, by the Re-scan button, and after an install or a
+    /// manual-binary adoption.
+    pub(crate) fn start_tools_scan(&mut self, ctx: &egui::Context) {
+        if self.scan_busy {
+            return; // one scan at a time: a Re-scan while scanning is a no-op
+        }
+        self.scan_busy = true;
+        self.statuses = self
+            .manifest
+            .tools
+            .iter()
+            .map(|(id, info)| essencoder_tools::placeholder_status(id, info))
+            .collect();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        let manifest = self.manifest.clone();
+        let tools_root = essencoder_tools::paths::tools_dir();
+        std::thread::spawn(move || {
+            essencoder_tools::discover_tools_parallel(&manifest, &tools_root, |index, status| {
+                tx.send(WorkerEvent::ToolProbeResult(index, status)).ok();
+                ctx.request_repaint();
+            });
+            tx.send(WorkerEvent::ToolsScanDone).ok();
+            ctx.request_repaint();
+        });
     }
 
     /// Ask GitHub for every tool (one worker thread, sequential requests:
@@ -298,7 +338,7 @@ impl EssenCoderApp {
     /// The user already swapped the binaries by hand (a plugin DLL usually
     /// has no detectable version): record the pending latest tag + fresh
     /// hashes so the table turns green without downloading anything.
-    fn mark_up_to_date(&mut self, tool_id: &str, tag: &str) {
+    fn mark_up_to_date(&mut self, ctx: &egui::Context, tool_id: &str, tag: &str) {
         match essencoder_tools::update::mark_up_to_date(
             &self.manifest,
             &essencoder_tools::paths::tools_dir(),
@@ -312,7 +352,7 @@ impl EssenCoderApp {
                     info.binaries.len()
                 ));
                 self.plans.retain(|p| p.tool_id != tool_id);
-                self.refresh_statuses();
+                self.start_tools_scan(ctx);
             }
             Err(err) => self.push_log(format!("ERROR [adopt {tool_id}]: {err:#}")),
         }
@@ -384,13 +424,22 @@ impl EssenCoderApp {
                     self.push_log(format!("sha256 {}", report.sha256));
                     self.busy = None;
                     self.plans.retain(|p| p.tool_id != report.tool_id);
-                    self.refresh_statuses();
+                    self.start_tools_scan(ctx);
                 }
                 WorkerEvent::Error { context, error } => {
                     self.push_log(format!("ERROR [{context}]: {error}"));
                     self.busy = None;
                 }
                 WorkerEvent::Info(text) => self.push_log(text),
+                WorkerEvent::ToolProbeResult(index, status) => {
+                    if let Some(slot) = self.statuses.get_mut(index) {
+                        *slot = status;
+                    }
+                }
+                WorkerEvent::ToolsScanDone => {
+                    self.scan_busy = false;
+                    self.push_log("scanned tools/ folder");
+                }
                 WorkerEvent::Probe(result) => self.handle_probe(result),
                 WorkerEvent::CropDetect(result) => self.handle_crop_detect(result),
                 WorkerEvent::CropPreview(result) => self.handle_crop_preview(result),

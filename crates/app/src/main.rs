@@ -69,6 +69,13 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "EssenCoder",
         options,
-        Box::new(|_cc| Ok(Box::<app::EssenCoderApp>::default())),
+        Box::new(|cc| {
+            let mut app = app::EssenCoderApp::default();
+            // Kick off the background tools/ scan the moment the app
+            // exists: the window shows right away, versions fill in as
+            // the parallel probes answer.
+            app.start_tools_scan(&cc.egui_ctx);
+            Ok(Box::new(app))
+        }),
     )
 }

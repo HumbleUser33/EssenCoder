@@ -13,10 +13,23 @@ impl EssenCoderApp {
 
         // ---- toolbar -----------------------------------------------------
         ui.horizontal(|ui| {
-            if ui.button("Re-scan").clicked() {
-                self.rescan();
+            if ui
+                .add_enabled(!self.scan_busy, egui::Button::new("Re-scan"))
+                .on_hover_text("probe the tools/ folder again (disabled while a scan runs)")
+                .clicked()
+            {
+                self.rescan(ctx);
             }
-            if ui.button("Check for updates").clicked() && self.busy.is_none() {
+            let check_ready = self.busy.is_none() && !self.scan_busy;
+            if ui
+                .add_enabled(check_ready, egui::Button::new("Check for updates"))
+                .on_hover_text(if self.scan_busy {
+                    "waits for the tools/ scan: the plans are computed from its answers"
+                } else {
+                    "ask GitHub for newer releases of every tool"
+                })
+                .clicked()
+            {
                 self.check_updates(ctx);
             }
             if ui.button("Open tools folder").clicked() {
@@ -105,7 +118,10 @@ impl EssenCoderApp {
 
                     // Installed: probe version, else the updater's recorded
                     // tag; flag anything the updater cannot vouch for.
-                    if !status.installed {
+                    if status.scanning {
+                        ui.colored_label(egui::Color32::GRAY, "scanning...")
+                            .on_hover_text("the background scan has not answered yet");
+                    } else if !status.installed {
                         let color = if status.optional {
                             egui::Color32::GRAY
                         } else {
@@ -215,7 +231,7 @@ impl EssenCoderApp {
             self.start_install(ctx, plan);
         }
         if let Some((id, tag)) = adopt_request {
-            self.mark_up_to_date(&id, &tag);
+            self.mark_up_to_date(ctx, &id, &tag);
         }
 
         // ---- details + log ------------------------------------------------
