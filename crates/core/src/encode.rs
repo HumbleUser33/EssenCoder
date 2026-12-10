@@ -688,6 +688,13 @@ pub const ZONES_ARG_MAX_CHARS: usize = 2000;
 /// Merges adjacent zones until the `--zones` argument fits `max_len`
 /// characters (see [`ZONES_ARG_MAX_CHARS`]).
 ///
+/// TODO(upstream#52): delete this function and both call sites once
+/// the bundled SVT-AV1-Essential carries the native fix for the
+/// 2048-byte option-value fastfail (nekotrix/SVT-AV1-Essential#52).
+/// The `-c` config-file handoff (zones_config_text) stays: it also
+/// dodges the 32 767-char Windows command-line limit. See AGENTS.md
+/// roadmap 15b.
+///
 /// Each merge takes the neighbouring pair with the smallest quality
 /// gap (ties: the shorter combined span) and replaces it with one
 /// zone whose quality is the span-weighted mean, rounded to a quarter
@@ -934,6 +941,9 @@ pub fn build_encode_args_with_zones_cfg(
                 Some(cfg) => args.extend(["-c".into(), cfg.display().to_string()]),
                 // No config-file channel: merge the list down so the
                 // command line stays safe (old queue files, previews).
+                // TODO(upstream#52): remove this fit together with
+                // fit_zones_arg once the bundled encoder has the native
+                // fix (AGENTS.md roadmap 15b).
                 None => {
                     if let Some(z) =
                         zones_to_arg(&fit_zones_arg(&settings.zones, ZONES_ARG_MAX_CHARS))

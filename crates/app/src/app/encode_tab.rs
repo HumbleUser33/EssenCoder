@@ -2616,6 +2616,9 @@ pub(crate) fn spawn_worker(
                     Some(p)
                 }
                 Err(err) => {
+                    // TODO(upstream#52): drop this merge fallback with
+                    // fit_zones_arg once the bundled encoder fixes the
+                    // 2048-byte crash (AGENTS.md roadmap 15b).
                     let fitted = fit_zones_arg(&settings.zones, ZONES_ARG_MAX_CHARS);
                     log.line(&format!(
                         "zone config file could not be written ({err}) - {} zones merged into {} for the command line",
