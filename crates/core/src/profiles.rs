@@ -125,6 +125,13 @@ pub fn summary(settings: &EncodeSettings) -> String {
             settings.filters.resize.width, settings.filters.resize.height
         ));
     }
+    match settings.audio.mode {
+        crate::encode::AudioMode::All => {}
+        crate::encode::AudioMode::None => parts.push("no audio".to_string()),
+        crate::encode::AudioMode::Select => {
+            parts.push(format!("audio {} chosen", settings.audio.tracks.len()));
+        }
+    }
     if settings.grain.mode != crate::encode::GrainMode::Off {
         parts.push(format!("grain {:?}", settings.grain.mode));
     }

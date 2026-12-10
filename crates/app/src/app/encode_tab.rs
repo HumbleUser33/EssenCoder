@@ -1723,7 +1723,10 @@ impl EssenCoderApp {
         .join(" ");
         if self.encode.settings.container == Container::Mkv {
             preview.push_str("\nffmpeg ");
-            preview.push_str(&build_mux_args(&encoder_out, source, final_out).join(" "));
+            preview.push_str(
+                &build_mux_args(&encoder_out, source, final_out, &self.encode.settings.audio)
+                    .join(" "),
+            );
         }
         if filters {
             let vpy = vpy_path_for(Path::new(&self.encode.output));
@@ -2905,7 +2908,8 @@ pub(crate) fn spawn_worker(
                             .to_string();
                     }
                     Some(exe) => {
-                        let mux_args = build_mux_args(&encode_out, &source, final_out);
+                        let mux_args =
+                            build_mux_args(&encode_out, &source, final_out, &settings.audio);
                         send(WorkerEvent::EncodeLine(format!(
                             "muxing audio/subtitle tracks... ffmpeg {}",
                             mux_args.join(" ")
@@ -3022,6 +3026,18 @@ impl EssenCoderApp {
         match result {
             Ok(info) => {
                 self.encode.probe_error = None;
+                // An audio selection made on another file may name streams
+                // this one does not have; keeping it would only make the
+                // mux fail later with a confusing ffmpeg error.
+                let audio_streams = info.audio.iter().map(|t| t.index).collect::<Vec<_>>();
+                let before = self.encode.settings.audio.tracks.len();
+                self.encode
+                    .settings
+                    .audio
+                    .prune_to(|i| audio_streams.contains(&i));
+                if self.encode.settings.audio.tracks.len() < before {
+                    self.push_log("audio page: dropped chosen tracks this source does not have");
+                }
                 self.encode.info = Some(*info);
                 self.push_log("source probed");
             }

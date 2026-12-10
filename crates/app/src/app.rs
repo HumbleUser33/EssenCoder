@@ -1,5 +1,6 @@
 //! Application state, worker-thread plumbing and the sidebar navigation.
 
+mod audio_tab;
 mod av1_tab;
 mod boost_passes;
 mod boost_tab;
@@ -74,6 +75,7 @@ enum Section {
     Crop,
     Denoise,
     Resize,
+    Audio,
     Av1,
     Grain,
     AutoBoost,
@@ -82,12 +84,13 @@ enum Section {
 }
 
 impl Section {
-    const ALL: [Section; 10] = [
+    const ALL: [Section; 11] = [
         Section::Tools,
         Section::Video,
         Section::Crop,
         Section::Denoise,
         Section::Resize,
+        Section::Audio,
         Section::Av1,
         Section::Grain,
         Section::AutoBoost,
@@ -102,6 +105,7 @@ impl Section {
             Section::Crop => "Crop",
             Section::Denoise => "Denoise",
             Section::Resize => "Resize",
+            Section::Audio => "Audio",
             Section::Av1 => "AV1",
             Section::Grain => "Grain",
             Section::AutoBoost => "Auto-Boost",
@@ -485,6 +489,7 @@ impl EssenCoderApp {
             Section::Crop => self.crop_tab(ui),
             Section::Denoise => self.denoise_tab(ui),
             Section::Resize => self.resize_tab(ui),
+            Section::Audio => self.audio_tab(ui),
             Section::Av1 => self.av1_tab(ui),
             Section::Grain => self.grain_tab(ui),
             Section::AutoBoost => self.boost_tab(ui),
@@ -523,6 +528,7 @@ fn section_hint(section: Section) -> &'static str {
         Section::Crop => "remove black bars (detect + big preview)",
         Section::Denoise => "FFT3dNeoCL GPU denoise parameters",
         Section::Resize => "target size and kernel, filter order",
+        Section::Audio => "which audio tracks the MKV keeps, per-track delay",
         Section::Av1 => "codec: speed, tune, container, rate control",
         Section::Grain => "encoder grain: film grain, photon noise, grain tables",
         Section::AutoBoost => "per-scene quality equalising (CRF zones)",
@@ -777,7 +783,9 @@ mod tests {
 
     #[test]
     fn every_page_renders_with_a_loaded_setup() {
-        use essencoder_core::encode::{Container, GrainMode, RateControl, Zone};
+        use essencoder_core::encode::{
+            AudioMode, AudioSettings, AudioTrack, Container, GrainMode, RateControl, Zone,
+        };
         use essencoder_core::probe::{Chapter, HdrInfo, MasteringDisplay, Track};
 
         let mut app = EssenCoderApp::default();
@@ -869,6 +877,15 @@ mod tests {
             end: 100,
             quality: 22.0,
         });
+        // Audio page in Select mode: one chosen track with a delay (the
+        // source's track #1), so the checkbox and delay widgets render.
+        app.encode.settings.audio = AudioSettings {
+            mode: AudioMode::Select,
+            tracks: vec![AudioTrack {
+                stream_index: 1,
+                delay_ms: 250,
+            }],
+        };
         let ctx = egui::Context::default();
         for section in Section::ALL {
             app.section = section;

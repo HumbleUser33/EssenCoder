@@ -290,7 +290,54 @@ impl GrainSettings {
     }
 }
 
-/// Everything the settings pages expose (AV1, Grain, Auto-Boost, filters).
+/// Which of the source's audio tracks land in the MKV (the mux step;
+/// WebM output carries video only, so nothing here applies to it).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AudioMode {
+    /// Every audio track is copied - the default, and exactly what the
+    /// app did before the Audio page existed (old jobs and profiles
+    /// without an `audio` field load as this).
+    #[default]
+    All,
+    /// Silent video: no audio track at all (subtitles still pass).
+    None,
+    /// Only the chosen tracks, in container order, each with an
+    /// optional delay.
+    Select,
+}
+
+/// One chosen audio track: the ffprobe stream index of the source (the
+/// same number the Video page lists, mapped to ffmpeg as `<mount>:<index>`)
+/// plus a delay in milliseconds - positive = the sound plays later than
+/// the picture (measured with the bundled ffmpeg: `-itsoffset` on a re-
+/// mounted source lands verbatim in the track's start_time).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioTrack {
+    pub stream_index: u32,
+    pub delay_ms: i32,
+}
+
+/// The Audio page choices, carried by profiles and queue jobs like every
+/// other setting.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioSettings {
+    pub mode: AudioMode,
+    /// Only meaningful in `Select` mode.
+    pub tracks: Vec<AudioTrack>,
+}
+
+impl AudioSettings {
+    /// Keep only the selections the source actually has audio tracks for:
+    /// called when a probe lands, so a stale list picked on another file
+    /// cannot make the mux fail on a stream that does not exist.
+    pub fn prune_to(&mut self, stream_indexes: impl Fn(u32) -> bool) {
+        self.tracks.retain(|t| stream_indexes(t.stream_index));
+    }
+}
+
+/// Everything the settings pages expose (AV1, Grain, Auto-Boost, filters,
+/// Audio).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EncodeSettings {
@@ -315,6 +362,9 @@ pub struct EncodeSettings {
     pub filters: FilterSettings,
     /// Auto-Boost-Essential quality consistency (Phase 4).
     pub boost: crate::boost::AutoBoostSettings,
+    /// Source audio tracks kept by the MKV mux (Audio page); ignored for
+    /// WebM, which carries video only.
+    pub audio: AudioSettings,
     /// Extra encoder options typed by the user on the AV1 page. They are
     /// appended last: measured with the bundled v4.3.1-fast, when an option
     /// appears twice the encoder keeps the *last* value (`--crf 20 --crf 45`
@@ -803,15 +853,39 @@ pub fn build_encode_args(
 /// WebM with the source's audio and subtitle streams into an MKV.
 ///
 /// Everything is `-c copy` (the video is already AV1, audio/subs are taken
-/// as-is, nothing is re-encoded). The `?` suffix on the audio/subtitle maps
-/// keeps the command valid when the source has no such stream. `-y` is safe:
-/// overwrite is guarded before the encode starts.
+/// as-is, nothing is re-encoded). Subtitles always pass; the `?` suffix on
+/// the blanket audio/subtitle maps keeps the command valid when the source
+/// has no such stream. `-y` is safe: overwrite is guarded before the
+/// encode starts.
+///
+/// `AudioSettings::Select` maps each chosen track by its ffprobe stream
+/// index (`<mount>:<index>`). A per-track delay uses `-itsoffset`, which
+/// ffmpeg only accepts **per input** - so tracks with the same nonzero
+/// delay share one extra mount of the source (`-itsoffset D -i source`,
+/// measured: the offset lands exactly on that track's start_time, other
+/// mounts unaffected). Selected maps have no `?`: if a chosen stream is
+/// gone, a loud mux failure beats a silently missing track.
 pub fn build_mux_args(
     video: &std::path::Path,
     source: &std::path::Path,
     output: &std::path::Path,
+    audio: &AudioSettings,
 ) -> Vec<String> {
-    vec![
+    // Chosen tracks in container order.
+    let mut selected: Vec<&AudioTrack> = match audio.mode {
+        AudioMode::Select => audio.tracks.iter().collect(),
+        _ => Vec::new(),
+    };
+    selected.sort_by_key(|t| t.stream_index);
+    // Distinct nonzero delays, first-use order: mount 2, 3, ... (mount 1
+    // is always the source with no offset).
+    let mut delays: Vec<i32> = Vec::new();
+    for t in &selected {
+        if t.delay_ms != 0 && !delays.contains(&t.delay_ms) {
+            delays.push(t.delay_ms);
+        }
+    }
+    let mut args = vec![
         "-hide_banner".to_string(),
         "-loglevel".to_string(),
         "error".to_string(),
@@ -820,16 +894,46 @@ pub fn build_mux_args(
         video.display().to_string(),
         "-i".to_string(),
         source.display().to_string(),
-        "-map".to_string(),
-        "0:v:0".to_string(),
-        "-map".to_string(),
-        "1:a?".to_string(),
+    ];
+    for d in &delays {
+        args.extend([
+            "-itsoffset".to_string(),
+            itsoffset_secs(*d),
+            "-i".to_string(),
+            source.display().to_string(),
+        ]);
+    }
+    args.extend(["-map".to_string(), "0:v:0".to_string()]);
+    match audio.mode {
+        AudioMode::All => args.extend(["-map".to_string(), "1:a?".to_string()]),
+        AudioMode::None => {}
+        AudioMode::Select => {
+            for t in &selected {
+                let mount = match t.delay_ms {
+                    0 => 1,
+                    d => 2 + delays.iter().position(|x| *x == d).unwrap_or(0),
+                };
+                args.extend(["-map".to_string(), format!("{mount}:{}", t.stream_index)]);
+            }
+        }
+    }
+    args.extend([
         "-map".to_string(),
         "1:s?".to_string(),
         "-c".to_string(),
         "copy".to_string(),
         output.display().to_string(),
-    ]
+    ]);
+    args
+}
+
+/// Milliseconds as ffmpeg `-itsoffset` seconds: always three decimals,
+/// sign first, locale-independent (no float formatting). 250 -> "0.250",
+/// -100 -> "-0.100".
+fn itsoffset_secs(ms: i32) -> String {
+    let sign = if ms < 0 { "-" } else { "" };
+    let ms = ms.unsigned_abs();
+    format!("{sign}{}.{:03}", ms / 1000, ms % 1000)
 }
 
 #[cfg(test)]
@@ -851,7 +955,129 @@ mod tests {
             grain: GrainSettings::default(),
             filters: Default::default(),
             boost: Default::default(),
+            audio: Default::default(),
         }
+    }
+
+    #[test]
+    fn mux_audio_modes() {
+        let (v, s, o) = (
+            std::path::Path::new("v.webm"),
+            std::path::Path::new("C:\\src.mkv"),
+            std::path::Path::new("C:\\out.mkv"),
+        );
+        // Default (All): byte for byte the old blanket command.
+        let all = build_mux_args(v, s, o, &AudioSettings::default()).join(" ");
+        assert!(
+            all.contains("-map 0:v:0 -map 1:a? -map 1:s? -c copy"),
+            "{all}"
+        );
+        assert!(!all.contains("itsoffset"));
+        // None: no audio map, subtitles still pass.
+        let none = AudioSettings {
+            mode: AudioMode::None,
+            tracks: Vec::new(),
+        };
+        let args = build_mux_args(v, s, o, &none).join(" ");
+        assert!(!args.contains("1:a?"), "{args}");
+        assert!(args.contains("-map 1:s?"), "{args}");
+        // Select: tracks in stream order, delay 0 on the plain mount,
+        // the two +250 ms tracks sharing one extra mount, the -100 ms on
+        // another.
+        let sel = AudioSettings {
+            mode: AudioMode::Select,
+            tracks: vec![
+                AudioTrack {
+                    stream_index: 5,
+                    delay_ms: 250,
+                },
+                AudioTrack {
+                    stream_index: 3,
+                    delay_ms: 0,
+                },
+                AudioTrack {
+                    stream_index: 2,
+                    delay_ms: -100,
+                },
+            ],
+        };
+        let args = build_mux_args(v, s, o, &sel).join(" ");
+        assert_eq!(
+            args.matches("-itsoffset").count(),
+            2,
+            "one mount per distinct nonzero delay: {args}"
+        );
+        // Chosen tracks are sorted by stream index (2, 3, 5), so mount 2
+        // carries the -100 ms delay (first seen), mount 3 the shared 250.
+        assert!(
+            args.contains("-itsoffset -0.100 -i C:\\src.mkv -itsoffset 0.250 -i C:\\src.mkv"),
+            "{args}"
+        );
+        assert!(
+            args.contains("-map 0:v:0 -map 2:2 -map 1:3 -map 3:5 -map 1:s?"),
+            "{args}"
+        );
+        // An empty selection in Select mode = no audio, like None.
+        let empty = AudioSettings {
+            mode: AudioMode::Select,
+            tracks: Vec::new(),
+        };
+        let args = build_mux_args(v, s, o, &empty).join(" ");
+        // No audio map at all; only the video and the blanket subtitle map.
+        assert!(args.contains("-map 0:v:0 -map 1:s?"), "{args}");
+        assert!(
+            !args.contains("1:a?") && !args.contains("itsoffset"),
+            "{args}"
+        );
+    }
+
+    #[test]
+    fn itsoffset_formats_milliseconds() {
+        assert_eq!(itsoffset_secs(250), "0.250");
+        assert_eq!(itsoffset_secs(-100), "-0.100");
+        assert_eq!(itsoffset_secs(1500), "1.500");
+        assert_eq!(itsoffset_secs(-5000), "-5.000");
+        assert_eq!(itsoffset_secs(7), "0.007");
+    }
+
+    #[test]
+    fn audio_settings_survive_json_and_legacy_files() {
+        let sel = AudioSettings {
+            mode: AudioMode::Select,
+            tracks: vec![AudioTrack {
+                stream_index: 3,
+                delay_ms: -250,
+            }],
+        };
+        let json = serde_json::to_string(&sel).unwrap();
+        assert_eq!(serde_json::from_str::<AudioSettings>(&json).unwrap(), sel);
+        // A settings file written before the Audio page: no `audio` key
+        // at all -> the old "copy everything" behaviour.
+        let old: EncodeSettings = serde_json::from_str(r#"{"crf": 30.0}"#).unwrap();
+        assert_eq!(old.audio, AudioSettings::default());
+        assert_eq!(old.audio.mode, AudioMode::All);
+    }
+
+    #[test]
+    fn prune_drops_tracks_the_source_does_not_have() {
+        let mut a = AudioSettings {
+            mode: AudioMode::Select,
+            tracks: vec![
+                AudioTrack {
+                    stream_index: 2,
+                    delay_ms: 100,
+                },
+                AudioTrack {
+                    stream_index: 9,
+                    delay_ms: 0,
+                },
+            ],
+        };
+        a.prune_to(|i| i < 5);
+        assert_eq!(a.tracks.len(), 1);
+        assert_eq!(a.tracks[0].stream_index, 2);
+        // Delay survives the prune.
+        assert_eq!(a.tracks[0].delay_ms, 100);
     }
 
     #[test]
