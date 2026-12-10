@@ -82,3 +82,32 @@ without measuring outputs - it would be great to fix, or to note in
 
 - `dovi_tool` 3.6.1 for the RPU extraction
 - Encoder run exactly as shown above (Windows PowerShell)
+
+## Update 2026-12-10: the same configuration hard-crashed at scale (0xc0000409)
+
+A full feature encode (2 h 11 min, 151 248 frames, 2160p HDR10/Dolby
+Vision profile 7 source) reached the final pass with all three options
+at once: **1378 `--zones`** (Auto-Boost output) + `--dolby-vision-rpu` +
+`--fgs-table` (and `--speed slower`). The encoder died about 4 s after
+starting, having consumed ~17 input frames:
+
+- exit status `0xc0000409` (STATUS_STACK_BUFFER_OVERRUN / `__fastfail`);
+- Windows Error Reporting: faulting application **and** faulting module
+  `SvtAv1EncApp.exe` (timestamp `0x6b1203fd`), exception code
+  `0xc0000409` - the encoder binary itself, no third-party module;
+- it never printed the `Parsed N zones:` verification block, nor the
+  "HDR content with PQ transfer detected" line that normally appears
+  1-4 s after the banner - i.e. it died in the zones/DV configuration
+  stage, before encoding began. The feeding `vspipe` then logged
+  `fwrite() call failed ... errno: 32` (broken pipe): a consequence.
+
+The failure was not caused by the front end (no cancel, its process kept
+running and logged everything) and did not reproduce in the 48-frame
+minimal repro above, so this is scale-dependent - the uninitialized
+`start_frame` values are cosmetic with 1 zone, and at least as
+`__fastfail` material with ~1378. Not yet isolated between the zone
+count, this particular RPU, and the concurrent `--fgs-table`; a
+controlled repro is being built (DV source, long slice, option
+bisecting). The user also reports the same failure mode on the final
+pass of the same film with an earlier front-end release, i.e. with the
+same encoder options.
