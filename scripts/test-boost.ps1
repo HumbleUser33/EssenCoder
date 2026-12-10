@@ -237,9 +237,10 @@ if (Test-Path $libvship) {
 Log ""
 
 # ---------------------------------------------------------------------------
-# 7. GPU denoiser scoring workers: auto caps at the measured plateau (2),
-#    a manual count is honoured up to what free VRAM fits (each worker
-#    loads ~2 GB of OpenCL buffers at 4K). This run asks for 4 manually.
+# 7. GPU denoiser scoring workers: auto is a single worker (2026-12-09
+#    follow-up: no end-to-end gain past 1, and the overlapped grain
+#    analysis slows down), a manual count is honoured up to what free
+#    VRAM fits (each worker loads ~2 GB of OpenCL buffers at 4K).
 #    Skipped when fft3dneocl.dll is not installed.
 # ---------------------------------------------------------------------------
 Log "## 7. GPU denoiser workers sized by request and VRAM"
@@ -263,6 +264,16 @@ if (Test-Path $fft3d) {
     }
     Check ($encText6 -match 'VapourSynth budget \d+ threads, \d+ MiB cache') 'per-worker budget logged'
     Check ($encText6 -match '--zones [\d]+,[\d]+,') 'GPU-denoise run produced zones'
+    # Auto count: a single worker (the measured 2026-12-09 decision -
+    # past 1 nothing is gained and the grain overlap slows down).
+    $outAuto = Join-Path $work 'gpuden-auto.webm'
+    $jobAutoFile = Join-Path $work 'gpuden-auto.job.json'
+    [IO.File]::WriteAllText($jobAutoFile, (New-BoostJob 996 $outAuto $true 'Xpsnr' 0 $true), $utf8NoBom)
+    cmd /c "`"$exe`" --headless `"$jobAutoFile`"" 1> (Join-Path $work 'run6b.out.txt') 2> (Join-Path $work 'run6b.err.txt')
+    $code6b = $LASTEXITCODE
+    $encText6b = ((Get-Content (Join-Path $work 'run6b.out.txt') -ErrorAction SilentlyContinue) -join "`n")
+    Check ($code6b -eq 0 -and $encText6b -match 'FINAL ok=true') 'auto-count job ok' "exit=$code6b"
+    Check ($encText6b -match '1 worker, \d+ threads \(GPU denoiser') 'auto scoring = 1 worker with FFT3D'
 } else {
     Log "- [SKIP] fft3dneocl.dll missing (install FFT3dNeoCL on the Tools page)"
 }

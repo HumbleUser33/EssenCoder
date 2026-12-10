@@ -35,8 +35,8 @@ fn scoring_jobs_label(jobs: u32, cores: usize, gpu_metric: bool, gpu_denoise: bo
     }
     match jobs {
         0 if gpu_denoise => format!(
-            "auto ({} - FFT3D measured plateau)",
-            essencoder_core::boost::GPU_SCORING_PLATEAU_WORKERS
+            "auto ({} - no measured gain past 1 with FFT3D, raise on many-core CPUs)",
+            essencoder_core::boost::GPU_SCORING_AUTO_WORKERS
         ),
         0 => format!(
             "auto ({})",
@@ -335,10 +335,11 @@ mod tests {
         // branch returned before consulting the selected value.
         assert_eq!(scoring_jobs_label(1, 16, false, true), "1");
         assert_eq!(scoring_jobs_label(4, 16, false, true), "4");
-        // "auto" keeps its explained form in both sizing regimes.
+        // "auto" keeps its explained form in both sizing regimes (the FFT3D
+        // default dropped 2 -> 1: the real jobs showed no gain past one).
         assert_eq!(
             scoring_jobs_label(0, 16, false, true),
-            "auto (2 - FFT3D measured plateau)"
+            "auto (1 - no measured gain past 1 with FFT3D, raise on many-core CPUs)"
         );
         assert_eq!(scoring_jobs_label(0, 16, false, false), "auto (8)");
         // The GPU metric's forced display wins over everything.
