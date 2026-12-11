@@ -424,6 +424,15 @@ if (-not (Test-Path $fgExe) -or -not (Test-Path $dvClip)) {
     }
     # Sequential baseline (option off): the grain line can only appear
     # after the zone stage.
+    # The analysis cache (data/graincache) is on by default and every job
+    # below shares one source + grain settings: §10 measures the ANALYSIS
+    # (ordering, overlap, cancel, resume), so each run starts from an
+    # empty cache.
+    $grainCacheDir = Join-Path $root 'target\debug\data\graincache'
+    function Clear-GrainCache {
+        Remove-Item (Join-Path $grainCacheDir '*') -Force -ErrorAction SilentlyContinue
+    }
+    Clear-GrainCache
     $outSeq = Join-Path $work 'ovl-off.webm'
     $jobSeqFile = Join-Path $work 'ovl-off.job.json'
     [IO.File]::WriteAllText($jobSeqFile, (New-OverlapJob 997 $outSeq $false), $utf8NoBom)
@@ -436,7 +445,9 @@ if (-not (Test-Path $fgExe) -or -not (Test-Path $dvClip)) {
     $iGrainS = $encSeq.IndexOf('grain table analysis: SvtFgEssential')
     Check ($iZoneS -ge 0 -and $iGrainS -gt $iZoneS) 'sequential: the analysis starts after the zones'
 
-    # Overlap option on.
+    # Overlap option on (fresh cache again: the analysis must really run -
+    # this time beside the scoring).
+    Clear-GrainCache
     $outOvl = Join-Path $work 'ovl-on.webm'
     $jobOvlFile = Join-Path $work 'ovl-on.job.json'
     [IO.File]::WriteAllText($jobOvlFile, (New-OverlapJob 998 $outOvl $true), $utf8NoBom)
@@ -460,6 +471,9 @@ if (-not (Test-Path $fgExe) -or -not (Test-Path $dvClip)) {
     $mFf = [regex]::Match($encOvl, 'fast pass finished \(\d+ frames, ([0-9.]+) s')
     if ($mFf.Success) {
         $after = [int][math]::Ceiling([double]$mFf.Groups[1].Value) + 1
+        # Fresh cache again: the cancel must land WHILE the analysis runs,
+        # so the tools have to actually be started.
+        Clear-GrainCache
         $outCan = Join-Path $work 'ovl-cancel.webm'
         $jobCanFile = Join-Path $work 'ovl-cancel.job.json'
         [IO.File]::WriteAllText($jobCanFile, (New-OverlapJob 999 $outCan $true), $utf8NoBom)
@@ -476,6 +490,9 @@ if (-not (Test-Path $fgExe) -or -not (Test-Path $dvClip)) {
 
     # Resume (all stages cached): the overlap window does not exist, so the
     # analysis must fall back to sequential and still produce the table.
+    # The grain cache is cleared too, so this really tests the ANALYSIS
+    # fallback and not a cache hit.
+    Clear-GrainCache
     Remove-Item $outOvl -Force -ErrorAction SilentlyContinue
     cmd /c "`"$exe`" --headless `"$jobOvlFile`"" 1> (Join-Path $work 'ovl-resume.out.txt') 2> (Join-Path $work 'ovl-resume.err.txt')
     $codeR = $LASTEXITCODE

@@ -17,6 +17,11 @@
 #                             denoises (needs fft3dneocl.dll);
 #   5. diff + denoiser on  -> the --target "denoised copy" is written from
 #                             the filter pipeline, not from the raw source.
+#   6. cancel during the analysis -> one click ends the whole job.
+#   7. analysis cache       -> the section-2 job again must NOT run the
+#                             tools (cached table); a multiplier change and
+#                             diff mode must re-analyse (cache miss / no
+#                             cache for diff).
 # Report -> Test-samples\bench\grain-report.md ; exit code = failures.
 # ============================================================================
 param([switch]$Keep)
@@ -33,6 +38,11 @@ $reportPath = Join-Path $bench 'grain-report.md'
 $work = Join-Path $bench 'grain-test'
 if (Test-Path $work) { Remove-Item $work -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $work | Out-Null
+
+# Fresh grain cache: the section 7 checks count entries written by THIS
+# run. The debug tree's data folder is the test workspace, not user data.
+$grainCache = Join-Path $root 'target\debug\data\graincache'
+Remove-Item (Join-Path $grainCache '*') -Force -Recurse -ErrorAction SilentlyContinue
 
 $script:failures = 0
 $script:lines = New-Object System.Collections.Generic.List[string]
@@ -311,6 +321,64 @@ Check ($r.text -match 'cancelled during the grain table pre-analysis') 'the canc
 Check (-not (Test-Path $out6)) 'no output written by a cancelled job'
 $left6 = Get-ChildItem $work -Filter '*grain*temp*' -ErrorAction SilentlyContinue
 Check ($null -eq $left6) 'cancelled grain temp files cleaned up' (($left6 | ForEach-Object Name) -join ', ')
+Log ""
+
+# ---------------------------------------------------------------------------
+# 7. Auto analysis cache: the section-2 job cached its table (same source,
+#    same feed, same settings). The identical job again must NOT run the
+#    tools - the encoder reads the cached table directly. A multiplier
+#    change means a different table and must re-analyse; diff mode never
+#    uses the cache.
+# ---------------------------------------------------------------------------
+Log "## 7. grain analysis cache (auto only)"
+$cachedTables = @(Get-ChildItem $grainCache -Filter 'fgtable-*.tbl' -ErrorAction SilentlyContinue)
+Check ($cachedTables.Count -ge 1) 'auto analysis was cached after section 2' "dir=$grainCache"
+$out7 = Join-Path $work 'fgs-auto-cached.webm'
+$job7 = @"
+{
+  "schema_version": 1,
+  "jobs": [
+    {
+      "id": 956,
+      "source": "$(& $esc $source)",
+      "output": "$(& $esc $out7)",
+      "settings": {
+        "speed": "Fast", "container": "WebM", "rate_control": "Crf", "crf": 30.0,
+        "grain": { "mode": "Table", "table_diff": false, "table_scene_cuts": true, "fgs_multiplier": 1.0 }
+      },
+      "state": { "state": "queued" }
+    }
+  ]
+}
+"@
+$r = Run-Job 'fgs-auto-cached' $job7
+Check ($r.code -eq 0 -and $r.text -match 'FINAL ok=true') 'cached auto encode ok' "exit=$($r.code)"
+Check ($r.text -match 'reusing the cached film-grain analysis') 'second auto run reused the cache'
+Check ($r.text -notmatch 'detecting scene cuts') 'scene-cut pre-pass skipped'
+Check ($r.text -notmatch 'grain table ready') 'SvtFgEssential not run on a cache hit'
+Check ($r.text -match '--fgs-table \S+fgtable-[0-9a-f]{16}\.tbl') 'encoder got the cached table directly'
+$size7 = (Get-Item $out7 -ErrorAction SilentlyContinue).Length
+# Same table bytes and settings: only the muxer's random identifiers may
+# differ, so the file sizes must match within a handful of bytes.
+Check ([math]::Abs($size7 - $size2) -le 64) 'cached encode matches the fresh one' "cached=$size7 fresh=$size2"
+Check ($size7 -gt $size1) 'cached encode still bigger than the baseline' "cached=$size7 plain=$size1"
+# A different multiplier produces a different table: must re-analyse.
+$out7b = Join-Path $work 'fgs-auto-mult.webm'
+$job7b = $job7.Replace('"fgs_multiplier": 1.0', '"fgs_multiplier": 0.8').Replace((& $esc $out7), (& $esc $out7b))
+$r = Run-Job 'fgs-auto-mult' $job7b
+Check ($r.code -eq 0 -and $r.text -match 'FINAL ok=true') 'multiplier-0.8 encode ok' "exit=$($r.code)"
+Check ($r.text -notmatch 'reusing the cached') 'multiplier change did not hit the cache'
+Check ($r.text -match 'detecting scene cuts') 'multiplier change re-ran the analysis'
+# Diff mode never uses the cache: re-run the section-3 job on a new output.
+$out7c = Join-Path $work 'fgs-diff-again.webm'
+$job7c = $job3.Replace((& $esc $out3), (& $esc $out7c))
+$r = Run-Job 'fgs-diff-again' $job7c
+Check ($r.code -eq 0 -and $r.text -match 'FINAL ok=true') 'diff re-run encode ok' "exit=$($r.code)"
+Check ($r.text -notmatch 'reusing the cached') 'diff mode never hits the cache'
+Check ($r.text -match 'converting the denoised video') 'diff re-analysed (converted its target again)'
+$left7 = Get-ChildItem $work -Filter '*grain*temp*' -ErrorAction SilentlyContinue
+Check ($null -eq $left7) 'cache test temp files cleaned up' (($left7 | ForEach-Object Name) -join ', ')
+Check ((@(Get-ChildItem $grainCache -Filter '*.tmp-*' -ErrorAction SilentlyContinue)).Count -eq 0) 'no half-written cache entries' ($cachedTables.Name -join ', ')
 Log ""
 
 # ---------------------------------------------------------------------------

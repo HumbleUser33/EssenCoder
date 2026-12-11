@@ -281,6 +281,46 @@ impl EssenCoderApp {
             }
         });
 
+        // ---- film-grain analysis cache -------------------------------------
+        // Auto-mode grain tables live in `data/graincache`: the analysis
+        // reads every frame (tens of minutes on a movie) but only depends
+        // on the source, the feed geometry, the settings and the tools, so
+        // re-encodes reuse it. Removing them is a manual click too.
+        let grain_dir = essencoder_tools::paths::data_dir().join("graincache");
+        let grain_files = std::fs::read_dir(&grain_dir)
+            .map(|rd| {
+                rd.flatten()
+                    .filter(|e| {
+                        e.path().is_file() && e.path().extension().is_some_and(|x| x == "tbl")
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        ui.horizontal(|ui| {
+            ui.label(format!(
+                "Grain analysis cache: {grain_files} table(s) - film-grain analyses, kept so \
+                 re-encodes skip the analysis"
+            ));
+            if grain_files > 0
+                && ui
+                    .button("Clear grain analysis cache")
+                    .on_hover_text(
+                        "delete every cached film-grain analysis (it will be \
+                         re-analysed on the next encode that needs it)",
+                    )
+                    .clicked()
+            {
+                match essencoder_core::graincache::clear(&grain_dir) {
+                    Ok(n) => self.push_log(format!(
+                        "grain analysis cache cleared ({n} table(s) removed)"
+                    )),
+                    Err(err) => {
+                        self.push_log(format!("ERROR clearing the grain analysis cache: {err}"))
+                    }
+                }
+            }
+        });
+
         ui.separator();
         ui.strong("Log");
         egui::ScrollArea::vertical()

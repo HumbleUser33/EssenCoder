@@ -58,8 +58,8 @@ pub struct Entry {
 /// FNV-1a 64-bit: a tiny, stable (version-independent) hash for turning
 /// a path into a file name. This is not a security primitive - a hit is
 /// only ever trusted after `Entry` matches the real files, so even a hash
-/// collision cannot serve wrong metadata.
-fn fnv1a64(bytes: &[u8]) -> u64 {
+/// collision cannot serve wrong data. Shared with `graincache`.
+pub(crate) fn fnv1a64(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf29ce484222325;
     for b in bytes {
         hash ^= *b as u64;
@@ -72,14 +72,15 @@ fn source_hash(source: &Path) -> String {
     format!("{:016x}", fnv1a64(source.as_os_str().as_encoded_bytes()))
 }
 
-fn stamp_path(data_path: &Path) -> PathBuf {
+pub(crate) fn stamp_path(data_path: &Path) -> PathBuf {
     let mut s = data_path.as_os_str().to_os_string();
     s.push(".json");
     PathBuf::from(s)
 }
 
-/// (size, mtime-secs, mtime-nanos) of a file, as the stamp records them.
-fn stamp_of(path: &Path) -> std::io::Result<(u64, u64, u32)> {
+/// (size, mtime-secs, mtime-nanos) of a file, as the stamps record them.
+/// Shared with `graincache`.
+pub(crate) fn stamp_of(path: &Path) -> std::io::Result<(u64, u64, u32)> {
     let meta = std::fs::metadata(path)?;
     if !meta.is_file() {
         return Err(std::io::Error::new(

@@ -611,6 +611,50 @@ fn grain_table_pass(g: &mut GrainPass) -> Option<PathBuf> {
     }
     let line = |m: String| (g.send)(WorkerEvent::EncodeLine(m));
     let kill_pid_ok = |pid: u32| essencoder_runner::kill_pid(pid).is_ok();
+    // Persistent analysis cache (Auto only, see `essencoder_core::graincache`):
+    // a still-valid entry skips the whole scene-cut + analysis chain. The
+    // key is the source, both analysis tools, and a signature covering the
+    // exact feed (geometry) plus the estimation settings - temp paths and
+    // output names never enter it, so any re-encode with the same feed hits.
+    let cache_dir = essencoder_tools::paths::data_dir().join("graincache");
+    let grain_sig = if g.grain.table_diff {
+        None // Difference depends on the filtered video: never cached.
+    } else {
+        let feed = match g.pipeline {
+            Some(_) => format!(
+                "vpy:{}",
+                essencoder_core::graincache::feed_vpy_hash(
+                    &essencoder_core::filters::render_grain_vpy(
+                        g.source, g.filters, g.dims.0, g.dims.1,
+                    )
+                )
+            ),
+            // ffmpeg streams the exact (possibly cropped) frames; with no
+            // producer at all the tool reads the file itself (FFMS2).
+            None if g.ffmpeg.is_some() => format!("ffmpeg:{}", g.crop_vf.unwrap_or("")),
+            None => "ffms2".to_string(),
+        };
+        Some(essencoder_core::graincache::analysis_signature(
+            &feed,
+            g.grain.fgs_multiplier,
+            g.grain.table_scene_cuts,
+        ))
+    };
+    let cache_tools: Vec<&Path> = match g.svt_scd {
+        Some(scd) => vec![g.svt_fg, scd],
+        None => vec![g.svt_fg],
+    };
+    if let Some(sig) = &grain_sig {
+        if let Some(hit) =
+            essencoder_core::graincache::lookup(&cache_dir, g.source, &cache_tools, sig)
+        {
+            line(format!(
+                "grain table: reusing the cached film-grain analysis ({})",
+                hit.display()
+            ));
+            return Some(hit);
+        }
+    }
     // The frames to analyse arrive as a y4m pipe whenever a producer exists:
     // the analysis must see exactly what gets encoded (crop and filters
     // included), and the pipe is also the only place a frame counter lives -
@@ -1036,7 +1080,7 @@ fn grain_table_pass(g: &mut GrainPass) -> Option<PathBuf> {
         ));
         return None;
     }
-    match fgt::parse_processed_line(&err_text) {
+    let out = match fgt::parse_processed_line(&err_text) {
         Some((_, 0)) => {
             line(
                 "grain table analysis found no film grain in these frames - encoding without it"
@@ -1063,7 +1107,19 @@ fn grain_table_pass(g: &mut GrainPass) -> Option<PathBuf> {
             line("grain table written (analysis reported no frame summary)".to_string());
             Some(table)
         }
+    };
+    // A fresh table goes into the cache so the next encode of this source
+    // with this feed and settings skips the analysis (Auto mode only).
+    // The "no grain found" verdict is deliberately NOT cached: it stays
+    // cheap to revisit, and caching None-verdicts risks freezing a state
+    // that changed with the source.
+    if let (Some(sig), Some(table)) = (&grain_sig, out.as_deref()) {
+        match essencoder_core::graincache::store(&cache_dir, g.source, &cache_tools, sig, table) {
+            Ok(_) => line("film-grain analysis cached (re-encodes reuse it)".to_string()),
+            Err(err) => line(format!("could not cache the film-grain analysis ({err})")),
+        }
     }
+    out
 }
 
 /// VapourSynth install root (`tools/vapoursynth`, holds python312.dll).
