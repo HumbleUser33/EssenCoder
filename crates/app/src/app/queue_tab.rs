@@ -282,9 +282,9 @@ impl EssenCoderApp {
                                     .stage_started_at
                                     .map(|t| t.elapsed().as_secs())
                                     .unwrap_or(0);
-                                super::encode_tab::pre_stage_text(&p, elapsed)
+                                super::progress_ui::pre_stage_text(&p, elapsed)
                             }
-                            Some(p) => super::encode_tab::progress_text(&p, total, done),
+                            Some(p) => super::progress_ui::progress_text(&p, total, done),
                             None => {
                                 // Long silence here is normal with
                                 // filters: the source decode, the
@@ -317,7 +317,7 @@ impl EssenCoderApp {
                             format!(
                                 "done - {:.1} MB in {}",
                                 *size_bytes as f64 / 1e6,
-                                super::encode_tab::fmt_secs(*secs as f64)
+                                super::progress_ui::fmt_secs(*secs as f64)
                             ),
                         );
                     }
@@ -342,7 +342,7 @@ impl EssenCoderApp {
                     if indent > 0.5 {
                         ui.add_space(indent);
                     }
-                    super::encode_tab::grain_progress_ui(ui, gp, Some(width));
+                    super::progress_ui::grain_progress_ui(ui, gp, Some(width));
                 });
             }
             // Running job: the newest encoder line, so the startup phase is
@@ -691,7 +691,7 @@ impl EssenCoderApp {
             Some(JobState::Done { size_bytes, secs }) => format!(
                 "job #{id} finished: {:.1} MB in {}",
                 size_bytes as f64 / 1e6,
-                super::encode_tab::fmt_secs(secs as f64)
+                super::progress_ui::fmt_secs(secs as f64)
             ),
             Some(JobState::Failed(why)) => format!("job #{id} FAILED: {why}"),
             Some(_) => format!("job #{id} cancelled"),

@@ -10,6 +10,7 @@ mod encode_tab;
 mod grain_tab;
 mod page_paths;
 mod profiles_tab;
+mod progress_ui;
 mod queue_tab;
 mod resize_tab;
 mod tools_tab;
@@ -700,7 +701,7 @@ mod tests {
         }
         // Queue-row variant (fixed width): same helper, sized bar.
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            encode_tab::grain_progress_ui(
+            progress_ui::grain_progress_ui(
                 ui,
                 EncodeProgress {
                     frames_done: 610,
@@ -726,25 +727,25 @@ mod tests {
         };
         // The labels are the contract with the user: they say what runs.
         assert_eq!(
-            encode_tab::pre_stage_text(&stage_start(0, ProgressStage::HdrExtract), 12),
+            progress_ui::pre_stage_text(&stage_start(0, ProgressStage::HdrExtract), 12),
             "extracting the Dolby Vision / HDR10+ metadata - 12 s"
         );
         assert_eq!(
-            encode_tab::pre_stage_text(&stage_start_first_run(0, ProgressStage::Indexing), 187),
+            progress_ui::pre_stage_text(&stage_start_first_run(0, ProgressStage::Indexing), 187),
             "building the source index (first run only) - 187 s"
         );
         assert_eq!(
-            encode_tab::pre_stage_text(&stage_start(0, ProgressStage::Indexing), 1),
+            progress_ui::pre_stage_text(&stage_start(0, ProgressStage::Indexing), 1),
             "checking the source index - 1 s"
         );
         // Live index build with the ffprobe frame count: frames + fps.
         assert_eq!(
-            encode_tab::pre_stage_text(&indexing_progress(37, Some(1000), 456.7, true), 4),
+            progress_ui::pre_stage_text(&indexing_progress(37, Some(1000), 456.7, true), 4),
             "building the source index (first run only) - 370/1000 frames @ 457 fps - 4 s"
         );
         // Without the frame count: the plain percent LSMAS reported.
         assert_eq!(
-            encode_tab::pre_stage_text(&indexing_progress(45, None, 0.0, false), 12),
+            progress_ui::pre_stage_text(&indexing_progress(45, None, 0.0, false), 12),
             "checking the source index - 45% - 12 s"
         );
         // Main page: every preparation lane state must draw.
