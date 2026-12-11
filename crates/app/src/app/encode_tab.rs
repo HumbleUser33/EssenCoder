@@ -25,6 +25,10 @@ use super::page_paths::{dyn_meta_temp_path, mux_temp_path, test_output_for, vpy_
 use super::progress_ui::{
     describe_filters, fmt_secs, grain_progress_ui, pre_stage_ui, progress_text,
 };
+use super::vs_probe::{
+    lsmas_index_file, probe_ffprobe, refresh_vapoursynth_plugins, vapoursynth_paths,
+    vapoursynth_root,
+};
 use super::{EssenCoderApp, WorkerEvent};
 
 /// Length of a "Test 10 s" encode: fixed on purpose (the button says it).
@@ -548,35 +552,6 @@ impl GrainPass<'_> {
         };
         (self.send)(event);
     }
-}
-
-/// Where this source's LSMAS index lives for every generated `.vpy`:
-/// `data/lsmasindex`, named from the file's current size + mtime so a
-/// replaced source can never be served a stale index (LSMAS reuses an
-/// index without checking the file behind it, measured 2026-12-11) -
-/// see `essencoder_core::filters::lsmas_cached_index_path`. Returns None
-/// when the source cannot be stat'ed, falling back to LSMAS' own naming;
-/// such an encode fails on its own anyway.
-pub(super) fn lsmas_index_file(source: &std::path::Path) -> Option<PathBuf> {
-    let meta = std::fs::metadata(source).ok()?;
-    if !meta.is_file() {
-        return None;
-    }
-    let mtime_secs = meta
-        .modified()
-        .ok()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let dir = essencoder_core::caches::CacheKind::Index.dir(&essencoder_tools::paths::data_dir());
-    // LSMAS creates no folders: the first encode of a fresh install needs it.
-    std::fs::create_dir_all(&dir).ok()?;
-    Some(essencoder_core::filters::lsmas_cached_index_path(
-        &dir,
-        source,
-        meta.len(),
-        mtime_secs,
-    ))
 }
 
 /// Runs the `SvtFgEssential` pre-analysis pass before the encode.
@@ -1111,128 +1086,6 @@ fn grain_table_pass(g: &mut GrainPass) -> Option<PathBuf> {
         }
     }
     out
-}
-
-/// VapourSynth install root (`tools/vapoursynth`, holds python312.dll).
-fn vapoursynth_root() -> PathBuf {
-    essencoder_tools::paths::tools_dir().join("vapoursynth")
-}
-
-/// (vspipe.exe, install root) when VapourSynth is set up.
-pub(super) fn vapoursynth_paths() -> Option<(PathBuf, PathBuf)> {
-    let root = vapoursynth_root();
-    let vspipe = root
-        .join("lib")
-        .join("site-packages")
-        .join("vapoursynth")
-        .join("vspipe.exe");
-    vspipe.is_file().then_some((vspipe, root))
-}
-
-/// The tools updater installs `fft3dneocl.dll` (in `tools/vapoursynth/plugins`)
-/// and `libvship.dll` (in `tools/vship`); vspipe loads plugins from the
-/// package folder. Keep the runtime copies fresh after an updater install.
-fn refresh_vapoursynth_plugins(vs_root: &Path) -> Vec<String> {
-    let mut notes = Vec::new();
-    let tools_root = essencoder_tools::paths::tools_dir();
-    let runtime_dir = vs_root
-        .join("lib")
-        .join("site-packages")
-        .join("vapoursynth")
-        .join("plugins");
-    // (updater install dir, plugin file) pairs.
-    let sources = [
-        (
-            tools_root.join("vapoursynth").join("plugins"),
-            "fft3dneocl.dll",
-        ),
-        (tools_root.join("vship"), "libvship.dll"),
-    ];
-    for (src_dir, name) in sources {
-        let src = src_dir.join(name);
-        if !src.is_file() {
-            continue;
-        }
-        let dst = runtime_dir.join(name);
-        let needs_copy = match (src.metadata(), dst.metadata()) {
-            (Ok(s), Ok(d)) => match (s.modified(), d.modified()) {
-                (Ok(sm), Ok(dm)) => sm > dm,
-                _ => true,
-            },
-            (_, Err(_)) => true,
-            _ => false,
-        };
-        if needs_copy {
-            match std::fs::create_dir_all(&runtime_dir).and_then(|()| std::fs::copy(&src, &dst)) {
-                Ok(_) => notes.push(format!("updated {name} in the VapourSynth plugin folder")),
-                Err(err) => notes.push(format!("ERROR copying {name}: {err}")),
-            }
-        }
-    }
-    notes
-}
-
-/// Run ffprobe and parse its JSON summary. Shared by the source card and
-/// by the encode worker (which probes queued jobs on its own thread).
-pub(super) fn probe_ffprobe(ffprobe: &Path, source: &Path) -> Result<VideoInfo, String> {
-    let text = essencoder_runner::run_capture(Command::new(ffprobe).args([
-        "-v",
-        "error",
-        "-print_format",
-        "json",
-        "-show_streams",
-        "-show_format",
-        // Chapters have their own switch; an MKV with none just yields [].
-        "-show_chapters",
-        source.to_string_lossy().as_ref(),
-    ]))
-    .map_err(|err| format!("running ffprobe: {err}"))
-    .and_then(|out| {
-        String::from_utf8(out.stdout).map_err(|err| format!("ffprobe output: {err}"))
-    })?;
-    let mut info =
-        essencoder_core::probe::parse_ffprobe_json(&text).map_err(|err| format!("{err:#}"))?;
-
-    // The HDR10 static metadata (mastering display + MaxCLL/MaxFALL) lives
-    // in the *decoded frame* side data, not in the stream metadata: read
-    // one frame to get it. Missing data only means fewer encoder flags.
-    if info.hdr.hdr10 || info.hdr.hlg {
-        // Re-select the exact main video stream found above: in some MKV
-        // files the cover art is the first video stream (`v:0`).
-        let stream_sel = info
-            .stream_index
-            .map(|i| i.to_string())
-            .unwrap_or_else(|| "v:0".to_string());
-        if let Ok(out) = essencoder_runner::run_capture(Command::new(ffprobe).args([
-            "-v",
-            "error",
-            "-select_streams",
-            stream_sel.as_str(),
-            "-read_intervals",
-            "%+#1",
-            "-show_frames",
-            "-show_entries",
-            "frame=side_data_list",
-            "-print_format",
-            "json",
-            source.to_string_lossy().as_ref(),
-        ])) {
-            let frame = essencoder_core::probe::parse_first_frame_side_data(
-                &String::from_utf8_lossy(&out.stdout),
-            );
-            info.hdr.mastering = frame.mastering;
-            if let Some((max_cll, max_fall)) = frame.light {
-                info.hdr.max_cll = max_cll;
-                info.hdr.max_fall = max_fall;
-            }
-            // HDR10+ / Dolby Vision RPU SEI also only show up per frame
-            // (MKVs without a DOVI configuration record are invisible to
-            // the stream-level probe above).
-            info.hdr.hdr10_plus |= frame.hdr10_plus;
-            info.hdr.dovi_rpu_present = frame.dovi_rpu_present;
-        }
-    }
-    Ok(info)
 }
 
 impl EssenCoderApp {

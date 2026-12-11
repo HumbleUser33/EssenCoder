@@ -15,6 +15,7 @@ mod queue_tab;
 mod resize_tab;
 mod tools_tab;
 mod video_tab;
+mod vs_probe;
 
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use eframe::egui;

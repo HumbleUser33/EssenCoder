@@ -8,9 +8,9 @@ use eframe::egui;
 use essencoder_core::encode::Container;
 use essencoder_core::probe::{Track, VideoInfo};
 
-use super::encode_tab::probe_ffprobe;
 use super::page_paths::default_output;
 use super::progress_ui::fmt_secs;
+use super::vs_probe::probe_ffprobe;
 use super::{EssenCoderApp, WorkerEvent};
 
 impl EssenCoderApp {

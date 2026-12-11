@@ -2,7 +2,7 @@
 
 use eframe::egui;
 
-use super::encode_tab::vapoursynth_paths;
+use super::vs_probe::vapoursynth_paths;
 use super::EssenCoderApp;
 
 /// `Temporal mode` labels for the bt combo.

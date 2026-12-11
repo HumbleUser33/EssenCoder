@@ -35,7 +35,7 @@ use essencoder_core::filters::render_boost_vpy;
 use essencoder_core::ivf::concat_ivf_segments;
 use essencoder_core::progress::{parse_progress_line, EncodeProgress, ProgressStage};
 
-use super::encode_tab::vapoursynth_paths;
+use super::vs_probe::vapoursynth_paths;
 use super::WorkerEvent;
 
 /// The per-job Auto-Boost temp folder (kept next to the output so the whole
@@ -227,7 +227,7 @@ fn index_prime(
     vpy: &Path,
     quiet: bool,
 ) -> Result<std::process::Output, String> {
-    let first_run = !super::encode_tab::lsmas_index_file(ctx.source).is_some_and(|p| p.exists());
+    let first_run = !super::vs_probe::lsmas_index_file(ctx.source).is_some_and(|p| p.exists());
     (ctx.send)(WorkerEvent::EncodeProgress(if first_run {
         essencoder_core::progress::stage_start_first_run(0, ProgressStage::Indexing)
     } else {
@@ -1339,7 +1339,7 @@ pub fn run_stages(
         let script = render_boost_vpy(
             ctx.source,
             &fastpass,
-            super::encode_tab::lsmas_index_file(ctx.source).as_deref(),
+            super::vs_probe::lsmas_index_file(ctx.source).as_deref(),
             &ctx.settings.filters,
             ctx.dims.0,
             ctx.dims.1,
