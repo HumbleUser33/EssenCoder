@@ -7,10 +7,29 @@
 //!   (FFMS2 input; `--full-help` requires even dimensions *and* offsets,
 //!   and forbids combining it with resizing - we never resize there).
 
+use std::path::Path;
+
 use serde::{Deserialize, Serialize};
 
 /// Smallest width/height that may remain after a crop.
 pub const MIN_REMAINING: u32 = 64;
+
+/// Whether the encoder can apply its own `--crop` to this input.
+///
+/// It only does so when the file is decoded through FFMS2 - any real
+/// container (mkv, mp4, webm, m2ts, ...). Raw video files are read by
+/// the encoder's native demuxers instead, and those refuse the flag:
+/// "Error: crop requires an FFMS2 container input (mp4, mkv, etc.)"
+/// (measured with the bundled v4.3.1-fast on a `.y4m`). Such sources
+/// must go through the VapourSynth pipe, where `core.std.Crop` does
+/// the same job (`FilterSettings::needs_pipe`).
+pub fn encoder_supports_native_crop(source: &Path) -> bool {
+    let ext = source
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    !matches!(ext.as_str(), "y4m" | "y2m" | "ivf" | "yuv")
+}
 
 /// Pixels removed from each frame edge. All values are kept even
 /// (`round_even`) because the FFMS2 crop in the encoder requires it.
@@ -211,6 +230,33 @@ pub fn parse_ppm(bytes: &[u8]) -> Option<CroppedFrame> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_video_inputs_refuse_the_encoders_own_crop() {
+        // Measured with the bundled v4.3.1-fast: `--crop` on these makes
+        // it exit with "crop requires an FFMS2 container input".
+        for raw in [
+            "movie.y4m",
+            "MOVIE.Y4M",
+            "pipe.y2m",
+            "fast.ivf",
+            "frames.yuv",
+        ] {
+            assert!(!encoder_supports_native_crop(Path::new(raw)), "{raw}");
+        }
+        for container in [
+            "movie.mkv",
+            "movie.mp4",
+            "movie.webm",
+            "movie.m2ts",
+            "noext",
+        ] {
+            assert!(
+                encoder_supports_native_crop(Path::new(container)),
+                "{container}"
+            );
+        }
+    }
 
     #[test]
     fn parse_ppm_reads_a_frame() {

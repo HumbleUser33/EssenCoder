@@ -1564,7 +1564,13 @@ impl EssenCoderApp {
                 ui.monospace(egui::RichText::new(command).small());
                 // Only the preview can promise the script matches: during a
                 // queued run the job may use a different filter chain.
-                if real.is_none() && self.encode.settings.filters.active() {
+                if real.is_none()
+                    && self
+                        .encode
+                        .source
+                        .as_ref()
+                        .is_some_and(|s| self.encode.settings.filters.needs_pipe(s))
+                {
                     if let Some(source) = &self.encode.source {
                         let (w, h) = self
                             .encode
@@ -1724,7 +1730,9 @@ impl EssenCoderApp {
         if self.encode.output.trim().is_empty() {
             return None;
         }
-        let filters = self.encode.settings.filters.active();
+        // Same decision as the worker: the pipe is forced even by a crop
+        // alone when the encoder cannot crop the source itself (raw .y4m).
+        let filters = self.encode.settings.filters.needs_pipe(source);
         let input = if filters {
             "-".to_string()
         } else {
@@ -2178,7 +2186,18 @@ pub(crate) fn spawn_worker(
         // Crop geometry: the pipeline path (below) crops with core.std.Crop
         // inside the `.vpy`; a direct file input uses the encoder's own
         // --crop. Both sides of Auto-Boost then see the exact same frames.
-        let crop_arg = if settings.filters.crop.is_active() && !settings.filters.active() {
+        // A raw source (.y4m, .ivf, ...) is the exception: the encoder's
+        // --crop is refused there, so a crop alone must force the pipe.
+        let crop_needs_pipe = settings.filters.crop.is_active()
+            && !essencoder_core::crop::encoder_supports_native_crop(&source);
+        if crop_needs_pipe && !settings.filters.active() {
+            send(WorkerEvent::EncodeLine(
+                "crop on a raw video input: using the VapourSynth pipe (std.Crop) - the encoder's own --crop needs a container file"
+                    .to_string(),
+            ));
+        }
+        let use_pipe = settings.filters.active() || crop_needs_pipe;
+        let crop_arg = if settings.filters.crop.is_active() && !use_pipe {
             match dims {
                 Some((w, h)) => match settings.filters.crop.validate(w, h) {
                     Ok(()) => settings.filters.crop.encoder_arg(w, h),
@@ -2201,7 +2220,7 @@ pub(crate) fn spawn_worker(
 
         // Filters: generate the .vpy and feed the encoder from vspipe's y4m.
         let mut pipeline: Option<(PathBuf, PathBuf)> = None;
-        let encode_input = if settings.filters.active() {
+        let encode_input = if use_pipe {
             let Some((vspipe_exe, vs_root)) = vapoursynth_paths() else {
                 fail(
                     "VapourSynth is not set up - run scripts\\install-vapoursynth.ps1".to_string(),

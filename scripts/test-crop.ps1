@@ -14,6 +14,8 @@
 #                          active-area metadata is re-computed for a crop
 #                          on a patched segment, verified, and the DV
 #                          layer survives the encode.
+#   6. crop on a .y4m   -> the encoder cannot crop raw inputs, so the job
+#                          must be forced through the VapourSynth pipe.
 #
 # Needs VapourSynth + vs-zip installed (scripts\install-vapoursynth.ps1).
 # Report -> Test-samples\bench\crop-report.md ; exit code = failures.
@@ -309,6 +311,46 @@ else {
     $ErrorActionPreference = 'Stop'
     Log ""
 }
+
+# ---------------------------------------------------------------------------
+# 6. Crop on a raw .y4m: the encoder refuses its own --crop there
+#    ("crop requires an FFMS2 container input"), so even a crop-only job
+#    must go through the VapourSynth pipe (std.Crop) instead.
+# ---------------------------------------------------------------------------
+Log "## 6. crop on a raw .y4m (forced VapourSynth pipe)"
+$y4m = Join-Path $work 'bars.y4m'
+& $ffmpeg -hide_banner -loglevel error -y `
+    -f lavfi -i "testsrc2=s=640x400:r=25:d=2" `
+    -vf "pad=640:480:0:40:black" -pix_fmt yuv420p $y4m 2>&1 | ForEach-Object { Log "  ffmpeg: $_" }
+Check ((Test-Path $y4m)) 'y4m source generated' $y4m
+$out6 = Join-Path $work 'y4m-crop.webm'
+$job6 = @"
+{
+  "schema_version": 1,
+  "jobs": [
+    {
+      "id": 904,
+      "source": "$($y4m -replace '\\', '\\')",
+      "output": "$($out6 -replace '\\', '\\')",
+      "settings": {
+        "speed": "Fast",
+        "container": "WebM",
+        "rate_control": "Crf",
+        "crf": 30.0,
+        "filters": { "crop": { "left": 0, "top": 40, "right": 0, "bottom": 40 } }
+      },
+      "state": { "state": "queued" }
+    }
+  ]
+}
+"@
+$r = Run-Job 'y4m-crop' $job6 $out6
+Check ($r.code -eq 0 -and $r.text -match 'FINAL ok=true') 'y4m + crop encodes fine' "exit=$($r.code)"
+Check ($r.text -match 'using the VapourSynth pipe \(std\.Crop\)') 'the forced pipe is logged'
+Check ($r.text -notmatch '--crop 640:') 'the encoder --crop is never used'
+$size6 = Probe-Size $out6
+Check ($size6 -eq '640,400') 'output is 640x400 (cropped)' "ffprobe: $size6"
+Log ""
 
 if (-not $Keep -and (Test-Path $work)) { Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue }
 

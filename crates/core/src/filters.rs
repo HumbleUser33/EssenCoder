@@ -296,9 +296,17 @@ pub struct FilterSettings {
 
 impl FilterSettings {
     /// True when at least one VapourSynth filter would run (=> use the
-    /// VapourSynth pipe). A crop alone does not force the pipe.
+    /// VapourSynth pipe). A crop alone does not force the pipe - unless
+    /// the encoder cannot crop the source itself (raw `.y4m` and the
+    /// like, see `crate::crop::encoder_supports_native_crop`).
     pub fn active(&self) -> bool {
         self.denoise.enabled || self.resize.enabled
+    }
+
+    /// Whether this encode must be piped through VapourSynth.
+    pub fn needs_pipe(&self, source: &Path) -> bool {
+        self.active()
+            || (self.crop.is_active() && !crate::crop::encoder_supports_native_crop(source))
     }
 
     /// Frame size after the crop (unchanged when disabled/invalid).
@@ -606,6 +614,20 @@ fn kernel_name(kernel: ResizeKernel) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_crop_on_a_raw_source_needs_the_pipe_too() {
+        let mut f = FilterSettings::default();
+        assert!(!f.needs_pipe(Path::new(r"C:\v\movie.mkv")));
+        f.crop.bottom = 16;
+        // A crop alone is still encoder-native on a container ...
+        assert!(!f.needs_pipe(Path::new(r"C:\v\movie.mkv")));
+        // ... but a raw .y4m has to go through std.Crop.
+        assert!(f.needs_pipe(Path::new(r"C:\v\movie.y4m")));
+        f.crop = Default::default();
+        f.resize.enabled = true;
+        assert!(f.needs_pipe(Path::new(r"C:\v\movie.mkv")));
+    }
 
     fn source() -> std::path::PathBuf {
         Path::new(r"C:\video\Sample.mkv").to_path_buf()
