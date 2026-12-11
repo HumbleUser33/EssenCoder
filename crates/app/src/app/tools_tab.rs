@@ -258,12 +258,15 @@ impl EssenCoderApp {
         let data_dir = essencoder_tools::paths::data_dir();
         let stats = essencoder_core::caches::scan(&data_dir);
         let total = essencoder_core::caches::total_bytes(&stats);
-        ui.label(format!(
-            "Caches: {} file(s), {} - they keep work the app already did, so a re-encode \
-             skips it; nothing is ever deleted automatically",
-            essencoder_core::caches::total_files(&stats),
-            essencoder_core::caches::human_size(total)
-        ));
+        ui.label(
+            egui::RichText::new(format!(
+                "Caches: {} file(s), {} - they keep work the app already did, so a \
+                 re-encode skips it; nothing is ever deleted automatically",
+                essencoder_core::caches::total_files(&stats),
+                essencoder_core::caches::human_size(total)
+            ))
+            .strong(),
+        );
         if essencoder_core::caches::over_limit(total) {
             ui.colored_label(
                 egui::Color32::from_rgb(255, 190, 90),
@@ -274,22 +277,25 @@ impl EssenCoderApp {
                 ),
             );
         }
-        // One row per known cache: the list comes from `CacheKind::ALL`, so
-        // a new cache appears here without touching this file again.
-        for stat in &stats {
+        // One block per known cache (the list comes from `CacheKind::ALL`,
+        // so a new cache appears here without touching this file again):
+        // a right-to-left row parks the button on the window's right edge
+        // and gives the text column exactly the width that is left, so the
+        // description wraps inside the window instead of running past it.
+        for (i, stat) in stats.iter().enumerate() {
             let dir = stat.kind.dir(&data_dir);
-            ui.horizontal(|ui| {
-                ui.label(format!(
-                    "{}: {} file(s), {} - {}",
-                    stat.kind.label(),
-                    stat.files,
-                    essencoder_core::caches::human_size(stat.bytes),
-                    stat.kind.description()
-                ));
+            if i > 0 {
+                ui.add_space(6.0);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if stat.files > 0
                     && ui
-                        .button(format!("Clear {}", stat.kind.label()))
-                        .on_hover_text(stat.kind.clear_hover())
+                        .button("Clear")
+                        .on_hover_text(format!(
+                            "{}: {}",
+                            stat.kind.label(),
+                            stat.kind.clear_hover()
+                        ))
                         .clicked()
                 {
                     // Each cache module owns its removal - and the wording
@@ -320,6 +326,23 @@ impl EssenCoderApp {
                             .push_log(format!("ERROR clearing the {}: {err}", stat.kind.label())),
                     }
                 }
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.strong(stat.kind.label());
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} file(s), {}",
+                                stat.files,
+                                essencoder_core::caches::human_size(stat.bytes)
+                            ))
+                            .weak(),
+                        );
+                    });
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(stat.kind.description()).weak())
+                            .wrap(),
+                    );
+                });
             });
         }
 
