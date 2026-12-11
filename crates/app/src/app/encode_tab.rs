@@ -597,6 +597,35 @@ impl GrainPass<'_> {
     }
 }
 
+/// Where this source's LSMAS index lives for every generated `.vpy`:
+/// `data/lsmasindex`, named from the file's current size + mtime so a
+/// replaced source can never be served a stale index (LSMAS reuses an
+/// index without checking the file behind it, measured 2026-12-11) -
+/// see `essencoder_core::filters::lsmas_cached_index_path`. Returns None
+/// when the source cannot be stat'ed, falling back to LSMAS' own naming;
+/// such an encode fails on its own anyway.
+pub(super) fn lsmas_index_file(source: &std::path::Path) -> Option<PathBuf> {
+    let meta = std::fs::metadata(source).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mtime_secs = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let dir = essencoder_core::caches::CacheKind::Index.dir(&essencoder_tools::paths::data_dir());
+    // LSMAS creates no folders: the first encode of a fresh install needs it.
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(essencoder_core::filters::lsmas_cached_index_path(
+        &dir,
+        source,
+        meta.len(),
+        mtime_secs,
+    ))
+}
+
 /// Runs the `SvtFgEssential` pre-analysis pass before the encode.
 /// Returns the table path, or None to encode without grain synthesis:
 /// a missing tool or a failed analysis is logged and never fails the
@@ -626,7 +655,11 @@ fn grain_table_pass(g: &mut GrainPass) -> Option<PathBuf> {
                 "vpy:{}",
                 essencoder_core::graincache::feed_vpy_hash(
                     &essencoder_core::filters::render_grain_vpy(
-                        g.source, g.filters, g.dims.0, g.dims.1,
+                        g.source,
+                        lsmas_index_file(g.source).as_deref(),
+                        g.filters,
+                        g.dims.0,
+                        g.dims.1,
                     )
                 )
             ),
@@ -853,7 +886,11 @@ fn grain_table_pass(g: &mut GrainPass) -> Option<PathBuf> {
                 let vpy = dyn_meta_temp_path(g.encode_out, "grain-analysis-temp.vpy");
                 g.dyn_temps.push(vpy.clone());
                 let script = essencoder_core::filters::render_grain_vpy(
-                    g.source, g.filters, g.dims.0, g.dims.1,
+                    g.source,
+                    lsmas_index_file(g.source).as_deref(),
+                    g.filters,
+                    g.dims.0,
+                    g.dims.1,
                 );
                 if let Err(err) = std::fs::write(&vpy, &script) {
                     line(format!(
@@ -1582,6 +1619,7 @@ impl EssenCoderApp {
                         ui.monospace(
                             egui::RichText::new(render_vpy(
                                 source,
+                                lsmas_index_file(source).as_deref(),
                                 &self.encode.settings.filters,
                                 w,
                                 h,
@@ -2236,7 +2274,8 @@ pub(crate) fn spawn_worker(
                 return;
             };
             let vpy_path = vpy_path_for(&output);
-            let script = render_vpy(&source, &settings.filters, w, h);
+            let source_index = lsmas_index_file(&source);
+            let script = render_vpy(&source, source_index.as_deref(), &settings.filters, w, h);
             if let Err(err) = std::fs::write(&vpy_path, &script) {
                 fail(format!("writing {}: {err}", vpy_path.display()), &output);
                 return;
@@ -2781,7 +2820,13 @@ pub(crate) fn spawn_worker(
             // gets its own bar (and Cancel, `run_prep_tool`): on a big file
             // that first index is real minutes, and a frozen bar there used
             // to look like a hang.
-            let index_first_run = !essencoder_core::filters::lsmas_index_path(&source).exists();
+            let index_first_run = !lsmas_index_file(&source).is_some_and(|p| p.exists());
+            if let Some(idx) = lsmas_index_file(&source) {
+                send(WorkerEvent::EncodeLine(format!(
+                    "source index: {}",
+                    idx.display()
+                )));
+            }
             send(WorkerEvent::EncodeProgress(if index_first_run {
                 essencoder_core::progress::stage_start_first_run(
                     0,

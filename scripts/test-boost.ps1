@@ -620,18 +620,25 @@ if (-not (Test-Path $doviExe) -or -not (Test-Path $dvClip)) {
         Check (@(Get-Process -Name dovi_tool -ErrorAction SilentlyContinue).Count -eq 0) 'no orphan dovi_tool after the cancel'
         Check (-not (Test-Path $outD3)) 'the cancelled run left no output'
         Check (@(Get-ChildItem $work -Filter '*.dvtemp.*' -ErrorAction SilentlyContinue).Count -eq 0) 'the killed extraction left no temp'
-        # The indexing lane always shows for a filtered encode (warm or not).
+        # The indexing lane always shows for a filtered encode (warm or not),
+        # and the LSMAS index belongs to the app's cache now - never to the
+        # user's video folder (a replaced file would silently reuse the old
+        # index there; the cache name carries size+mtime instead).
         $outD4 = Join-Path $work 'index-lane.webm'
         $jobD4 = Join-Path $work 'index-lane.job.json'
         $escD = $source -replace '\\', '\\'
         $resize = '{ "resize": { "enabled": true, "width": 640, "height": 360, "kernel": "Spline36", "keep_aspect": false } }'
         [IO.File]::WriteAllText($jobD4, (New-DvJob 1013 $outD4 $resize), $utf8NoBom)
+        Remove-Item "$source.lwi" -Force -ErrorAction SilentlyContinue
         cmd /c "`"$exe`" --headless `"$jobD4`"" 1> (Join-Path $work 'dv4.out.txt') 2> (Join-Path $work 'dv4.err.txt')
         $codeD4 = $LASTEXITCODE
         $encD4 = ((Get-Content (Join-Path $work 'dv4.out.txt') -ErrorAction SilentlyContinue) -join "`n")
         Check ($codeD4 -eq 0 -and $encD4 -match 'FINAL ok=true') 'filtered lane job ok' "exit=$codeD4"
         Check ($encD4 -match 'checking filter pipeline') 'the indexing preflight ran and is announced'
-        Check (Test-Path "$source.lwi") 'the LSMAS index sits next to the source'
+        Check ($encD4 -match 'source index: .*lsmasindex') 'the LSMAS index lives in the app cache'
+        Check (-not (Test-Path "$source.lwi")) 'no .lwi sits next to the source'
+        $lwiCache = Join-Path (Split-Path $exe) 'data\lsmasindex'
+        Check (@(Get-ChildItem $lwiCache -Filter 'lwi-*.lwi' -ErrorAction SilentlyContinue).Count -ge 1) 'the cache folder holds the index files'
     }
 }
 Log ""

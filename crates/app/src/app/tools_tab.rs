@@ -307,6 +307,10 @@ impl EssenCoderApp {
                             essencoder_core::boostcache::clear(&dir)
                                 .map(|n| format!("{n} analysis(es) removed"))
                         }
+                        essencoder_core::caches::CacheKind::Index => {
+                            essencoder_core::filters::clear_index_cache(&dir)
+                                .map(|n| format!("{n} index(es) removed"))
+                        }
                     };
                     match cleared {
                         Ok(detail) => {

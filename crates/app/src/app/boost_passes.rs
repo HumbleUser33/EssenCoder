@@ -227,7 +227,7 @@ fn index_prime(
     vpy: &Path,
     quiet: bool,
 ) -> Result<std::process::Output, String> {
-    let first_run = !essencoder_core::filters::lsmas_index_path(ctx.source).exists();
+    let first_run = !super::encode_tab::lsmas_index_file(ctx.source).is_some_and(|p| p.exists());
     (ctx.send)(WorkerEvent::EncodeProgress(if first_run {
         essencoder_core::progress::stage_start_first_run(0, ProgressStage::Indexing)
     } else {
@@ -778,8 +778,9 @@ fn metric_plugin_hint(metric: BoostMetric) -> &'static str {
 
 /// Build every LSMAS `.lwi` index the scoring workers will share, once,
 /// single-process: `vspipe --info` evaluates the metrics script, which
-/// instantiates each `LWLibavSource` and writes its index next to the
-/// source. Afterwards the parallel workers only read finished indexes
+/// instantiates each `LWLibavSource` and builds its index (the user's
+/// source in the app's index cache, the job's fast pass next to itself).
+/// Afterwards the parallel workers only read finished indexes
 /// (concurrent creation corrupts them, see `run_metrics_parallel`). On a
 /// resumed run the indexes exist and this is a quick validation.
 fn prime_lsmas_indices(
@@ -1327,6 +1328,7 @@ pub fn run_stages(
         let script = render_boost_vpy(
             ctx.source,
             &fastpass,
+            super::encode_tab::lsmas_index_file(ctx.source).as_deref(),
             &ctx.settings.filters,
             ctx.dims.0,
             ctx.dims.1,

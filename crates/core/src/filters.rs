@@ -353,16 +353,43 @@ impl FilterSettings {
     }
 }
 
-/// Where LSMAS keeps the index of `source`: its name plus `.lwi`, next to
-/// the file itself (`clip.mkv` -> `clip.mkv.lwi` - verified against the
-/// bundled VapourSynth R82 + vapoursynth-lsmas: the first `vspipe --info`
-/// writes that exact file and prints "Creating lwi index file", a warm
-/// one writes nothing). Existence tells the UI whether the indexing stage
-/// is a slow first run or a quick warm check.
-pub fn lsmas_index_path(source: &std::path::Path) -> std::path::PathBuf {
-    let mut p = source.as_os_str().to_os_string();
-    p.push(".lwi");
-    std::path::PathBuf::from(p)
+/// Where the app keeps the LSMAS index of `source` inside its own index
+/// cache: `lwi-<hash>.lwi`, the hash covering the lowercased source path,
+/// the file's current size and mtime. LSMAS reuses an existing index
+/// without checking the file behind it (measured with the bundled R82 +
+/// vapoursynth-lsmas 2026-12-11: replacing the video left the old index
+/// loading silently), so the stamp is part of the name - a changed source
+/// gets a fresh index, and the stale one waits in the cache for the Tools
+/// page clear (nothing is ever auto-deleted, `CacheKind::Index`). This
+/// also keeps the user's video folders clean: LSMAS' default is a `.lwi`
+/// right next to the movie, invisible to the app and never removed.
+pub fn lsmas_cached_index_path(
+    index_dir: &std::path::Path,
+    source: &std::path::Path,
+    size: u64,
+    mtime_secs: u64,
+) -> std::path::PathBuf {
+    let key = format!(
+        "{}|{size}|{mtime_secs}",
+        source.display().to_string().to_lowercase()
+    );
+    index_dir.join(format!("lwi-{}.lwi", crate::caches::hash_hex(&key)))
+}
+
+/// Deletes every index in the cache folder, returning how many went. The
+/// Tools page owns the click; nothing calls this automatically. A stale
+/// `.lwi` next to a video (the pre-cache default, or another app's) is
+/// never touched - this only clears the app's own folder.
+pub fn clear_index_cache(index_dir: &Path) -> std::io::Result<usize> {
+    let mut removed = 0;
+    for entry in std::fs::read_dir(index_dir)? {
+        let path = entry?.path();
+        if path.is_file() && path.extension().is_some_and(|e| e == "lwi") {
+            std::fs::remove_file(&path)?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }
 
 /// Percent (0-100) from one LSMAS index-build progress line, None for
@@ -415,10 +442,29 @@ fn py_path(path: &Path) -> String {
     }
 }
 
+/// The `LWLibavSource` reader line. `index` pins the `.lwi` into the app's
+/// index cache (`lsmas_cached_index_path`); without it LSMAS writes next to
+/// the source, where a replaced file is silently re-read with the stale
+/// index (measured 2026-12-11).
+fn lsmas_source_line(var: &str, source: &Path, index: Option<&Path>) -> String {
+    let mut line = format!(
+        "{var} = core.lsmas.LWLibavSource(source={}",
+        py_path(source)
+    );
+    match index {
+        Some(idx) => line.push_str(&format!(", cachefile={})", py_path(idx))),
+        None => line.push(')'),
+    }
+    line
+}
+
 /// Renders a complete `.vpy` script. `src_width`/`src_height` come from the
 /// ffprobe info card and are used for the aspect-ratio-preserving resize.
+/// `source_index` is the app-managed `.lwi` location (see
+/// `lsmas_cached_index_path`); `None` falls back to LSMAS' own naming.
 pub fn render_vpy(
     source: &Path,
+    source_index: Option<&Path>,
     settings: &FilterSettings,
     src_width: u32,
     src_height: u32,
@@ -428,10 +474,7 @@ pub fn render_vpy(
         "import vapoursynth as vs".to_string(),
         String::new(),
         "core = vs.core".to_string(),
-        format!(
-            "clip = core.lsmas.LWLibavSource(source={})",
-            py_path(source)
-        ),
+        lsmas_source_line("clip", source, source_index),
     ];
     // The crop always runs first: denoise, resize and the Auto-Boost
     // metrics then all see the same cropped frame as the final encode.
@@ -460,6 +503,7 @@ pub fn render_vpy(
 /// because grain amplitude scales with the coded resolution.
 pub fn render_grain_vpy(
     source: &Path,
+    source_index: Option<&Path>,
     settings: &FilterSettings,
     src_width: u32,
     src_height: u32,
@@ -469,10 +513,7 @@ pub fn render_grain_vpy(
         "import vapoursynth as vs".to_string(),
         String::new(),
         "core = vs.core".to_string(),
-        format!(
-            "clip = core.lsmas.LWLibavSource(source={})",
-            py_path(source)
-        ),
+        lsmas_source_line("clip", source, source_index),
     ];
     push_crop(settings, &mut lines);
     push_resize(settings, src_width, src_height, &mut lines);
@@ -490,6 +531,7 @@ pub fn render_grain_vpy(
 pub fn render_boost_vpy(
     source: &Path,
     fastpass: &Path,
+    source_index: Option<&Path>,
     settings: &FilterSettings,
     src_width: u32,
     src_height: u32,
@@ -525,10 +567,7 @@ pub fn render_boost_vpy(
         // remaining RAM (see boost::scoring_worker_budget).
         format!("core.num_threads = {threads}"),
         format!("core.max_cache_size = {cache_mib}"),
-        format!(
-            "clip = core.lsmas.LWLibavSource(source={})",
-            py_path(source)
-        ),
+        lsmas_source_line("clip", source, source_index),
     ];
     // The crop always runs first: denoise, resize and the Auto-Boost
     // metrics then all see the same cropped frame as the final encode.
@@ -637,7 +676,7 @@ mod tests {
     fn plain_source_only() {
         let s = FilterSettings::default();
         assert!(!s.active());
-        let vpy = render_vpy(&source(), &s, 3840, 2160);
+        let vpy = render_vpy(&source(), None, &s, 3840, 2160);
         assert!(
             vpy.contains("clip = core.lsmas.LWLibavSource(source=r'C:\\video\\Sample.mkv')"),
             "{vpy}"
@@ -648,11 +687,73 @@ mod tests {
     }
 
     #[test]
-    fn lsmas_index_is_the_source_name_plus_lwi() {
-        // The `.lwi` name drives the "first run" label: verified against
-        // the bundled R82 (the first `vspipe --info` writes exactly this).
-        let p = lsmas_index_path(std::path::Path::new(r"C:\video\Sample.mkv"));
-        assert_eq!(p, std::path::Path::new(r"C:\video\Sample.mkv.lwi"));
+    fn the_index_cache_name_follows_the_source_and_its_stamp() {
+        // The name drives the "first run" label and cache reuse: same file
+        // -> same name, any change of the file -> a different name, so LSMAS
+        // (which never checks the source behind an index itself) can only
+        // ever read an index made for the exact current file.
+        let dir = std::path::Path::new(r"C:\app\data\lsmasindex");
+        let same = std::path::Path::new(r"C:\video\Sample.mkv");
+        let p = lsmas_cached_index_path(dir, same, 1000, 500);
+        let again =
+            lsmas_cached_index_path(dir, std::path::Path::new(r"c:\VIDEO\Sample.mkv"), 1000, 500);
+        assert_eq!(p, again, "case-insensitive Windows paths share one index");
+        assert!(p.starts_with(dir), "{p:?}");
+        assert!(p.to_string_lossy().ends_with(".lwi"), "{p:?}");
+        assert_ne!(
+            p,
+            lsmas_cached_index_path(dir, same, 1001, 500),
+            "size change"
+        );
+        assert_ne!(
+            p,
+            lsmas_cached_index_path(dir, same, 1000, 501),
+            "mtime change"
+        );
+        assert_ne!(
+            p,
+            lsmas_cached_index_path(dir, std::path::Path::new(r"C:\video\Other.mkv"), 1000, 500),
+            "other file"
+        );
+    }
+
+    #[test]
+    fn an_index_path_lands_in_the_script_as_cachefile() {
+        let s = FilterSettings::default();
+        let vpy = render_vpy(
+            &source(),
+            Some(std::path::Path::new(r"C:\app\data\lsmasindex\lwi-abc.lwi")),
+            &s,
+            1920,
+            1080,
+        );
+        assert!(
+            vpy.contains(
+                "clip = core.lsmas.LWLibavSource(source=r'C:\\video\\Sample.mkv', cachefile=r'C:\\app\\data\\lsmasindex\\lwi-abc.lwi')"
+            ),
+            "{vpy}"
+        );
+        // The fast-pass reference of a metrics script keeps LSMAS' own
+        // naming: that index lives and dies with the job's temp folder.
+        let b = render_boost_vpy(
+            &source(),
+            Path::new(r"C:\tmp\fastpass.ivf"),
+            None,
+            &s,
+            1920,
+            1080,
+            crate::boost::BoostMetric::Xpsnr,
+            3,
+            crate::boost::WorkerBudget {
+                threads: 16,
+                cache_mib: 2048,
+            },
+        );
+        assert!(
+            b.contains("rec = core.lsmas.LWLibavSource(source=r'C:\\tmp\\fastpass.ivf')"),
+            "{b}"
+        );
+        assert!(!b.contains("cachefile"), "{b}");
     }
 
     #[test]
@@ -678,7 +779,7 @@ mod tests {
     fn defaults_emit_no_arguments() {
         let mut s = FilterSettings::default();
         s.denoise.enabled = true;
-        let vpy = render_vpy(&source(), &s, 3840, 2160);
+        let vpy = render_vpy(&source(), None, &s, 3840, 2160);
         assert!(vpy.contains("clip = core.fft3dneocl.FFT3D(clip)"), "{vpy}");
     }
 
@@ -694,7 +795,7 @@ mod tests {
             ..Default::default()
         };
         s.denoise.enabled = true;
-        let vpy = render_vpy(&source(), &s, 1920, 1080);
+        let vpy = render_vpy(&source(), None, &s, 1920, 1080);
         let crop_at = vpy
             .find("core.std.Crop(clip, left=0, top=140, right=0, bottom=140)")
             .unwrap();
@@ -716,7 +817,7 @@ mod tests {
         s.resize.width = 1280;
         s.resize.keep_aspect = true;
         // 1920x1080 -> crop to 1920x800 -> aspect keeps 1280x532 (even).
-        let vpy = render_vpy(&source(), &s, 1920, 1080);
+        let vpy = render_vpy(&source(), None, &s, 1920, 1080);
         assert!(vpy.contains("width=1280, height=532"), "{vpy}");
         assert_eq!(s.output_size(1920, 1080), (1280, 532));
         // Without resize the output is just the cropped frame.
@@ -737,6 +838,7 @@ mod tests {
         let vpy = render_boost_vpy(
             &source(),
             Path::new(r"C:\tmp\fastpass.ivf"),
+            None,
             &s,
             1920,
             1080,
@@ -770,7 +872,7 @@ mod tests {
         s.denoise.sigma3 = 2.0;
         s.denoise.device_id = 1;
         s.denoise.crop_l = 8;
-        let vpy = render_vpy(&source(), &s, 3840, 2160);
+        let vpy = render_vpy(&source(), None, &s, 3840, 2160);
         assert!(vpy.contains(
             "FFT3D(clip, sigma=3.0, bt=4, planes=[0], bw=64, ow=16, sharpen=1.5, sigma2=3.5, sigma3=2.0, l=8, device_id=1)"
         ), "{vpy}");
@@ -823,7 +925,7 @@ mod tests {
         s.resize.keep_aspect = false;
         s.resize.width = 1280;
         s.resize.height = 960;
-        let vpy = render_vpy(&source(), &s, 3840, 2160);
+        let vpy = render_vpy(&source(), None, &s, 3840, 2160);
         assert!(
             vpy.contains("core.resize.Spline36(clip, width=1280, height=960)"),
             "{vpy}"
@@ -836,19 +938,19 @@ mod tests {
         s.denoise.enabled = true;
         s.resize.enabled = true;
         s.order = FilterOrder::ResizeFirst;
-        let vpy = render_vpy(&source(), &s, 3840, 2160);
+        let vpy = render_vpy(&source(), None, &s, 3840, 2160);
         let den = vpy.find("FFT3D").unwrap();
         let res = vpy.find("resize").unwrap();
         assert!(res < den, "{vpy}");
         s.order = FilterOrder::DenoiseFirst;
-        let vpy = render_vpy(&source(), &s, 3840, 2160);
+        let vpy = render_vpy(&source(), None, &s, 3840, 2160);
         assert!(vpy.find("FFT3D").unwrap() < vpy.find("resize").unwrap());
     }
 
     #[test]
     fn path_with_quote_is_escaped() {
         let s = FilterSettings::default();
-        let vpy = render_vpy(Path::new(r"C:\it's\Sample.mkv"), &s, 1920, 1080);
+        let vpy = render_vpy(Path::new(r"C:\it's\Sample.mkv"), None, &s, 1920, 1080);
         assert!(
             vpy.contains(r#"clip = core.lsmas.LWLibavSource(source='C:\\it\'s\\Sample.mkv')"#),
             "{vpy}"
@@ -870,6 +972,7 @@ mod tests {
         let vpy = render_boost_vpy(
             &source(),
             fastpass,
+            None,
             &s,
             1920,
             1080,
@@ -901,6 +1004,7 @@ mod tests {
         let vpy = render_boost_vpy(
             &source(),
             Path::new(r"C:\tmp\f.ivf"),
+            None,
             &s,
             1920,
             1080,
@@ -944,7 +1048,7 @@ mod tests {
         s.resize.enabled = true;
         s.resize.width = 1920;
         s.resize.height = 800;
-        let vpy = render_grain_vpy(&source(), &s, 1920, 1360);
+        let vpy = render_grain_vpy(&source(), None, &s, 1920, 1360);
         assert!(
             vpy.contains("core.std.Crop(clip, left=8, top=0, right=0, bottom=0)"),
             "{vpy}"
@@ -960,6 +1064,7 @@ mod tests {
         let vpy = render_boost_vpy(
             &source(),
             Path::new(r"C:\tmp\f.ivf"),
+            None,
             &s,
             3840,
             2160,

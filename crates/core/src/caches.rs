@@ -25,12 +25,18 @@ pub enum CacheKind {
     Grain,
     /// `data/boostcache`: Auto-Boost analyses (scene scores + scene list).
     Boost,
+    /// `data/lsmasindex`: the LSMAS (VapourSynth) source indexes.
+    Index,
 }
 
 impl CacheKind {
     /// Every cache the app knows about, in Tools page order.
-    pub const ALL: &'static [CacheKind] =
-        &[CacheKind::Metadata, CacheKind::Grain, CacheKind::Boost];
+    pub const ALL: &'static [CacheKind] = &[
+        CacheKind::Metadata,
+        CacheKind::Grain,
+        CacheKind::Boost,
+        CacheKind::Index,
+    ];
 
     /// Folder name under `data/` - the single place these names are written.
     pub const fn dir_name(self) -> &'static str {
@@ -38,6 +44,7 @@ impl CacheKind {
             CacheKind::Metadata => "hdrcache",
             CacheKind::Grain => "graincache",
             CacheKind::Boost => "boostcache",
+            CacheKind::Index => "lsmasindex",
         }
     }
 
@@ -52,6 +59,7 @@ impl CacheKind {
             CacheKind::Metadata => "Metadata cache",
             CacheKind::Grain => "Grain analysis cache",
             CacheKind::Boost => "Auto-Boost analysis cache",
+            CacheKind::Index => "Source index cache",
         }
     }
 
@@ -67,6 +75,10 @@ impl CacheKind {
             CacheKind::Boost => {
                 "Auto-Boost analyses (per-scene scores + scene list), kept so a new CRF or \
                  profile skips the fast pass and the scoring"
+            }
+            CacheKind::Index => {
+                "VapourSynth source indexes (.lwi) kept out of the video folders and reused \
+                 by every encode of the same file"
             }
         }
     }
@@ -85,6 +97,10 @@ impl CacheKind {
             CacheKind::Boost => {
                 "delete every cached Auto-Boost analysis (the next encode of that \
                  source redoes the fast pass and the scoring)"
+            }
+            CacheKind::Index => {
+                "delete every cached source index (the next encode of a source rebuilds \
+                 its index - a few minutes on a long movie)"
             }
         }
     }
