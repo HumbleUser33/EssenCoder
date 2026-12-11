@@ -7,6 +7,7 @@ mod boost_tab;
 mod crop_tab;
 mod denoise_tab;
 mod encode_tab;
+mod grain_pass;
 mod grain_tab;
 mod hdr_extract;
 mod page_paths;
