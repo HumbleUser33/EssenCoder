@@ -8,6 +8,7 @@ mod crop_tab;
 mod denoise_tab;
 mod encode_tab;
 mod grain_tab;
+mod page_paths;
 mod profiles_tab;
 mod queue_tab;
 mod resize_tab;
