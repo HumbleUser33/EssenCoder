@@ -8,6 +8,7 @@ mod crop_tab;
 mod denoise_tab;
 mod encode_tab;
 mod grain_tab;
+mod hdr_extract;
 mod page_paths;
 mod prep;
 mod profiles_tab;
