@@ -249,77 +249,71 @@ impl EssenCoderApp {
             });
         }
 
-        // ---- metadata cache ------------------------------------------------
-        // The DV RPU / HDR10+ extractions live in `data/hdrcache` and are
-        // kept forever by design: re-encoding the same source (or with
-        // other settings) then skips the extraction. Removing them is a
-        // manual click, never automatic.
-        let cache_dir = essencoder_tools::paths::data_dir().join("hdrcache");
-        let cache_files = std::fs::read_dir(&cache_dir)
-            .map(|rd| rd.flatten().filter(|e| e.path().is_file()).count())
-            .unwrap_or(0);
-        ui.horizontal(|ui| {
-            ui.label(format!(
-                "Metadata cache: {cache_files} file(s) - Dolby Vision / HDR10+ \
-                 extractions, kept so re-encodes skip the extraction"
-            ));
-            if cache_files > 0
-                && ui
-                    .button("Clear metadata cache")
-                    .on_hover_text(
-                        "delete every cached extraction (they will be \
-                                    re-extracted on the next encode that needs them)",
-                    )
-                    .clicked()
-            {
-                match essencoder_core::hdrcache::clear(&cache_dir) {
-                    Ok(n) => self.push_log(format!(
-                        "metadata cache cleared ({n} extraction(s) removed)"
-                    )),
-                    Err(err) => self.push_log(format!("ERROR clearing the metadata cache: {err}")),
-                }
-            }
-        });
-
-        // ---- film-grain analysis cache -------------------------------------
-        // Auto-mode grain tables live in `data/graincache`: the analysis
-        // reads every frame (tens of minutes on a movie) but only depends
-        // on the source, the feed geometry, the settings and the tools, so
-        // re-encodes reuse it. Removing them is a manual click too.
-        let grain_dir = essencoder_tools::paths::data_dir().join("graincache");
-        let grain_files = std::fs::read_dir(&grain_dir)
-            .map(|rd| {
-                rd.flatten()
-                    .filter(|e| {
-                        e.path().is_file() && e.path().extension().is_some_and(|x| x == "tbl")
-                    })
-                    .count()
-            })
-            .unwrap_or(0);
-        ui.horizontal(|ui| {
-            ui.label(format!(
-                "Grain analysis cache: {grain_files} table(s) - film-grain analyses, kept so \
-                 re-encodes skip the analysis"
-            ));
-            if grain_files > 0
-                && ui
-                    .button("Clear grain analysis cache")
-                    .on_hover_text(
-                        "delete every cached film-grain analysis (it will be \
-                         re-analysed on the next encode that needs it)",
-                    )
-                    .clicked()
-            {
-                match essencoder_core::graincache::clear(&grain_dir) {
-                    Ok(n) => self.push_log(format!(
-                        "grain analysis cache cleared ({n} table(s) removed)"
-                    )),
-                    Err(err) => {
-                        self.push_log(format!("ERROR clearing the grain analysis cache: {err}"))
+        // ---- caches --------------------------------------------------------
+        // Every analysis cache lives in its own folder under `data/` and is
+        // kept forever by design: the work they save (a DV extraction, tens
+        // of minutes of film-grain analysis) is worth more than the disk it
+        // costs. Removing one is a manual click, never automatic - past
+        // 1 GiB (`essencoder_core::caches`) the section only says so.
+        let data_dir = essencoder_tools::paths::data_dir();
+        let stats = essencoder_core::caches::scan(&data_dir);
+        let total = essencoder_core::caches::total_bytes(&stats);
+        ui.label(format!(
+            "Caches: {} file(s), {} - they keep work the app already did, so a re-encode \
+             skips it; nothing is ever deleted automatically",
+            essencoder_core::caches::total_files(&stats),
+            essencoder_core::caches::human_size(total)
+        ));
+        if essencoder_core::caches::over_limit(total) {
+            ui.colored_label(
+                egui::Color32::from_rgb(255, 190, 90),
+                format!(
+                    "the caches now hold {} (the friendly limit is 1 GB) - clearing one \
+                     below only means that work is redone once",
+                    essencoder_core::caches::human_size(total)
+                ),
+            );
+        }
+        // One row per known cache: the list comes from `CacheKind::ALL`, so
+        // a new cache appears here without touching this file again.
+        for stat in &stats {
+            let dir = stat.kind.dir(&data_dir);
+            ui.horizontal(|ui| {
+                ui.label(format!(
+                    "{}: {} file(s), {} - {}",
+                    stat.kind.label(),
+                    stat.files,
+                    essencoder_core::caches::human_size(stat.bytes),
+                    stat.kind.description()
+                ));
+                if stat.files > 0
+                    && ui
+                        .button(format!("Clear {}", stat.kind.label()))
+                        .on_hover_text(stat.kind.clear_hover())
+                        .clicked()
+                {
+                    // Each cache module owns its removal - and the wording
+                    // of what one of its entries actually is.
+                    let cleared = match stat.kind {
+                        essencoder_core::caches::CacheKind::Metadata => {
+                            essencoder_core::hdrcache::clear(&dir)
+                                .map(|n| format!("{n} extraction(s) removed"))
+                        }
+                        essencoder_core::caches::CacheKind::Grain => {
+                            essencoder_core::graincache::clear(&dir)
+                                .map(|n| format!("{n} table(s) removed"))
+                        }
+                    };
+                    match cleared {
+                        Ok(detail) => {
+                            self.push_log(format!("{} cleared ({})", stat.kind.label(), detail))
+                        }
+                        Err(err) => self
+                            .push_log(format!("ERROR clearing the {}: {err}", stat.kind.label())),
                     }
                 }
-            }
-        });
+            });
+        }
 
         ui.separator();
         ui.strong("Log");

@@ -616,7 +616,8 @@ fn grain_table_pass(g: &mut GrainPass) -> Option<PathBuf> {
     // key is the source, both analysis tools, and a signature covering the
     // exact feed (geometry) plus the estimation settings - temp paths and
     // output names never enter it, so any re-encode with the same feed hits.
-    let cache_dir = essencoder_tools::paths::data_dir().join("graincache");
+    let cache_dir =
+        essencoder_core::caches::CacheKind::Grain.dir(&essencoder_tools::paths::data_dir());
     let grain_sig = if g.grain.table_diff {
         None // Difference depends on the filtered video: never cached.
     } else {
@@ -2284,7 +2285,8 @@ pub(crate) fn spawn_worker(
             cancel: &cancel,
             pids: &pid_slot,
         };
-        let hdrcache_dir = essencoder_tools::paths::data_dir().join("hdrcache");
+        let hdrcache_dir =
+            essencoder_core::caches::CacheKind::Metadata.dir(&essencoder_tools::paths::data_dir());
         let dyn_cache = DynCache {
             dir: &hdrcache_dir,
             source: &source,
