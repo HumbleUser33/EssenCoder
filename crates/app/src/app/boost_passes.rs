@@ -267,11 +267,11 @@ fn index_prime(
             ));
         }
     };
-    let prep = super::encode_tab::Prep {
+    let prep = super::prep::Prep {
         cancel: ctx.cancel,
         pids: ctx.pids,
     };
-    match super::encode_tab::run_prep_tool_lines(&mut cmd, &prep, on_index_line) {
+    match super::prep::run_prep_tool_lines(&mut cmd, &prep, on_index_line) {
         Ok(Some(out)) => Ok(out),
         Ok(None) => Err(CANCELLED.to_string()),
         Err(err) => Err(format!(

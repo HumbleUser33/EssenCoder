@@ -9,6 +9,7 @@ mod denoise_tab;
 mod encode_tab;
 mod grain_tab;
 mod page_paths;
+mod prep;
 mod profiles_tab;
 mod progress_ui;
 mod queue_tab;
