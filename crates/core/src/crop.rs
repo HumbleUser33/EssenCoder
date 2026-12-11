@@ -12,7 +12,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 /// Smallest width/height that may remain after a crop.
-pub const MIN_REMAINING: u32 = 64;
+pub(crate) const MIN_REMAINING: u32 = 64;
 
 /// Whether the encoder can apply its own `--crop` to this input.
 ///

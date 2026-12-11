@@ -3,6 +3,13 @@
 #
 #   .\scripts\fft3d-perf.ps1
 #
+# WARNING (2026-12-08): the §2 worker-scaling numbers of an earlier run of
+# this script are WRONG - stdout was consumed through PowerShell, which
+# throttled the pipeline (1.9x instead of the real ~3.7x at 4 workers, and
+# the FFT3D two-speed state skewed the rest). The authoritative figures are
+# in docs/fft3dneocl-diagnostic.md and docs/scoring-parallel-vship.md.
+# This script remains valid only as the variant-matrix repro (§1).
+#
 # Reproduces the measurements of docs/fft3d-performance.md on the real
 # Riddick chain: variant matrix (threads, planes, order, bt, block size)
 # and concurrent-worker scaling, with GPU utilization / VRAM sampled

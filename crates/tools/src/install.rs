@@ -77,7 +77,7 @@ pub fn install_release(
 }
 
 /// `sha256 <file>` as lowercase hex.
-pub fn sha256_of_file(path: &Path) -> Result<String> {
+pub(crate) fn sha256_of_file(path: &Path) -> Result<String> {
     use std::io::Read;
     let mut file =
         std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
@@ -144,7 +144,7 @@ fn extract_with_bsdtar(archive: &Path, dest: &Path) -> Result<()> {
 /// Move the extracted payload into place. If the staging folder holds a
 /// single top-level directory, its content is what gets activated.
 /// The old directory is renamed to `.old-<id>` and removed best-effort.
-pub fn activate(staging: &Path, target: &Path) -> Result<()> {
+pub(crate) fn activate(staging: &Path, target: &Path) -> Result<()> {
     let payload = single_root_child(staging).unwrap_or_else(|| staging.to_path_buf());
 
     let old = target.with_file_name(format!(

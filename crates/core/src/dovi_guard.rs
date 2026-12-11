@@ -44,7 +44,7 @@ pub struct ActiveArea {
 }
 
 impl ActiveArea {
-    pub fn is_zero(self) -> bool {
+    pub(crate) fn is_zero(self) -> bool {
         self.left == 0 && self.right == 0 && self.top == 0 && self.bottom == 0
     }
 
@@ -99,7 +99,7 @@ fn area_from_preset(preset: &Value) -> Option<ActiveArea> {
 }
 
 /// First `Level5` block of a `dovi_tool info` JSON dump.
-pub fn parse_active_area_info(info: &Value) -> Option<ActiveArea> {
+pub(crate) fn parse_active_area_info(info: &Value) -> Option<ActiveArea> {
     let blocks = info
         .get("vdr_dm_data")?
         .get("cmv29_metadata")?

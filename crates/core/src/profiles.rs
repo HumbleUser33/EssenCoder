@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::encode::EncodeSettings;
 
 /// Schema version of a profile file.
-pub const PROFILE_SCHEMA_VERSION: u32 = 1;
+pub(crate) const PROFILE_SCHEMA_VERSION: u32 = 1;
 
 /// A saved setup, as it lives on disk.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -30,7 +30,7 @@ pub struct Profile {
 /// Turns whatever the user typed into a safe file name: no path separators,
 /// no `.` / `..`, no control characters, no leading/trailing spaces, and a
 /// length a Windows path can take. Returns `None` when nothing is left.
-pub fn sanitize_name(raw: &str) -> Option<String> {
+pub(crate) fn sanitize_name(raw: &str) -> Option<String> {
     let mut out = String::new();
     for c in raw.trim().chars() {
         match c {
@@ -58,7 +58,7 @@ pub fn sanitize_name(raw: &str) -> Option<String> {
 
 /// Path of a profile file (the name is sanitized by the caller, `list` and
 /// `load` do it themselves).
-pub fn profile_path(dir: &Path, name: &str) -> PathBuf {
+pub(crate) fn profile_path(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!("{name}.json"))
 }
 

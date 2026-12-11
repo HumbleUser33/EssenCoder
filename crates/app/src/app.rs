@@ -22,7 +22,7 @@ use essencoder_tools::install::InstallReport;
 use essencoder_tools::update::UpdatePlan;
 
 use av1_tab::Av1State;
-pub use encode_tab::EncodeDoneReport;
+use encode_tab::EncodeDoneReport;
 use encode_tab::EncodeState;
 pub(crate) use encode_tab::{spawn_worker, EncodeRun};
 use essencoder_core::probe::VideoInfo;

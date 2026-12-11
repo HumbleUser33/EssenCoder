@@ -75,6 +75,8 @@ impl Cancel {
     }
 }
 
+// Needed by `#[derive(Default)]` on the state structs that carry
+// `Arc<Cancel>` (an unsignalled cancel token is what a fresh state wants).
 impl Default for Cancel {
     fn default() -> Self {
         Self::new()
@@ -479,7 +481,7 @@ fn configure(_cmd: &mut Command) {}
 
 /// Assigns a freshly spawned child to the job (Windows).
 #[cfg(windows)]
-pub fn assign_child(child: &std::process::Child) {
+pub(crate) fn assign_child(child: &std::process::Child) {
     if let Some(job) = JOB.get() {
         // SAFETY: `job` is a valid handle created once by the guard;
         // `child` is alive and its handle is valid while assigned.
@@ -491,7 +493,7 @@ pub fn assign_child(child: &std::process::Child) {
 }
 
 #[cfg(not(windows))]
-pub fn assign_child(_child: &std::process::Child) {}
+pub(crate) fn assign_child(_child: &std::process::Child) {}
 
 #[cfg(windows)]
 use std::os::windows::io::AsRawHandle;

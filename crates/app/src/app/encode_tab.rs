@@ -23,6 +23,9 @@ use essencoder_core::progress::{parse_progress_line, EncodeProgress};
 
 use super::{EssenCoderApp, WorkerEvent};
 
+/// Length of a "Test 10 s" encode: fixed on purpose (the button says it).
+const TEST_DURATION_SEC: f64 = 10.0;
+
 /// Persistent per-encode log (`data/logs/encode-<epoch>.log`) so a failure
 /// that happens while nobody is watching the window can still be read after
 /// the fact. Flushed per line: survives a force-quit of the app. A missing
@@ -118,9 +121,9 @@ pub struct EncodeState {
     pub settings: essencoder_core::encode::EncodeSettings,
     /// Editable output path (`.webm`).
     pub output: String,
-    /// Test encode: start position (s) and length (s).
+    /// Test encode: start position (s); the length is the fixed
+    /// [`TEST_DURATION_SEC`] the button advertises.
     pub test_start_sec: f64,
-    pub test_length_sec: f64,
     pub running: bool,
     pub progress: Option<EncodeProgress>,
     /// Live progress of an overlapped grain-table pre-analysis (its own
@@ -170,7 +173,6 @@ impl EncodeState {
         Self {
             settings,
             test_start_sec: 30.0,
-            test_length_sec: 10.0,
             ..Default::default()
         }
     }
@@ -1359,12 +1361,7 @@ pub(super) fn pre_stage_text(p: &EncodeProgress, elapsed_s: u64) -> String {
 /// check - gets the sweep so the bar never sits frozen: a slow first
 /// index (minutes on a big file) then visibly works, and Cancel - which
 /// now reaches these children - is clearly aimed at something live.
-pub(super) fn pre_stage_ui(
-    ui: &mut egui::Ui,
-    p: &EncodeProgress,
-    elapsed_s: u64,
-    width: Option<f32>,
-) {
+pub(super) fn pre_stage_ui(ui: &mut egui::Ui, p: &EncodeProgress, elapsed_s: u64) {
     // A sweep or a ticking seconds label needs its own repaint; a live
     // percent repaints when its event lands, but the seconds keep moving
     // between events, so ask either way.
@@ -1376,16 +1373,13 @@ pub(super) fn pre_stage_ui(
     } else {
         (ui.input(|i| i.time) as f32 % 1.5) / 1.5
     };
-    let mut bar = egui::ProgressBar::new(frac)
+    let bar = egui::ProgressBar::new(frac)
         .text(pre_stage_text(p, elapsed_s))
         .fill(if live {
             egui::Color32::from_rgb(96, 140, 190)
         } else {
             egui::Color32::from_rgb(120, 150, 190)
         });
-    if let Some(w) = width {
-        bar = bar.desired_width(w);
-    }
     ui.add(bar);
 }
 
@@ -1872,7 +1866,7 @@ impl EssenCoderApp {
                     .stage_started_at
                     .map(|t| t.elapsed().as_secs())
                     .unwrap_or(0);
-                pre_stage_ui(ui, &p, elapsed, None);
+                pre_stage_ui(ui, &p, elapsed);
                 return;
             }
         }
@@ -2003,7 +1997,7 @@ impl EssenCoderApp {
         let sample = if test {
             Some(SampleRange {
                 start_seconds: self.encode.test_start_sec,
-                duration_seconds: self.encode.test_length_sec,
+                duration_seconds: TEST_DURATION_SEC,
                 fps,
             })
         } else {

@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::encode::EncodeSettings;
 
 /// Current schema version of `jobs.json`.
-pub const JOB_SCHEMA_VERSION: u32 = 1;
+pub(crate) const JOB_SCHEMA_VERSION: u32 = 1;
 
 /// One queued encode: frozen settings + progress state.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

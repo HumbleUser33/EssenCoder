@@ -310,7 +310,7 @@ impl FilterSettings {
     }
 
     /// Frame size after the crop (unchanged when disabled/invalid).
-    pub fn post_crop_size(&self, src_width: u32, src_height: u32) -> (u32, u32) {
+    pub(crate) fn post_crop_size(&self, src_width: u32, src_height: u32) -> (u32, u32) {
         self.crop
             .apply(src_width, src_height)
             .map(|(w, h, _, _)| (w, h))
@@ -325,7 +325,7 @@ impl FilterSettings {
 
     /// Final resize target: keeps the source aspect (even dimensions) when
     /// requested, otherwise uses the user values verbatim.
-    pub fn resize_target(&self, src_width: u32, src_height: u32) -> (u32, u32) {
+    pub(crate) fn resize_target(&self, src_width: u32, src_height: u32) -> (u32, u32) {
         let r = &self.resize;
         if !r.enabled {
             return (src_width, src_height);

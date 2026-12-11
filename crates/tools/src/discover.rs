@@ -30,6 +30,9 @@ pub struct ToolStatus {
     pub scanning: bool,
 }
 
+/// Sequential scan: probe every tool one after another. The app uses
+/// [`discover_tools_parallel`]; this stays as the readable reference the
+/// parallel scan's tests compare against (same statuses, manifest order).
 pub fn discover_tools(manifest: &ToolManifest, tools_root: &Path) -> Vec<ToolStatus> {
     manifest
         .tools

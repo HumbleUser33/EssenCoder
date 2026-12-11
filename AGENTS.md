@@ -4,12 +4,12 @@
 
 A light, fast, portable Windows application in Rust with a simple GUI that:
 
-1. Encodes video with **SVT-AV1-Essential** (latest, currently v4.0.1-Essential) - https://github.com/nekotrix/SVT-AV1-Essential
+1. Encodes video with **SVT-AV1-Essential** (latest, currently v4.3.1-Essential fast build) - https://github.com/nekotrix/SVT-AV1-Essential
 2. Is a **simplified StaxRip**: wraps console tools, supports filters through VapourSynth, job queue - https://github.com/staxrip/staxrip
 3. Integrates the **Auto-Boost-Essential** per-scene CRF algorithm - https://github.com/nekotrix/auto-boost-algorithm (portable reference: https://github.com/LastBreeze/Auto-Boost-Essential-portable)
 4. Supports the encoder's built-in grain tools (`--photon-noise`, `--photon-noise-chroma`, `--film-grain`, `--adaptive-film-grain`).
 
-"All in Rust" means: the application and orchestration are Rust. Third-party tools (SvtAv1EncApp, ffmpeg, mkvmerge, VapourSynth + plugins) are bundled in a `tools/` folder and driven as child processes. Do not rewrite the encoder.
+"All in Rust" means: the application and orchestration are Rust. Third-party tools (SvtAv1EncApp, ffmpeg, VapourSynth + plugins) are bundled in a `tools/` folder and driven as child processes. Do not rewrite the encoder. (The MKV mux uses ffmpeg - mkvmerge was an early plan, dropped in item 12.)
 
 ## Rules for the agent
 
@@ -28,7 +28,7 @@ A light, fast, portable Windows application in Rust with a simple GUI that:
 
 ## Roadmap
 
-0. ✅ Cargo workspace, CI-less local checks, empty egui window, tools-check screen (finds and versions SvtAv1EncApp, ffmpeg, mkvmerge).
+0. ✅ Cargo workspace, CI-less local checks, empty egui window, tools-check screen (finds and versions SvtAv1EncApp, ffmpeg, mkvmerge - the mkvmerge check went away with item 12, the mux is ffmpeg).
 1. ✅ Single-file encode with SVT-AV1-Essential: presets (`--speed`, `--quality`), progress bar, cancel, log.
 2. ✅ Job model (JSON, `schema_version`), queue screen, MKV mux with audio and subtitles.
 3. ✅ VapourSynth filters: `.vpy` generation, vspipe to encoder piping, filter profiles.
@@ -69,3 +69,5 @@ A light, fast, portable Windows application in Rust with a simple GUI that:
 ## Environment
 
 Windows 11, PowerShell. Local model via OpenCode. Rust stable (MSVC). Node 22.13+ is only needed for the Context7 setup CLI.
+
+Regression suite (run after any risky change): `scripts/test-boost.ps1` (the big one, ~120 checks), `test-grain` / `test-crop` / `test-audio` / `test-container` / `test-zones-cfg`, and `test-bench.ps1` (GUI launch benchmarks, documented in `docs/test-bench.md`). Debug helpers: `cargo run -p essencoder-tools --example index-progress` (LSMAS index bar) and `--example scan` (parallel tool scan).

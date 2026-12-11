@@ -25,7 +25,6 @@ pub struct VideoInfo {
     pub bit_rate_kbps: Option<u64>,
     /// e.g. "bt2020nc / smpte2084 / bt2020 / tv".
     pub color: String,
-    pub subtitle_streams: usize,
     /// ffprobe stream names, kept structured for the encoder color flags
     /// (piped y4m input carries no color metadata at all).
     pub color_primaries: Option<String>,
@@ -226,7 +225,7 @@ fn gcd(mut a: u64, mut b: u64) -> u64 {
 }
 
 /// `yuv420p10le` -> "4:2:0", `yuv444p` -> "4:4:4"... Unknown formats -> "?".
-pub fn chroma_subsampling(pix_fmt: &str) -> &'static str {
+pub(crate) fn chroma_subsampling(pix_fmt: &str) -> &'static str {
     if pix_fmt.starts_with("gray") || pix_fmt.starts_with("mono") {
         "4:0:0 (gray)"
     } else if pix_fmt.starts_with("gbr") || pix_fmt.starts_with("rgb") || pix_fmt.starts_with("bgr")
@@ -483,7 +482,6 @@ pub fn parse_ffprobe_json(text: &str) -> Result<VideoInfo> {
         color_range: non_empty(video.color_range.clone()),
         hdr,
         audio_streams: audio.len(),
-        subtitle_streams: subtitles.len(),
         stream_index: video.index,
         format_name: raw
             .format
@@ -588,7 +586,7 @@ fn side_frac_u64(side: &Value, key: &str) -> u64 {
 }
 
 /// `yuv420p10le` -> 10, `yuv420p` -> 8.
-pub fn bit_depth_from_pix_fmt(pix_fmt: &str) -> u8 {
+pub(crate) fn bit_depth_from_pix_fmt(pix_fmt: &str) -> u8 {
     let digits: String = pix_fmt
         .trim_end_matches("le")
         .trim_end_matches("be")
@@ -603,7 +601,7 @@ pub fn bit_depth_from_pix_fmt(pix_fmt: &str) -> u8 {
 }
 
 /// "24000/1001" -> 23.976, "25" -> 25.0; None for "0/0" or invalid.
-pub fn parse_rate(text: Option<&str>) -> Option<f64> {
+pub(crate) fn parse_rate(text: Option<&str>) -> Option<f64> {
     let text = text?.trim();
     if text.is_empty() {
         return None;
@@ -794,7 +792,6 @@ mod tests {
         assert!(sub.forced && !sub.default);
 
         assert_eq!(info.audio_streams, 1);
-        assert_eq!(info.subtitle_streams, 1);
     }
 
     #[test]

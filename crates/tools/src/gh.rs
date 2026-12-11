@@ -6,7 +6,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
-pub const USER_AGENT: &str = concat!("EssenCoder/", env!("CARGO_PKG_VERSION"));
+const USER_AGENT: &str = concat!("EssenCoder/", env!("CARGO_PKG_VERSION"));
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct GhRelease {
@@ -16,8 +16,6 @@ pub struct GhRelease {
     /// Codeberg (Gitea) also lists drafts; GitHub hides them unauthenticated.
     #[serde(default)]
     pub draft: bool,
-    #[serde(default)]
-    pub published_at: Option<String>,
     #[serde(default)]
     pub assets: Vec<GhAsset>,
 }

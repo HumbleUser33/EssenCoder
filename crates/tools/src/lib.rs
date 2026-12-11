@@ -9,7 +9,5 @@ pub mod install;
 pub mod paths;
 pub mod update;
 
-pub use discover::{
-    binary_path, discover_tools, discover_tools_parallel, placeholder_status, ToolStatus,
-};
+pub use discover::{binary_path, discover_tools_parallel, placeholder_status, ToolStatus};
 pub use update::{plan_updates, UpdatePlan};

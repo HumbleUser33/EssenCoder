@@ -2,8 +2,9 @@
 //!
 //! Every cache lives in its own folder under `data/` (portable, next to the
 //! exe) and is owned by its own module: [`crate::hdrcache`] (Dolby Vision /
-//! HDR10+ extractions), [`crate::graincache`] (film-grain tables), and later
-//! the Auto-Boost analysis. Those modules write and read entries; this one
+//! HDR10+ extractions), [`crate::graincache`] (film-grain tables),
+//! [`crate::boostcache`] (Auto-Boost analyses) and the LSMAS source indexes
+//! ([`crate::filters`]). Those modules write and read entries; this one
 //! only answers the two questions the Tools page asks about the whole set:
 //! how much is there, and is it time to tell the user.
 //!
@@ -39,7 +40,7 @@ impl CacheKind {
     ];
 
     /// Folder name under `data/` - the single place these names are written.
-    pub const fn dir_name(self) -> &'static str {
+    pub(crate) const fn dir_name(self) -> &'static str {
         match self {
             CacheKind::Metadata => "hdrcache",
             CacheKind::Grain => "graincache",

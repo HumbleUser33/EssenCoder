@@ -1,35 +1,6 @@
 //! Version-string helpers and a small case-insensitive glob matcher.
 //! Pure functions used by the tools crate.
 
-/// Compare two dotted version prefixes ("4.3.1" vs "4.0.1").
-/// Non-numeric tails (e.g. "-Essential", "+14") are ignored.
-/// Returns true when `candidate` is strictly newer than `current`.
-pub fn is_newer(current: &str, candidate: &str) -> bool {
-    compare(current, candidate) == std::cmp::Ordering::Less
-}
-
-fn numeric_parts(v: &str) -> Vec<u64> {
-    let head = v.split(['-', '+', ' ']).next().unwrap_or(v);
-    head.split('.')
-        .map(|p| p.parse::<u64>().unwrap_or(0))
-        .collect()
-}
-
-fn compare(a: &str, b: &str) -> std::cmp::Ordering {
-    let (pa, pb) = (numeric_parts(a), numeric_parts(b));
-    let n = pa.len().max(pb.len());
-    for i in 0..n {
-        let (x, y) = (
-            pa.get(i).copied().unwrap_or(0),
-            pb.get(i).copied().unwrap_or(0),
-        );
-        if x != y {
-            return x.cmp(&y);
-        }
-    }
-    std::cmp::Ordering::Equal
-}
-
 /// Extract the first version-looking token (`digits.digits[.digits]`)
 /// from a line of program output. Used to normalize `--version` output
 /// across tools that all format it differently.
@@ -60,7 +31,7 @@ pub fn extract_version(text: &str) -> Option<String> {
 }
 
 /// Case-insensitive glob with `*` only (no `?`, no classes).
-pub fn matches_glob(pattern: &str, name: &str) -> bool {
+pub(crate) fn matches_glob(pattern: &str, name: &str) -> bool {
     let p: Vec<char> = pattern.to_lowercase().chars().collect();
     let n: Vec<char> = name.to_lowercase().chars().collect();
     glob(&p, &n)
@@ -119,22 +90,6 @@ fn glob(p: &[char], n: &[char]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn is_newer_basic() {
-        assert!(is_newer("4.0.1", "4.3.1"));
-        assert!(!is_newer("4.3.1", "4.0.1"));
-        assert!(!is_newer("4.3.1", "4.3.1"));
-        assert!(is_newer("4.3", "4.3.1"));
-        assert!(is_newer("3.9.9", "4.0.0"));
-    }
-
-    #[test]
-    fn is_newer_with_suffixes() {
-        // Essential / PGO tags carry suffixes that must be ignored.
-        assert!(is_newer("4.0.1-1+14", "4.3.1-Essential"));
-        assert!(!is_newer("4.3.1-Essential", "4.0.1"));
-    }
 
     #[test]
     fn extract_version_from_real_output() {

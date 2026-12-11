@@ -12,16 +12,9 @@
 use std::io::{BufReader, BufWriter, Read, Write};
 
 /// Bytes of one frame's plane data (excluding its `FRAME` line) according to
-/// a y4m header line, `None` for anything this function does not know.
-///
-/// ```
-/// use essencoder_core::y4m::frame_bytes;
-/// assert_eq!(frame_bytes("YUV4MPEG2 W1920 H1080 F24:1 Ip A1:1 C420p8"), Some(3_110_400));
-/// assert_eq!(frame_bytes("YUV4MPEG2 W3840 H2160 F24000:1001 Ip A1:1 C420p10"), Some(24_883_200));
-/// assert_eq!(frame_bytes("YUV4MPEG2 W640 H480 F25:1 Ip Cmono10"), Some(614_400));
-/// assert_eq!(frame_bytes("not a y4m header"), None);
-/// ```
-pub fn frame_bytes(header: &str) -> Option<usize> {
+/// a y4m header line, `None` for anything this function does not know
+/// (see the unit tests for worked examples).
+pub(crate) fn frame_bytes(header: &str) -> Option<usize> {
     let (mut w, mut h, mut chroma, mut bytes_per_sample) = (None, None, None, None);
     for field in header.split_whitespace() {
         // Header tags are one ASCII letter plus a value; unknown letters (X...,
@@ -158,6 +151,25 @@ fn read_line<R: Read>(src: &mut R) -> std::io::Result<Option<Vec<u8>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_bytes_reads_the_header_tags() {
+        // Formerly a doctest: kept as a unit test now that the function is
+        // crate-internal. Real headers, byte-exact sizes.
+        assert_eq!(
+            frame_bytes("YUV4MPEG2 W1920 H1080 F24:1 Ip A1:1 C420p8"),
+            Some(3_110_400)
+        );
+        assert_eq!(
+            frame_bytes("YUV4MPEG2 W3840 H2160 F24000:1001 Ip A1:1 C420p10"),
+            Some(24_883_200)
+        );
+        assert_eq!(
+            frame_bytes("YUV4MPEG2 W640 H480 F25:1 Ip Cmono10"),
+            Some(614_400)
+        );
+        assert_eq!(frame_bytes("not a y4m header"), None);
+    }
 
     fn stream(header: &str, frames: usize, frame_len: usize) -> Vec<u8> {
         let mut out = format!("{header}\n").into_bytes();

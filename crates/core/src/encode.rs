@@ -94,7 +94,7 @@ impl Tune {
         }
     }
 
-    pub fn as_flag(self) -> String {
+    pub(crate) fn as_flag(self) -> String {
         (self as u8).to_string()
     }
 }
@@ -649,7 +649,7 @@ pub fn color_meta(info: &crate::probe::VideoInfo) -> ColorMeta {
 
 /// Formats a quarter-step value with the shortest representation:
 /// 32.0 -> "32", 32.25 -> "32.25", 32.5 -> "32.5".
-pub fn format_quarter(value: f64) -> String {
+pub(crate) fn format_quarter(value: f64) -> String {
     let quarters = (value * 4.0).round() as i64;
     if quarters % 4 == 0 {
         (quarters / 4).to_string()
@@ -661,7 +661,7 @@ pub fn format_quarter(value: f64) -> String {
 }
 
 /// Builds the zones string `start,end,quality;...` (`--zones`).
-pub fn zones_to_arg(zones: &[Zone]) -> Option<String> {
+pub(crate) fn zones_to_arg(zones: &[Zone]) -> Option<String> {
     if zones.is_empty() {
         return None;
     }
@@ -830,7 +830,7 @@ pub fn custom_args_problem(args: &[String]) -> Option<String> {
 /// dropped. A dropped flag also swallows its value, recognisable because a
 /// value never starts with `-` (which also means a boolean flag like
 /// `--no-progress` does not eat the flag coming after it).
-pub fn custom_args_filtered(text: &str) -> Vec<String> {
+pub(crate) fn custom_args_filtered(text: &str) -> Vec<String> {
     let parsed = parse_custom_args(text);
     let mut out = Vec::new();
     let mut skip_value = false;

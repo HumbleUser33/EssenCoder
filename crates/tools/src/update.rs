@@ -126,7 +126,7 @@ pub struct UpdatePlan {
 /// Strategy: first non-prerelease release that has an asset matching
 /// `asset_glob`; among matching assets prefer the variant override, then
 /// the first `variant_hints` entry in order, then the first match.
-pub fn select_asset<'a>(
+pub(crate) fn select_asset<'a>(
     info: &ToolInfo,
     releases: &'a [GhRelease],
     variant_override: Option<&str>,
@@ -163,7 +163,7 @@ fn contains_ci(haystack: &str, needle: &str) -> bool {
 
 /// Extract the CPU-variant token from a release asset name:
 /// `Windows_x86-64_ffms2_icelake-server+znver5.tar.xz` -> `icelake-server+znver5`.
-pub fn variant_token(asset_name: &str) -> Option<String> {
+pub(crate) fn variant_token(asset_name: &str) -> Option<String> {
     let tail = asset_name.rsplit('_').next()?;
     let stem = tail
         .trim_end_matches(".tar.xz")
@@ -287,7 +287,6 @@ mod tests {
                 tag_name: "pgo-build-2026-12-03-2a341eb3a".to_string(),
                 prerelease: false,
                 draft: false,
-                published_at: None,
                 assets: names
                     .iter()
                     .map(|n| GhAsset {
@@ -301,7 +300,6 @@ mod tests {
                 tag_name: "pgo-build-2026-11-21-360e2088d".to_string(),
                 prerelease: false,
                 draft: false,
-                published_at: None,
                 assets: vec![GhAsset {
                     name: "Windows_x86-64_ffms2_znver2.tar.xz".to_string(),
                     browser_download_url: "https://example/old".to_string(),
@@ -365,7 +363,6 @@ mod tests {
                 tag_name: "FFT3dNeoCL-v1.1".to_string(),
                 prerelease: false,
                 draft: false,
-                published_at: None,
                 assets: vec![GhAsset {
                     name: "fft3dneocl.dll".to_string(),
                     browser_download_url: "https://example/dll".to_string(),
@@ -376,7 +373,6 @@ mod tests {
                 tag_name: "FFT3dNeoCL-v1.0".to_string(),
                 prerelease: false,
                 draft: false,
-                published_at: None,
                 assets: vec![GhAsset {
                     name: "FFT3dNeoCL-v1.0-win-x64.zip".to_string(),
                     browser_download_url: "https://example/zip".to_string(),

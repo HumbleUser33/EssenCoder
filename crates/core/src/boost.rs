@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use crate::encode::{format_quarter, Speed, Zone};
 
 /// Frames evaluated per metric sample (`clip[::N]`, upstream skips 2 of 3).
-pub const METRIC_SAMPLE_STEP: u64 = 3;
+pub(crate) const METRIC_SAMPLE_STEP: u64 = 3;
 
 /// Perceptual metric used to score the fast pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -308,7 +308,7 @@ pub const MAX_FASTPASS_JOBS: usize = 4;
 /// sizing stops at `MAX_FASTPASS_JOBS` (the only curve measured); above
 /// it the user chooses knowingly - the UI warns that memory may not
 /// cover it (each FFT3D worker loads ~2 GiB of device buffers at 4K).
-pub const MAX_FASTPASS_JOBS_MANUAL: usize = 8;
+pub(crate) const MAX_FASTPASS_JOBS_MANUAL: usize = 8;
 
 /// Worker count for the Auto-Boost fast pass (each one runs
 /// `vspipe -s/-e | SvtAv1EncApp` on its own frame range, merged back into
@@ -329,7 +329,7 @@ pub const MAX_FASTPASS_JOBS_MANUAL: usize = 8;
 ///
 /// A very short pass is not split (worker start-up - OpenCL context plus
 /// first kernels ~1-2 s - would eat the whole gain).
-pub fn fastpass_jobs(
+pub(crate) fn fastpass_jobs(
     cores: usize,
     gpu_denoise: bool,
     vram_free_mib: Option<u64>,
@@ -379,7 +379,7 @@ pub fn count_props_frames(text: &str) -> u64 {
 
 /// Combines the three XPSNR planes the way upstream does: convert to MSE
 /// (max value 255), weight `(4*Y + U + V) / 6`, back to dB.
-pub fn weighted_xpsnr(y: f64, u: f64, v: f64) -> f64 {
+pub(crate) fn weighted_xpsnr(y: f64, u: f64, v: f64) -> f64 {
     let max_sq = 255.0_f64 * 255.0;
     let mse_y = max_sq / 10f64.powf(y / 10.0);
     let mse_u = max_sq / 10f64.powf(u / 10.0);
@@ -394,7 +394,7 @@ pub fn weighted_xpsnr(y: f64, u: f64, v: f64) -> f64 {
 /// interpolated, and linearly extrapolated past the first/last point when
 /// the position falls outside the data (this happens for scenes under 7
 /// frames - verified against Python 3.12).
-pub fn exclusive_p15(sorted: &[f64]) -> f64 {
+pub(crate) fn exclusive_p15(sorted: &[f64]) -> f64 {
     match sorted.len() {
         0 => 0.0,
         1 => sorted[0],
@@ -435,7 +435,7 @@ pub fn aggregate(scores: &[f64]) -> (f64, f64) {
 /// `adjustment = ceil((1 - scene_p15 / global_avg) * multiplier * 4) / 4`
 /// (multiplier 20, 40 when aggressive), `new_crf = base - adjustment`,
 /// adjustment clamped to +-5 (or +-10 when unshackled).
-pub fn zone_crf(
+pub(crate) fn zone_crf(
     scene_p15: f64,
     global_average: f64,
     base_crf: f64,
