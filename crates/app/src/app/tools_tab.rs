@@ -278,72 +278,71 @@ impl EssenCoderApp {
             );
         }
         // One block per known cache (the list comes from `CacheKind::ALL`,
-        // so a new cache appears here without touching this file again):
-        // a right-to-left row parks the button on the window's right edge
-        // and gives the text column exactly the width that is left, so the
-        // description wraps inside the window instead of running past it.
+        // so a new cache appears here without touching this file again).
+        // Never a `with_layout` here: it claims the whole remaining area
+        // and pushed the next caches below the window's bottom edge. A
+        // plain title row (short text + its button, never overflowing)
+        // with the long description alone on the next line, wrapping.
         for (i, stat) in stats.iter().enumerate() {
             let dir = stat.kind.dir(&data_dir);
             if i > 0 {
-                ui.add_space(6.0);
+                ui.add_space(8.0);
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if stat.files > 0
-                    && ui
-                        .button("Clear")
+            ui.horizontal(|ui| {
+                ui.strong(stat.kind.label());
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} file(s), {}",
+                        stat.files,
+                        essencoder_core::caches::human_size(stat.bytes)
+                    ))
+                    .weak(),
+                );
+                if stat.files > 0 {
+                    if ui
+                        .small_button("Clear")
                         .on_hover_text(format!(
                             "{}: {}",
                             stat.kind.label(),
                             stat.kind.clear_hover()
                         ))
                         .clicked()
-                {
-                    // Each cache module owns its removal - and the wording
-                    // of what one of its entries actually is.
-                    let cleared = match stat.kind {
-                        essencoder_core::caches::CacheKind::Metadata => {
-                            essencoder_core::hdrcache::clear(&dir)
-                                .map(|n| format!("{n} extraction(s) removed"))
+                    {
+                        // Each cache module owns its removal - and the wording
+                        // of what one of its entries actually is.
+                        let cleared = match stat.kind {
+                            essencoder_core::caches::CacheKind::Metadata => {
+                                essencoder_core::hdrcache::clear(&dir)
+                                    .map(|n| format!("{n} extraction(s) removed"))
+                            }
+                            essencoder_core::caches::CacheKind::Grain => {
+                                essencoder_core::graincache::clear(&dir)
+                                    .map(|n| format!("{n} table(s) removed"))
+                            }
+                            essencoder_core::caches::CacheKind::Boost => {
+                                essencoder_core::boostcache::clear(&dir)
+                                    .map(|n| format!("{n} analysis(es) removed"))
+                            }
+                            essencoder_core::caches::CacheKind::Index => {
+                                essencoder_core::filters::clear_index_cache(&dir)
+                                    .map(|n| format!("{n} index(es) removed"))
+                            }
+                        };
+                        match cleared {
+                            Ok(detail) => {
+                                self.push_log(format!("{} cleared ({})", stat.kind.label(), detail))
+                            }
+                            Err(err) => self.push_log(format!(
+                                "ERROR clearing the {}: {err}",
+                                stat.kind.label()
+                            )),
                         }
-                        essencoder_core::caches::CacheKind::Grain => {
-                            essencoder_core::graincache::clear(&dir)
-                                .map(|n| format!("{n} table(s) removed"))
-                        }
-                        essencoder_core::caches::CacheKind::Boost => {
-                            essencoder_core::boostcache::clear(&dir)
-                                .map(|n| format!("{n} analysis(es) removed"))
-                        }
-                        essencoder_core::caches::CacheKind::Index => {
-                            essencoder_core::filters::clear_index_cache(&dir)
-                                .map(|n| format!("{n} index(es) removed"))
-                        }
-                    };
-                    match cleared {
-                        Ok(detail) => {
-                            self.push_log(format!("{} cleared ({})", stat.kind.label(), detail))
-                        }
-                        Err(err) => self
-                            .push_log(format!("ERROR clearing the {}: {err}", stat.kind.label())),
                     }
+                } else {
+                    ui.label(egui::RichText::new("empty").weak().italics());
                 }
-                ui.vertical(|ui| {
-                    ui.horizontal(|ui| {
-                        ui.strong(stat.kind.label());
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{} file(s), {}",
-                                stat.files,
-                                essencoder_core::caches::human_size(stat.bytes)
-                            ))
-                            .weak(),
-                        );
-                    });
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(stat.kind.description()).weak())
-                            .wrap(),
-                    );
-                });
             });
+            ui.add(egui::Label::new(egui::RichText::new(stat.kind.description()).weak()).wrap());
         }
 
         ui.separator();
