@@ -437,6 +437,7 @@ mod tests {
             boost: crate::boost::AutoBoostSettings {
                 aggressive: true,
                 unshackle: true,
+                force_new: true,
                 ..Default::default()
             },
             ..Default::default()

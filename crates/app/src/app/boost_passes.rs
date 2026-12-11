@@ -1228,6 +1228,17 @@ pub fn run_stages(
     let fastpass = dir.join("fastpass.ivf");
     let props = dir.join("props.json");
     let mut state = load_state(&dir);
+    // The Auto-Boost page's one-shot "force a new analysis": ignore both a
+    // resumable folder and the shared cache - the fresh run rewrites the
+    // cache entry at the end. (The flag itself is consumed by the app when
+    // the encode starts, so a resume of this very job runs without it.)
+    if boost.force_new {
+        (ctx.send)(WorkerEvent::EncodeLine(
+            "Auto-Boost: a fresh analysis was forced - ignoring the cached one and any saved state"
+                .to_string(),
+        ));
+        state = BoostState::default();
+    }
     if state.stage >= 1 {
         // A resume may only continue an analysis made with today's
         // settings: reusing a folder left by another crop silently fed
@@ -1250,7 +1261,7 @@ pub fn run_stages(
     // Nothing to resume: a cached analysis from any earlier run - other
     // CRF, other profile, other output name - answers with just the
     // (cheap) zone maths.
-    if state.stage == 0 {
+    if state.stage == 0 && !boost.force_new {
         if let Some(key) = &cache_key {
             if let Some(analysis) = boostcache::lookup(&cache_dir, ctx.source, ctx.encoder, key) {
                 if let Some(zones) = zones_from_cache(ctx, &analysis) {

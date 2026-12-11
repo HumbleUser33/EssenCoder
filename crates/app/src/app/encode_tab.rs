@@ -1977,6 +1977,13 @@ impl EssenCoderApp {
             return;
         };
 
+        // The "force a new analysis" checkbox is one-shot: the encode
+        // starting now carries it, the live settings - and the copy
+        // persisted below - do not. It must never force the next encode
+        // by surprise, so the box visibly goes back off the moment it is
+        // taken.
+        let force_fresh = std::mem::take(&mut self.encode.settings.boost.force_new);
+
         // Persist the settings for the next run.
         self.settings.encode = self.encode.settings.clone();
         if let Err(err) = self
@@ -2027,11 +2034,13 @@ impl EssenCoderApp {
             }
         ));
 
+        let mut run_settings = self.encode.settings.clone();
+        run_settings.boost.force_new = force_fresh;
         let run = EncodeRun {
             encoder,
             source,
             output,
-            settings: self.encode.settings.clone(),
+            settings: run_settings,
             sample,
             dims: self
                 .encode

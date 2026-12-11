@@ -425,11 +425,17 @@ impl EssenCoderApp {
             ));
             self.encode.output.clone_from(&fitted);
         }
+        // Same one-shot as a direct encode start: the job added now
+        // carries the "force a new analysis" flag, the live settings do
+        // not - the box goes back off the moment it is taken.
+        let force_fresh = std::mem::take(&mut self.encode.settings.boost.force_new);
+        let mut job_settings = self.encode.settings.clone();
+        job_settings.boost.force_new = force_fresh;
         let job = Job {
             id: self.queue.next_id,
             source: source.clone(),
             output: std::path::PathBuf::from(fitted),
-            settings: self.encode.settings.clone(),
+            settings: job_settings,
             state: JobState::Queued,
         };
         self.queue.next_id += 1;

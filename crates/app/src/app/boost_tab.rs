@@ -305,12 +305,28 @@ impl EssenCoderApp {
                                  Author's default: off.",
                             );
                             ui.end_row();
+
+                            ui.label("Analysis cache");
+                            ui.checkbox(
+                                &mut self.encode.settings.boost.force_new,
+                                "force a new analysis",
+                            )
+                            .on_hover_text(
+                                "Every finished analysis is kept in the app's cache, so\n\
+                                 re-encoding the same source (other CRF, profile or output\n\
+                                 name) skips the fast pass and the scoring. Check this to\n\
+                                 redo both anyway - the fresh results replace the cached\n\
+                                 ones. One-shot: the box un-checks itself as soon as an\n\
+                                 encode or a queued job takes it, and profiles never store\n\
+                                 it.",
+                            );
+                            ui.end_row();
                         });
                 }
 
                 if self.encode.settings.boost.enabled {
                     let boost_hint = if self.encode.settings.rate_control == RateControl::Crf {
-                        "Encodes a fast analysis pass first, scores each scene against the source, then shifts that scene's CRF around your base value: hard scenes get more bits, easy ones fewer. The analysis files stay in a '<name>.abtemp' folder next to the output, so a cancelled job resumes where it stopped. Needs the vs-zip plugin (Tools page / install script); 'SSIMULACRA2 (GPU)' also needs VShip (Tools page)."
+                        "Encodes a fast analysis pass first, scores each scene against the source, then shifts that scene's CRF around your base value: hard scenes get more bits, easy ones fewer. The analysis files stay in a '<name>.abtemp' folder next to the output, so a cancelled job resumes where it stopped. A finished analysis is also cached (data/boostcache) - re-encoding the same source at another CRF or profile starts straight at the encode; force a redo with the box above, and the Tools page lists or clears the caches. Needs the vs-zip plugin (Tools page / install script); 'SSIMULACRA2 (GPU)' also needs VShip (Tools page)."
                     } else {
                         "Auto-Boost only works with CRF rate control - switch 'Rate control' back to CRF on the AV1 page or turn it off."
                     };

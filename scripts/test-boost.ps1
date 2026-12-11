@@ -88,11 +88,12 @@ function Clear-BoostCache {
 }
 function New-BoostJob([string]$id, [string]$outPath, [bool]$boostOn,
                       [string]$metric = 'Xpsnr', [int]$jobs = 0, [bool]$denoise = $false,
-                      [double]$crf = 30.0) {
+                      [double]$crf = 30.0, [bool]$force = $false) {
     $escOut = $outPath -replace '\\', '\\'
     $escSrc = $source -replace '\\', '\\'
     $on = if ($boostOn) { 'true' } else { 'false' }
     $den = if ($denoise) { 'true' } else { 'false' }
+    $frc = if ($force) { 'true' } else { 'false' }
     @"
 {
   "schema_version": 1,
@@ -106,7 +107,7 @@ function New-BoostJob([string]$id, [string]$outPath, [bool]$boostOn,
         "container": "WebM",
         "rate_control": "Crf",
         "crf": $crf,
-        "boost": { "enabled": $on, "fast_speed": "Faster", "metric": "$metric", "scoring_jobs": $jobs, "aggressive": false, "unshackle": false },
+        "boost": { "enabled": $on, "fast_speed": "Faster", "metric": "$metric", "scoring_jobs": $jobs, "aggressive": false, "unshackle": false, "force_new": $frc },
         "filters": { "denoise": { "enabled": $den } }
       },
       "state": { "state": "queued" }
@@ -710,6 +711,46 @@ $encC3 = ((Get-Content (Join-Path $work 'cache-c.out.txt') -ErrorAction Silently
 Check ($codeC3 -eq 0 -and $encC3 -match 'FINAL ok=true') 'stale-folder job ok' "exit=$codeC3"
 Check ($encC3 -match 'made with different settings - starting a fresh one') 'the stale abtemp folder was refused'
 Check ($encC3 -match 'Auto-Boost 1/4: fast pass') 'the geometry change really re-analysed'
+Log ""
+
+# ---------------------------------------------------------------------------
+# 13. Forced re-analysis (the Auto-Boost page's one-shot box): a run with
+#     the flag set must redo both passes even on a warm cache and rewrite
+#     the entry; the very next plain run must be instantly reused again
+#     (the flag is one-shot and never part of the cache key).
+# ---------------------------------------------------------------------------
+Log "## 13. forced re-analysis (one-shot)"
+Clear-BoostCache
+$outF1 = Join-Path $work 'force-a.webm'
+$jobF1 = Join-Path $work 'force-a.job.json'
+[IO.File]::WriteAllText($jobF1, (New-BoostJob 1030 $outF1 $true), $utf8NoBom)
+cmd /c "`"$exe`" --headless `"$jobF1`"" 1> (Join-Path $work 'force-a.out.txt') 2> (Join-Path $work 'force-a.err.txt')
+$codeF1 = $LASTEXITCODE
+$encF1 = ((Get-Content (Join-Path $work 'force-a.out.txt') -ErrorAction SilentlyContinue) -join "`n")
+Check ($codeF1 -eq 0 -and $encF1 -match 'FINAL ok=true') 'warm-up job ok' "exit=$codeF1"
+Check ($encF1 -match 'Auto-Boost: analysis cached') 'warm-up stored the analysis'
+
+$outF2 = Join-Path $work 'force-b.webm'
+$jobF2 = Join-Path $work 'force-b.job.json'
+[IO.File]::WriteAllText($jobF2, (New-BoostJob 1031 $outF2 $true 'Xpsnr' 0 $false 30.0 $true), $utf8NoBom)
+cmd /c "`"$exe`" --headless `"$jobF2`"" 1> (Join-Path $work 'force-b.out.txt') 2> (Join-Path $work 'force-b.err.txt')
+$codeF2 = $LASTEXITCODE
+$encF2 = ((Get-Content (Join-Path $work 'force-b.out.txt') -ErrorAction SilentlyContinue) -join "`n")
+Check ($codeF2 -eq 0 -and $encF2 -match 'FINAL ok=true') 'forced job ok' "exit=$codeF2"
+Check ($encF2 -match 'fresh analysis was forced') 'the forced run logged the bypass'
+Check ($encF2 -notmatch 'reusing the cached analysis') 'the forced run did not reuse'
+Check ($encF2 -match 'Auto-Boost 1/4: fast pass') 'the forced run redid the fast pass'
+Check ($encF2 -match 'Auto-Boost: analysis cached') 'the forced run rewrote the cache entry'
+
+$outF3 = Join-Path $work 'force-c.webm'
+$jobF3 = Join-Path $work 'force-c.job.json'
+[IO.File]::WriteAllText($jobF3, (New-BoostJob 1032 $outF3 $true), $utf8NoBom)
+cmd /c "`"$exe`" --headless `"$jobF3`"" 1> (Join-Path $work 'force-c.out.txt') 2> (Join-Path $work 'force-c.err.txt')
+$codeF3 = $LASTEXITCODE
+$encF3 = ((Get-Content (Join-Path $work 'force-c.out.txt') -ErrorAction SilentlyContinue) -join "`n")
+Check ($codeF3 -eq 0 -and $encF3 -match 'FINAL ok=true') 'after-forced job ok' "exit=$codeF3"
+Check ($encF3 -match 'reusing the cached analysis') 'the next plain run reuses again'
+Check ($encF3 -notmatch 'Auto-Boost 1/4') 'the flag did not stick - no extra fast pass'
 Log ""
 
 if (-not $Keep -and (Test-Path $work)) { Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue }

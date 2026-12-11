@@ -69,6 +69,7 @@ pub fn save_profile(dir: &Path, name: &str, settings: &EncodeSettings) -> Result
     };
     let mut settings = settings.clone();
     settings.zones.clear(); // zones belong to one video, see the module doc
+    settings.boost.force_new = false; // one-shot override, never part of a profile
     let profile = Profile {
         schema_version: PROFILE_SCHEMA_VERSION,
         name: name.clone(),
@@ -256,6 +257,7 @@ mod tests {
         let dir = TempDir::new("roundtrip");
         let mut s = sample();
         s.grain.mode = GrainMode::Photon;
+        s.boost.force_new = true; // one-shot: must not travel in a profile
         s.zones.push(crate::encode::Zone {
             start: 0,
             end: 100,
@@ -266,11 +268,12 @@ mod tests {
         let back = load_profile(&dir.0, "Grainy MKV").unwrap();
         assert_eq!(back.name, "Grainy MKV");
         assert_eq!(back.schema_version, PROFILE_SCHEMA_VERSION);
-        // Everything survives except the per-video zones.
+        // Everything survives except the per-video zones and the one-shot.
         assert_eq!(back.settings.speed, Speed::Slow);
         assert_eq!(back.settings.crf, 22.5);
         assert_eq!(back.settings.grain.mode, GrainMode::Photon);
         assert!(back.settings.zones.is_empty());
+        assert!(!back.settings.boost.force_new);
     }
 
     #[test]

@@ -101,6 +101,16 @@ pub struct AutoBoostSettings {
     pub aggressive: bool,
     /// Allows CRF moves of +-10 instead of +-5.
     pub unshackle: bool,
+    /// One-shot checkbox from the Auto-Boost page: the encode that
+    /// starts (or the job that gets queued) while it is on skips the
+    /// analysis cache and the `.abtemp` resume and redoes the fast pass
+    /// and the scoring - the fresh results then replace the cached
+    /// entry. The app clears the flag as soon as something consumes it,
+    /// and profiles never save it, so the cached fast path cannot be
+    /// switched off by surprise. It is deliberately NOT part of the
+    /// analysis cache signature: it says *not* to look, not *what* was
+    /// analysed.
+    pub force_new: bool,
 }
 
 impl Default for AutoBoostSettings {
@@ -115,6 +125,7 @@ impl Default for AutoBoostSettings {
             fastpass_workers: 0,
             aggressive: false,
             unshackle: false,
+            force_new: false,
         }
     }
 }
@@ -650,6 +661,16 @@ pub fn zones_summary(zones: &[Zone]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_job_file_written_before_force_new_loads_with_it_off() {
+        // Old job/profile JSON never mentions the field - the container's
+        // #[serde(default)] must fill in false, never fail to parse.
+        let s: AutoBoostSettings =
+            serde_json::from_str(r#"{"enabled": true, "metric": "Xpsnr"}"#).unwrap();
+        assert!(s.enabled);
+        assert!(!s.force_new);
+    }
 
     fn zone_quality(zones: &[Zone]) -> Vec<f64> {
         zones.iter().map(|z| z.quality).collect()
