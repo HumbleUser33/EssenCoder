@@ -7,6 +7,7 @@ mod boost_tab;
 mod crop_tab;
 mod denoise_tab;
 mod encode_tab;
+mod encode_worker;
 mod grain_pass;
 mod grain_tab;
 mod hdr_extract;
@@ -29,8 +30,9 @@ use essencoder_tools::update::UpdatePlan;
 
 use av1_tab::Av1State;
 use encode_tab::EncodeDoneReport;
+pub(crate) use encode_tab::EncodeRun;
 use encode_tab::EncodeState;
-pub(crate) use encode_tab::{spawn_worker, EncodeRun};
+pub(crate) use encode_worker::spawn_worker;
 use essencoder_core::probe::VideoInfo;
 use essencoder_core::progress::EncodeProgress;
 use profiles_tab::ProfilesState;
