@@ -10,6 +10,24 @@ use essencoder_core::crop::CropSettings;
 use super::denoise_tab::vs_status;
 use super::{EssenCoderApp, WorkerEvent};
 
+/// Everything the Crop page keeps between frames: the child-process flag,
+/// the preview frame/texture and its error, the inline message, and the
+/// counter naming preview temps. Only `crop_tab` reads or writes it.
+#[derive(Default)]
+pub(super) struct CropState {
+    /// A crop detection or crop preview child process is running.
+    pub busy: bool,
+    /// Cropped preview frame, once decoded from ffmpeg's PPM output.
+    pub preview_frame: Option<essencoder_core::crop::CroppedFrame>,
+    /// The preview as a GPU texture (built on the Crop page).
+    pub preview: Option<egui::TextureHandle>,
+    pub preview_error: Option<String>,
+    /// Inline one-line status under the crop buttons (text, is_error).
+    pub msg: Option<(String, bool)>,
+    /// Counter giving each preview temp file a fresh name.
+    pub preview_seq: u64,
+}
+
 impl EssenCoderApp {
     pub(super) fn crop_tab(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
@@ -73,7 +91,7 @@ impl EssenCoderApp {
                 ui.horizontal(|ui| {
                     if ui
                         .add_enabled(
-                            !self.encode.crop_busy && src_w > 0,
+                            !self.encode.crop.busy && src_w > 0,
                             egui::Button::new("Detect black bars"),
                         )
                         .on_hover_text(
@@ -86,7 +104,7 @@ impl EssenCoderApp {
                     }
                     if ui
                         .add_enabled(
-                            !self.encode.crop_busy && f.crop.is_active() && crop_ok,
+                            !self.encode.crop.busy && f.crop.is_active() && crop_ok,
                             egui::Button::new("Preview"),
                         )
                         .on_hover_text("extracts one frame from the middle of the video, cropped")
@@ -96,15 +114,15 @@ impl EssenCoderApp {
                     }
                     if f.crop.is_active() && ui.button("Clear").clicked() {
                         f.crop = Default::default();
-                        self.encode.crop_preview = None;
-                        self.encode.crop_preview_frame = None;
-                        self.encode.crop_msg = None;
+                        self.encode.crop.preview = None;
+                        self.encode.crop.preview_frame = None;
+                        self.encode.crop.msg = None;
                     }
-                    if self.encode.crop_busy {
+                    if self.encode.crop.busy {
                         ui.spinner();
                     }
                 });
-                if let Some((msg, is_err)) = &self.encode.crop_msg {
+                if let Some((msg, is_err)) = &self.encode.crop.msg {
                     let color = if *is_err {
                         egui::Color32::from_rgb(235, 120, 100)
                     } else {
@@ -130,21 +148,21 @@ impl EssenCoderApp {
                         }
                     }
                 }
-                if let Some(err) = &self.encode.crop_preview_error {
+                if let Some(err) = &self.encode.crop.preview_error {
                     ui.colored_label(egui::Color32::from_rgb(235, 120, 100), err);
                 }
-                if let Some(frame) = self.encode.crop_preview_frame.take() {
+                if let Some(frame) = self.encode.crop.preview_frame.take() {
                     let image = egui::ColorImage::from_rgb(
                         [frame.width as usize, frame.height as usize],
                         &frame.rgb,
                     );
-                    self.encode.crop_preview = Some(ui.ctx().load_texture(
+                    self.encode.crop.preview = Some(ui.ctx().load_texture(
                         "essencoder-crop-preview",
                         image,
                         egui::TextureOptions::LINEAR,
                     ));
                 }
-                if let Some(texture) = &self.encode.crop_preview {
+                if let Some(texture) = &self.encode.crop.preview {
                     // Big preview: the frame takes the whole rest of the page,
                     // so border lines and crop geometry are easy to check.
                     let max_w = ui.available_width().max(320.0);
@@ -191,17 +209,17 @@ impl EssenCoderApp {
             return;
         };
         let (Some(ffmpeg), duration) = (self.ffmpeg_exe(), info.duration_secs) else {
-            self.encode.crop_msg = Some((
+            self.encode.crop.msg = Some((
                 "ffmpeg not installed - use the Tools page".to_string(),
                 true,
             ));
             return;
         };
         let (src_w, src_h) = (info.width, info.height);
-        self.encode.crop_busy = true;
-        self.encode.crop_msg = Some(("detecting black bars (ffmpeg)...".to_string(), false));
-        self.encode.crop_preview = None;
-        self.encode.crop_preview_error = None;
+        self.encode.crop.busy = true;
+        self.encode.crop.msg = Some(("detecting black bars (ffmpeg)...".to_string(), false));
+        self.encode.crop.preview = None;
+        self.encode.crop.preview_error = None;
         // Five 1-second samples for a normal movie, three for a short clip.
         let count = if duration >= 15.0 { 5 } else { 3 };
         let times: Vec<f64> = (0..count)
@@ -267,7 +285,7 @@ impl EssenCoderApp {
     }
 
     pub(super) fn handle_crop_detect(&mut self, result: Result<Option<CropSettings>, String>) {
-        self.encode.crop_busy = false;
+        self.encode.crop.busy = false;
         match result {
             Ok(Some(crop)) => {
                 self.push_log(format!(
@@ -275,15 +293,15 @@ impl EssenCoderApp {
                     crop.left, crop.top, crop.right, crop.bottom
                 ));
                 self.encode.settings.filters.crop = crop;
-                self.encode.crop_msg = Some((
+                self.encode.crop.msg = Some((
                     "black bars detected - check the values, then Preview".to_string(),
                     false,
                 ));
             }
-            Ok(None) => self.encode.crop_msg = Some(("no black bars detected".to_string(), false)),
+            Ok(None) => self.encode.crop.msg = Some(("no black bars detected".to_string(), false)),
             Err(why) => {
                 self.push_log(format!("crop detection failed: {why}"));
-                self.encode.crop_msg = Some((format!("crop detection failed: {why}"), true));
+                self.encode.crop.msg = Some((format!("crop detection failed: {why}"), true));
             }
         }
     }
@@ -305,7 +323,7 @@ impl EssenCoderApp {
             return;
         };
         let Some(ffmpeg) = self.ffmpeg_exe() else {
-            self.encode.crop_preview_error =
+            self.encode.crop.preview_error =
                 Some("ffmpeg not installed - use the Tools page".to_string());
             return;
         };
@@ -313,12 +331,12 @@ impl EssenCoderApp {
         // preview shows exactly what the crop selects - no JPEG encoder
         // or egui file loader in between. Fresh name per preview keeps
         // concurrent captures apart.
-        self.encode.crop_preview_seq += 1;
+        self.encode.crop.preview_seq += 1;
         let out = essencoder_tools::paths::data_dir()
-            .join(format!("crop-preview-{}.ppm", self.encode.crop_preview_seq));
+            .join(format!("crop-preview-{}.ppm", self.encode.crop.preview_seq));
         let t = (info.duration_secs / 2.0).max(0.0);
-        self.encode.crop_busy = true;
-        self.encode.crop_preview_error = None;
+        self.encode.crop.busy = true;
+        self.encode.crop.preview_error = None;
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let vf = format!("crop={w}:{h}:{x}:{y},format=rgb24");
@@ -354,14 +372,14 @@ impl EssenCoderApp {
         &mut self,
         frame: Result<essencoder_core::crop::CroppedFrame, String>,
     ) {
-        self.encode.crop_busy = false;
+        self.encode.crop.busy = false;
         match frame {
             Ok(frame) => {
-                self.encode.crop_preview_frame = Some(frame);
-                self.encode.crop_preview = None; // rebuilt on next paint
-                self.encode.crop_preview_error = None;
+                self.encode.crop.preview_frame = Some(frame);
+                self.encode.crop.preview = None; // rebuilt on next paint
+                self.encode.crop.preview_error = None;
             }
-            Err(why) => self.encode.crop_preview_error = Some(format!("preview failed: {why}")),
+            Err(why) => self.encode.crop.preview_error = Some(format!("preview failed: {why}")),
         }
     }
 }

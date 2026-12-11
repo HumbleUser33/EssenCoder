@@ -163,17 +163,9 @@ pub struct EncodeState {
     pub confirm_overwrite: Option<bool>,
     /// Persistent log file of the most recent encode (survives cancel).
     pub last_log: Option<PathBuf>,
-    /// A crop detection or crop preview child process is running.
-    pub crop_busy: bool,
-    /// Cropped preview frame, once decoded from ffmpeg's PPM output.
-    pub crop_preview_frame: Option<essencoder_core::crop::CroppedFrame>,
-    /// The preview as a GPU texture (built on the Crop page).
-    pub crop_preview: Option<egui::TextureHandle>,
-    pub crop_preview_error: Option<String>,
-    /// Inline one-line status under the crop buttons (text, is_error).
-    pub crop_msg: Option<(String, bool)>,
-    /// Counter giving each preview temp file a fresh name.
-    pub crop_preview_seq: u64,
+    /// Crop detection / preview state: owned by the Crop page
+    /// (see `crop_tab::CropState`), nothing else reads it.
+    pub crop: super::crop_tab::CropState,
 }
 
 impl EncodeState {
