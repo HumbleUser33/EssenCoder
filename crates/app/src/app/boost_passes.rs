@@ -6,6 +6,14 @@
 //! `fastpass.ivf`, `metrics.vpy`, `props.json`, `boost-state.json`. An
 //! interrupted run keeps them, the next run of the same job resumes where
 //! it stopped (upstream `--resume` behaviour).
+//!
+//! Once an analysis has finished, its samples and scene list go to the
+//! shared cache (`data/boostcache`, see [`essencoder_core::boostcache`])
+//! and the fast pass file is dropped: the next encode of the same source -
+//! any CRF, any profile, any output name - starts straight at the zone
+//! maths. The `abtemp` folder keeps working as before for interrupted
+//! jobs; its state file carries the same cache signature, so a folder
+//! left by *different* settings is never silently resumed.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -20,6 +28,8 @@ use essencoder_core::boost::{
     sample_chunks, samples_to_frames, scores_from_props_json, scoring_worker_budget, zones_summary,
     BoostMetric, BoostState,
 };
+use essencoder_core::boostcache::{self, Analysis};
+use essencoder_core::caches::CacheKind;
 use essencoder_core::encode::{build_encode_args, ColorMeta, EncodeSettings, HdrMeta, Zone};
 use essencoder_core::filters::render_boost_vpy;
 use essencoder_core::ivf::concat_ivf_segments;
@@ -1144,21 +1154,116 @@ fn run_metrics_parallel(
 /// single-process first, so a thread started there can read the source
 /// without racing index creation. A resume with cached scores never calls
 /// it (there is no scoring to overlap).
+/// Zones straight from a cached analysis, logged the way a fresh pass
+/// would have logged them (the reuse line first, then the usual summary).
+/// `None` for an entry whose numbers produce nothing usable - the caller
+/// then simply runs a fresh analysis.
+fn zones_from_cache(ctx: &BoostContext, analysis: &Analysis) -> Option<Vec<Zone>> {
+    let boost = ctx.settings.boost;
+    let frame_scores = samples_to_frames(&analysis.samples, analysis.sample_step.max(1));
+    if frame_scores.is_empty() {
+        return None;
+    }
+    let zones = generate_zones(
+        &analysis.keyframes,
+        analysis.nframes,
+        &frame_scores,
+        ctx.settings.crf,
+        boost.aggressive,
+        boost.unshackle,
+    );
+    if zones.is_empty() {
+        return None;
+    }
+    let (global_avg, _) =
+        aggregate(&frame_scores[..(analysis.nframes as usize).min(frame_scores.len())]);
+    (ctx.send)(WorkerEvent::EncodeLine(format!(
+        "Auto-Boost: reusing the cached analysis ({} scenes, scored at CRF {} with {} - the fast pass and the scoring are skipped)",
+        analysis.keyframes.len(),
+        analysis.crf,
+        boost.metric.as_str(),
+    )));
+    (ctx.send)(WorkerEvent::EncodeLine(
+        "Auto-Boost 3/4: generating CRF zones".to_string(),
+    ));
+    (ctx.send)(WorkerEvent::EncodeLine(format!(
+        "Auto-Boost: {} scenes, {} ({global_avg:.2} mean score)",
+        analysis.keyframes.len(),
+        zones_summary(&zones)
+    )));
+    Some(zones)
+}
+
 pub fn run_stages(
     ctx: &BoostContext,
     mut on_scoring_start: Option<&mut dyn FnMut()>,
 ) -> Result<Vec<Zone>, String> {
     let boost = ctx.settings.boost;
+    // The analysis depends on the source, the encoder and what the fast
+    // pass actually saw - never on the final CRF (measured:
+    // docs/boost-crf-reuse.md). This signature is both the key of the
+    // shared analysis cache and the stamp that says whether a leftover
+    // `abtemp` folder may still be resumed.
+    let crop_arg = if ctx.encode_vpy.is_some() {
+        None // the piped fast pass crops inside the `.vpy`
+    } else {
+        ctx.settings
+            .filters
+            .crop
+            .encoder_arg(ctx.dims.0, ctx.dims.1)
+    };
+    let cache_key: Option<String> = match ctx.encode_vpy {
+        Some(vpy) => std::fs::read_to_string(vpy)
+            .ok()
+            .map(|text| boostcache::analysis_signature(ctx.settings, None, Some(&text))),
+        None => Some(boostcache::analysis_signature(
+            ctx.settings,
+            crop_arg.as_deref(),
+            None,
+        )),
+    };
+    let cache_dir = CacheKind::Boost.dir(&essencoder_tools::paths::data_dir());
     let dir = temp_dir_for(ctx.output);
-    std::fs::create_dir_all(&dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
     let fastpass = dir.join("fastpass.ivf");
     let props = dir.join("props.json");
     let mut state = load_state(&dir);
-    // Resuming stage 2/3 needs the fast pass file; a missing or empty one
-    // (cancelled before it finished) restarts the pipeline.
-    if state.stage >= 1 && fastpass.metadata().map(|m| m.len()).unwrap_or(0) == 0 {
-        state = BoostState::default();
+    if state.stage >= 1 {
+        // A resume may only continue an analysis made with today's
+        // settings: reusing a folder left by another crop silently fed
+        // old scores - the signature closes that hole. A stage-1 resume
+        // also needs the fast pass file (cancelled mid-pass = start over).
+        let sig_ok = cache_key
+            .as_deref()
+            .is_some_and(|key| key == state.signature);
+        let fastpass_ok = state.stage >= 2 || fastpass.metadata().map(|m| m.len()).unwrap_or(0) > 0;
+        if !sig_ok {
+            (ctx.send)(WorkerEvent::EncodeLine(
+                "Auto-Boost: the saved analysis was made with different settings - starting a fresh one"
+                    .to_string(),
+            ));
+        }
+        if !sig_ok || !fastpass_ok {
+            state = BoostState::default();
+        }
     }
+    // Nothing to resume: a cached analysis from any earlier run - other
+    // CRF, other profile, other output name - answers with just the
+    // (cheap) zone maths.
+    if state.stage == 0 {
+        if let Some(key) = &cache_key {
+            if let Some(analysis) = boostcache::lookup(&cache_dir, ctx.source, ctx.encoder, key) {
+                if let Some(zones) = zones_from_cache(ctx, &analysis) {
+                    return Ok(zones);
+                }
+                (ctx.send)(WorkerEvent::EncodeLine(
+                    "Auto-Boost: the cached analysis produced no usable zones - running a fresh one"
+                        .to_string(),
+                ));
+            }
+        }
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+    state.signature = cache_key.clone().unwrap_or_default();
 
     if state.stage < 1 {
         let _ = std::fs::remove_file(&fastpass);
@@ -1282,7 +1387,45 @@ pub fn run_stages(
         // later resume) must expand the samples with the same value.
         state.sample_step = step;
         state.stage = 2;
+        // Probe the scene list now: it comes from the fast pass, which is
+        // dropped from disk below once the analysis is recorded - a resume
+        // (and the cache) must never need the bitstream itself.
+        let kfprobe = ctx
+            .ffprobe
+            .ok_or("ffprobe is needed for the Auto-Boost stages")?;
+        state.keyframes = probe_keyframes(kfprobe, &fastpass)?;
         save_state(&dir, &state)?;
+        // Hand the numbers to the shared cache - samples + scene list,
+        // never the multi-GB fast pass: the next encode of this source,
+        // at any CRF, starts straight at the zone maths.
+        if let Some(key) = &cache_key {
+            let samples = scores_from_props_json(
+                &std::fs::read_to_string(&props).map_err(|e| format!("reading props.json: {e}"))?,
+                boost.metric,
+            )?;
+            let analysis = Analysis {
+                nframes: state.nframes,
+                sample_step: step,
+                samples,
+                keyframes: state.keyframes.clone(),
+                crf: ctx.settings.crf,
+            };
+            match boostcache::store(&cache_dir, ctx.source, ctx.encoder, key, &analysis) {
+                Ok(_) => (ctx.send)(WorkerEvent::EncodeLine(
+                    "Auto-Boost: analysis cached - re-encoding this source at another CRF will skip the fast pass and the scoring".to_string(),
+                )),
+                Err(err) => (ctx.send)(WorkerEvent::EncodeLine(format!(
+                    "Auto-Boost: could not cache the analysis ({err}) - this encode is unaffected"
+                ))),
+            }
+        }
+        // Reclaim the disk: a resume from here only needs the state and
+        // props.json, and a fresh run hits the cache instead.
+        if std::fs::remove_file(&fastpass).is_ok() {
+            (ctx.send)(WorkerEvent::EncodeLine(
+                "Auto-Boost: fast pass file removed (the analysis itself is kept)".to_string(),
+            ));
+        }
     }
 
     let ffprobe = ctx
@@ -1291,7 +1434,13 @@ pub fn run_stages(
     (ctx.send)(WorkerEvent::EncodeLine(
         "Auto-Boost 3/4: generating CRF zones".to_string(),
     ));
-    let keyframes = probe_keyframes(ffprobe, &fastpass)?;
+    // Scene starts: recorded by stage 2 since the fast pass may be gone.
+    // State files written before that field probe the file as they used to.
+    let keyframes = if state.keyframes.is_empty() {
+        probe_keyframes(ffprobe, &fastpass)?
+    } else {
+        state.keyframes.clone()
+    };
     let props_text = std::fs::read_to_string(&props)
         .map_err(|e| format!("reading props.json: {e} (re-run the job to redo the metrics)"))?;
     let samples = scores_from_props_json(&props_text, boost.metric)?;

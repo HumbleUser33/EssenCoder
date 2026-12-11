@@ -23,17 +23,21 @@ pub enum CacheKind {
     Metadata,
     /// `data/graincache`: film-grain tables from the Table-mode analysis.
     Grain,
+    /// `data/boostcache`: Auto-Boost analyses (scene scores + scene list).
+    Boost,
 }
 
 impl CacheKind {
     /// Every cache the app knows about, in Tools page order.
-    pub const ALL: &'static [CacheKind] = &[CacheKind::Metadata, CacheKind::Grain];
+    pub const ALL: &'static [CacheKind] =
+        &[CacheKind::Metadata, CacheKind::Grain, CacheKind::Boost];
 
     /// Folder name under `data/` - the single place these names are written.
     pub const fn dir_name(self) -> &'static str {
         match self {
             CacheKind::Metadata => "hdrcache",
             CacheKind::Grain => "graincache",
+            CacheKind::Boost => "boostcache",
         }
     }
 
@@ -47,6 +51,7 @@ impl CacheKind {
         match self {
             CacheKind::Metadata => "Metadata cache",
             CacheKind::Grain => "Grain analysis cache",
+            CacheKind::Boost => "Auto-Boost analysis cache",
         }
     }
 
@@ -58,6 +63,10 @@ impl CacheKind {
             }
             CacheKind::Grain => {
                 "film-grain analyses (every frame read once), kept so re-encodes skip the analysis"
+            }
+            CacheKind::Boost => {
+                "Auto-Boost analyses (per-scene scores + scene list), kept so a new CRF or \
+                 profile skips the fast pass and the scoring"
             }
         }
     }
@@ -73,8 +82,19 @@ impl CacheKind {
                 "delete every cached film-grain analysis (it will be re-analysed \
                  on the next encode that needs it)"
             }
+            CacheKind::Boost => {
+                "delete every cached Auto-Boost analysis (the next encode of that \
+                 source redoes the fast pass and the scoring)"
+            }
         }
     }
+}
+
+/// FNV-1a 64-bit of a text as 16 hex digits: turns a generated script or a
+/// command line into a stable cache-key part. Not a security primitive - a
+/// cache hit is only trusted after the stamps matched the real files.
+pub fn hash_hex(text: &str) -> String {
+    format!("{:016x}", crate::hdrcache::fnv1a64(text.as_bytes()))
 }
 
 /// What one cache folder holds right now.
@@ -254,6 +274,19 @@ mod tests {
         assert!(over_limit(SOFT_LIMIT_BYTES + 1));
         assert!(!over_limit(0));
         assert_eq!(SOFT_LIMIT_BYTES, 1024 * 1024 * 1024);
+    }
+
+    #[test]
+    fn a_script_hash_follows_the_content_not_the_path() {
+        assert_eq!(
+            hash_hex("clip = core.std.Crop(clip, 0, 8)"),
+            hash_hex("clip = core.std.Crop(clip, 0, 8)")
+        );
+        assert_ne!(
+            hash_hex("clip = core.std.Crop(clip, 0, 8)"),
+            hash_hex("clip = core.std.Crop(clip, 0, 16)")
+        );
+        assert_eq!(hash_hex("x").len(), 16);
     }
 
     #[test]

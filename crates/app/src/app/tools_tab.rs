@@ -303,6 +303,10 @@ impl EssenCoderApp {
                             essencoder_core::graincache::clear(&dir)
                                 .map(|n| format!("{n} table(s) removed"))
                         }
+                        essencoder_core::caches::CacheKind::Boost => {
+                            essencoder_core::boostcache::clear(&dir)
+                                .map(|n| format!("{n} analysis(es) removed"))
+                        }
                     };
                     match cleared {
                         Ok(detail) => {

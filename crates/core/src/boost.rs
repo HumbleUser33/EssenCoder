@@ -584,6 +584,19 @@ pub struct BoostState {
     /// existed were made with the upstream 3.
     #[serde(default = "default_sample_step")]
     pub sample_step: u64,
+    /// The scene starts probed from the fast pass (stage 3+ reads them).
+    /// Recorded because the multi-GB fast pass itself is dropped once the
+    /// analysis is known: a resume of a finished analysis needs the scene
+    /// list, not the video. State files written before this field existed
+    /// re-probe it (they still have the fast pass).
+    #[serde(default)]
+    pub keyframes: Vec<u64>,
+    /// The analysis cache signature (`boostcache::analysis_signature`)
+    /// that produced this state. A resume folder may only be reused while
+    /// it matches - otherwise an old crop or denoise silently feeds old
+    /// scores. Empty = written before this check existed: redo once.
+    #[serde(default)]
+    pub signature: String,
     /// Generated zones (stage 3+).
     pub zones: Vec<Zone>,
 }
@@ -598,6 +611,8 @@ impl Default for BoostState {
             stage: 0,
             nframes: 0,
             sample_step: METRIC_SAMPLE_STEP,
+            keyframes: Vec::new(),
+            signature: String::new(),
             zones: Vec::new(),
         }
     }
@@ -795,6 +810,8 @@ mod tests {
             stage: 3,
             nframes: 491,
             sample_step: 3,
+            keyframes: vec![0, 240],
+            signature: "metric=XPSNR".to_string(),
             zones: vec![Zone {
                 start: 0,
                 end: 99,

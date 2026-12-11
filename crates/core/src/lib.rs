@@ -3,6 +3,7 @@
 //! Everything here is offline and unit-testable: no processes, no network.
 
 pub mod boost;
+pub mod boostcache;
 pub mod caches;
 pub mod crop;
 pub mod dovi_guard;

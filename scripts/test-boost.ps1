@@ -14,6 +14,9 @@
 # ceiling (auto would cap at the measured plateau of 2). The last section
 # covers the grain-table analysis running under the scoring (opt-in):
 # ordering, wall-clock gain, one-click cancel without orphans, resume.
+# The last section covers the Auto-Boost analysis cache itself: reuse
+# across output names and CRFs, fast-pass file dropped, stale resume
+# folders refused.
 #
 # Needs VapourSynth + vs-zip installed (scripts\install-vapoursynth.ps1).
 # Report -> Test-samples\bench\boost-report.md ; exit code = failures.
@@ -76,8 +79,16 @@ Log ""
 # 2. Boost job (XPSNR), run it, check every stage.
 # ---------------------------------------------------------------------------
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+# The Auto-Boost analysis cache (data/boostcache) is on by default, so a
+# re-run of this script would otherwise skip the passes its sections
+# measure. Every section that needs the pipeline to really run clears it.
+$boostCacheDir = Join-Path $root 'target\debug\data\boostcache'
+function Clear-BoostCache {
+    Remove-Item (Join-Path $boostCacheDir '*') -Force -ErrorAction SilentlyContinue
+}
 function New-BoostJob([string]$id, [string]$outPath, [bool]$boostOn,
-                      [string]$metric = 'Xpsnr', [int]$jobs = 0, [bool]$denoise = $false) {
+                      [string]$metric = 'Xpsnr', [int]$jobs = 0, [bool]$denoise = $false,
+                      [double]$crf = 30.0) {
     $escOut = $outPath -replace '\\', '\\'
     $escSrc = $source -replace '\\', '\\'
     $on = if ($boostOn) { 'true' } else { 'false' }
@@ -94,7 +105,7 @@ function New-BoostJob([string]$id, [string]$outPath, [bool]$boostOn,
         "speed": "Faster",
         "container": "WebM",
         "rate_control": "Crf",
-        "crf": 30.0,
+        "crf": $crf,
         "boost": { "enabled": $on, "fast_speed": "Faster", "metric": "$metric", "scoring_jobs": $jobs, "aggressive": false, "unshackle": false },
         "filters": { "denoise": { "enabled": $den } }
       },
@@ -107,6 +118,7 @@ function New-BoostJob([string]$id, [string]$outPath, [bool]$boostOn,
 [IO.File]::WriteAllText($jobFile, (New-BoostJob 990 $output $true), $utf8NoBom)
 
 Log "## 2. full run (all stages)"
+Clear-BoostCache
 $encLog = Join-Path $work 'run1.out.txt'
 cmd /c "`"$exe`" --headless `"$jobFile`"" 1> $encLog 2> (Join-Path $work 'run1.err.txt')
 $code = $LASTEXITCODE
@@ -120,7 +132,14 @@ Check ($encText -match 'Auto-Boost: \d+ scenes') 'zone summary logged'
 Check ($encText -match '--zones [\d]+,[\d]+,') 'final pass got --zones'
 Check ($encText -match 'FINAL ok=true') 'FINAL ok=true'
 Check ((Test-Path $output) -and ((Get-Item $output).Length -gt 5000)) 'output written' "size=$((Get-Item $output -ErrorAction SilentlyContinue).Length) B"
-Check ((Test-Path $abtemp) -and (Test-Path (Join-Path $abtemp 'fastpass.ivf'))) 'analysis folder kept for resume'
+# The analysis folder is kept for resume, but WITHOUT the fast pass file:
+# once the scores and the scene list are cached, the bitstream is dropped
+# (it can be gigabytes, and nothing reads it again).
+Check ((Test-Path $abtemp) -and (Test-Path (Join-Path $abtemp 'props.json')) -and (Test-Path (Join-Path $abtemp 'boost-state.json'))) 'analysis folder kept for resume'
+Check (-not (Test-Path (Join-Path $abtemp 'fastpass.ivf'))) 'fast pass file dropped once recorded'
+Check ($encText -match 'Auto-Boost: analysis cached') 'the fresh analysis was stored in the cache'
+$cacheEntries = @(Get-ChildItem $boostCacheDir -Filter 'boost-*.json' -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike '*.meta.json' })
+Check ($cacheEntries.Count -eq 1) 'one analysis in data/boostcache' "count=$($cacheEntries.Count)"
 # The encoder must have accepted more than one zone (two scenes).
 Check ($encText -match 'Parsed [2-9] zones|Parsed 1 zones') 'encoder parsed the zones'
 # The parallel fast pass is opt-in: with the option untouched the pass
@@ -169,6 +188,9 @@ Log ""
 #    sample, and the per-worker files must be cleaned up afterwards.
 # ---------------------------------------------------------------------------
 Log "## 5. parallel scoring (8 workers)"
+# Same source and settings as section 2: without clearing, the cached
+# analysis would answer and the workers would never run.
+Clear-BoostCache
 $outPar = Join-Path $work 'parallel.webm'
 $jobParFile = Join-Path $work 'parallel.job.json'
 [IO.File]::WriteAllText($jobParFile, (New-BoostJob 992 $outPar $true 'Xpsnr' 8), $utf8NoBom)
@@ -266,6 +288,7 @@ if (Test-Path $fft3d) {
     Check ($encText6 -match '--zones [\d]+,[\d]+,') 'GPU-denoise run produced zones'
     # Auto count: a single worker (the measured 2026-12-09 decision -
     # past 1 nothing is gained and the grain overlap slows down).
+    Clear-BoostCache  # same source and settings as the run above
     $outAuto = Join-Path $work 'gpuden-auto.webm'
     $jobAutoFile = Join-Path $work 'gpuden-auto.job.json'
     [IO.File]::WriteAllText($jobAutoFile, (New-BoostJob 996 $outAuto $true 'Xpsnr' 0 $true), $utf8NoBom)
@@ -325,12 +348,10 @@ Check ($code7 -eq 0 -and $encText7 -match 'FINAL ok=true') 'segmented job ok' "e
 Check ($encText7 -match 'fast pass: \d+ frames in \d+ segment workers') 'log reports the segment split'
 Check ($encText7 -match 'frames merged from \d+ segments') 'merge reported'
 $abtempSeg = Join-Path $work 'segmented.abtemp'
-$mergedIvf = Join-Path $abtempSeg 'fastpass.ivf'
-Check (Test-Path $mergedIvf) 'merged fastpass.ivf written'
-if (Test-Path $mergedIvf) {
-    $mergedFrames = [int](& $ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of csv=p=0 $mergedIvf 2>&1 | Select-Object -First 1)
-    Check ($mergedFrames -eq $longFrames) 'merged IVF holds every frame exactly once' "got=$mergedFrames expected=$longFrames"
-}
+# The merged IVF is deleted once the analysis is recorded (section 2), so
+# the frame proof comes from the log: "fast pass finished (N frames" IS
+# ffprobe's count of the merged fastpass.ivf.
+Check ($encText7 -match "fast pass finished \($longFrames frames") 'merged IVF holds every frame exactly once' "want=$longFrames"
 Check (-not (Test-Path (Join-Path $abtempSeg 'fastpass-seg0.ivf'))) 'segment files cleaned up'
 Check ($encText7 -match '--zones [\d]+,[\d]+,') 'segmented run produced zones'
 Log ""
@@ -340,6 +361,9 @@ Log ""
 #    exactly (the "Fast pass workers" combo on the Auto-Boost page).
 # ---------------------------------------------------------------------------
 Log "## 9. manual fast-pass worker count"
+# Same long source and signature as section 8 - clear so the segmented
+# fast pass really runs again.
+Clear-BoostCache
 $outMan = Join-Path $work 'manual.webm'
 $jobManFile = Join-Path $work 'manual.job.json'
 $escOutMan = $outMan -replace '\\', '\\'
@@ -370,11 +394,7 @@ $code8 = $LASTEXITCODE
 $encText8 = ((Get-Content (Join-Path $work 'run8.out.txt') -ErrorAction SilentlyContinue) -join "`n")
 Check ($code8 -eq 0 -and $encText8 -match 'FINAL ok=true') 'manual-count job ok' "exit=$code8"
 Check ($encText8 -match 'fast pass: \d+ frames in 3 segment workers') 'manual count honoured' "wanted 3"
-$mergedMan = Join-Path $work 'manual.abtemp\fastpass.ivf'
-if (Test-Path $mergedMan) {
-    $manFrames = [int](& $ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of csv=p=0 $mergedMan 2>&1 | Select-Object -First 1)
-    Check ($manFrames -eq $longFrames) 'manual-count merge complete' "got=$manFrames expected=$longFrames"
-}
+Check ($encText8 -match "fast pass finished \($longFrames frames") 'manual-count merge complete' "want=$longFrames"
 Log ""
 
 # ---------------------------------------------------------------------------
@@ -432,7 +452,8 @@ if (-not (Test-Path $fgExe) -or -not (Test-Path $dvClip)) {
     function Clear-GrainCache {
         Remove-Item (Join-Path $grainCacheDir '*') -Force -ErrorAction SilentlyContinue
     }
-    Clear-GrainCache
+    function Clear-BothCaches { Clear-GrainCache; Clear-BoostCache }
+    Clear-BothCaches
     $outSeq = Join-Path $work 'ovl-off.webm'
     $jobSeqFile = Join-Path $work 'ovl-off.job.json'
     [IO.File]::WriteAllText($jobSeqFile, (New-OverlapJob 997 $outSeq $false), $utf8NoBom)
@@ -445,9 +466,9 @@ if (-not (Test-Path $fgExe) -or -not (Test-Path $dvClip)) {
     $iGrainS = $encSeq.IndexOf('grain table analysis: SvtFgEssential')
     Check ($iZoneS -ge 0 -and $iGrainS -gt $iZoneS) 'sequential: the analysis starts after the zones'
 
-    # Overlap option on (fresh cache again: the analysis must really run -
-    # this time beside the scoring).
-    Clear-GrainCache
+    # Overlap option on (fresh caches again: both analyses must really run
+    # - the grain one this time beside the scoring).
+    Clear-BothCaches
     $outOvl = Join-Path $work 'ovl-on.webm'
     $jobOvlFile = Join-Path $work 'ovl-on.job.json'
     [IO.File]::WriteAllText($jobOvlFile, (New-OverlapJob 998 $outOvl $true), $utf8NoBom)
@@ -471,9 +492,9 @@ if (-not (Test-Path $fgExe) -or -not (Test-Path $dvClip)) {
     $mFf = [regex]::Match($encOvl, 'fast pass finished \(\d+ frames, ([0-9.]+) s')
     if ($mFf.Success) {
         $after = [int][math]::Ceiling([double]$mFf.Groups[1].Value) + 1
-        # Fresh cache again: the cancel must land WHILE the analysis runs,
-        # so the tools have to actually be started.
-        Clear-GrainCache
+        # Fresh caches again: the cancel must land WHILE the scoring and
+        # the analysis run, so the tools have to actually be started.
+        Clear-BothCaches
         $outCan = Join-Path $work 'ovl-cancel.webm'
         $jobCanFile = Join-Path $work 'ovl-cancel.job.json'
         [IO.File]::WriteAllText($jobCanFile, (New-OverlapJob 999 $outCan $true), $utf8NoBom)
@@ -488,11 +509,12 @@ if (-not (Test-Path $fgExe) -or -not (Test-Path $dvClip)) {
         Check ($strays.Count -eq 0) 'no orphan vspipe/SvtFgEssential after the cancel' (($strays | ForEach-Object Name) -join ', ')
     }
 
-    # Resume (all stages cached): the overlap window does not exist, so the
+    # Resume (all stages cached in the abtemp folder - kept, only the
+    # output is deleted): the overlap window does not exist, so the
     # analysis must fall back to sequential and still produce the table.
-    # The grain cache is cleared too, so this really tests the ANALYSIS
+    # Both analysis caches are cleared too, so this really tests the
     # fallback and not a cache hit.
-    Clear-GrainCache
+    Clear-BothCaches
     Remove-Item $outOvl -Force -ErrorAction SilentlyContinue
     cmd /c "`"$exe`" --headless `"$jobOvlFile`"" 1> (Join-Path $work 'ovl-resume.out.txt') 2> (Join-Path $work 'ovl-resume.err.txt')
     $codeR = $LASTEXITCODE
@@ -612,6 +634,75 @@ if (-not (Test-Path $doviExe) -or -not (Test-Path $dvClip)) {
         Check (Test-Path "$source.lwi") 'the LSMAS index sits next to the source'
     }
 }
+Log ""
+
+# ---------------------------------------------------------------------------
+# 12. The analysis cache itself: a second encode of the same source - other
+#     output name, other CRF - must skip both passes; and a leftover abtemp
+#     folder made with OTHER settings must be refused, not resumed.
+# ---------------------------------------------------------------------------
+Log "## 12. analysis cache (any CRF, guarded resume)"
+Clear-BoostCache
+$outC1 = Join-Path $work 'cache-a.webm'
+$jobC1 = Join-Path $work 'cache-a.job.json'
+[IO.File]::WriteAllText($jobC1, (New-BoostJob 1020 $outC1 $true), $utf8NoBom)
+cmd /c "`"$exe`" --headless `"$jobC1`"" 1> (Join-Path $work 'cache-a.out.txt') 2> (Join-Path $work 'cache-a.err.txt')
+$codeC1 = $LASTEXITCODE
+$encC1 = ((Get-Content (Join-Path $work 'cache-a.out.txt') -ErrorAction SilentlyContinue) -join "`n")
+Check ($codeC1 -eq 0 -and $encC1 -match 'FINAL ok=true') 'cold cache job ok' "exit=$codeC1"
+Check ($encC1 -match 'Auto-Boost 1/4: fast pass') 'cold run did the fast pass'
+Check ($encC1 -match 'Auto-Boost: analysis cached') 'cold run stored the analysis'
+
+$outC2 = Join-Path $work 'cache-b.webm'
+$jobC2 = Join-Path $work 'cache-b.job.json'
+[IO.File]::WriteAllText($jobC2, (New-BoostJob 1021 $outC2 $true 'Xpsnr' 0 $false 36.0), $utf8NoBom)
+cmd /c "`"$exe`" --headless `"$jobC2`"" 1> (Join-Path $work 'cache-b.out.txt') 2> (Join-Path $work 'cache-b.err.txt')
+$codeC2 = $LASTEXITCODE
+$encC2 = ((Get-Content (Join-Path $work 'cache-b.out.txt') -ErrorAction SilentlyContinue) -join "`n")
+Check ($codeC2 -eq 0 -and $encC2 -match 'FINAL ok=true') 'warm cache job ok' "exit=$codeC2"
+Check ($encC2 -match 'reusing the cached analysis') 'warm run reused the analysis'
+Check ($encC2 -match 'scored at CRF 30') 'the reuse line names the original CRF'
+Check ($encC2 -notmatch 'Auto-Boost 1/4') 'warm run skipped the fast pass'
+Check ($encC2 -notmatch 'Auto-Boost 2/4') 'warm run skipped the scoring'
+Check ($encC2 -match '--zones [\d]+,[\d]+,') 'warm run still produced zones'
+Check (-not (Test-Path (Join-Path $work 'cache-b.abtemp'))) 'a reused analysis leaves no temp folder'
+
+# Same output name as the cold run but a different geometry (a resize,
+# which forces the vspipe pipe - a crop would add the encoder's own
+# limitation "crop requires an FFMS2 container" on a .y4m source): the
+# abtemp folder left by the old geometry must be refused, not resumed.
+Remove-Item $outC1 -Force -ErrorAction SilentlyContinue
+$jobC3 = Join-Path $work 'cache-c.job.json'
+$escSrcC = $source -replace '\\', '\\'
+$escOutC = $outC1 -replace '\\', '\\'
+$jobC3Json = @"
+{
+  "schema_version": 1,
+  "jobs": [
+    {
+      "id": 1022,
+      "source": "$escSrcC",
+      "output": "$escOutC",
+      "settings": {
+        "speed": "Faster",
+        "container": "WebM",
+        "rate_control": "Crf",
+        "crf": 30.0,
+        "boost": { "enabled": true, "fast_speed": "Faster", "metric": "Xpsnr", "scoring_jobs": 0, "aggressive": false, "unshackle": false },
+        "filters": { "resize": { "enabled": true, "width": 288, "height": 216, "kernel": "Spline36", "keep_aspect": false } }
+      },
+      "state": { "state": "queued" }
+    }
+  ]
+}
+"@
+[IO.File]::WriteAllText($jobC3, $jobC3Json, $utf8NoBom)
+cmd /c "`"$exe`" --headless `"$jobC3`"" 1> (Join-Path $work 'cache-c.out.txt') 2> (Join-Path $work 'cache-c.err.txt')
+$codeC3 = $LASTEXITCODE
+$encC3 = ((Get-Content (Join-Path $work 'cache-c.out.txt') -ErrorAction SilentlyContinue) -join "`n")
+Check ($codeC3 -eq 0 -and $encC3 -match 'FINAL ok=true') 'stale-folder job ok' "exit=$codeC3"
+Check ($encC3 -match 'made with different settings - starting a fresh one') 'the stale abtemp folder was refused'
+Check ($encC3 -match 'Auto-Boost 1/4: fast pass') 'the geometry change really re-analysed'
 Log ""
 
 if (-not $Keep -and (Test-Path $work)) { Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue }

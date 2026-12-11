@@ -208,6 +208,10 @@ foreach ($case in $caseList) {
 }
 "@
         [IO.File]::WriteAllText($jobFile, $json, $utf8NoBom)
+        # The app's Auto-Boost analysis cache (data/boostcache) would answer
+        # every CRF after the first one - this probe measures the FRESH
+        # scoring per CRF, so it starts each run from an empty cache.
+        Remove-Item (Join-Path $root 'target\debug\data\boostcache\*') -Force -ErrorAction SilentlyContinue
         $stdout = Join-Path $work "$($case.Key)-crf$crf.out.txt"
         $wall = Measure-Command {
             cmd /c "`"$exe`" --headless `"$jobFile`"" 1> $stdout 2> (Join-Path $work "$($case.Key)-crf$crf.err.txt")

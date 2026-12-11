@@ -57,7 +57,7 @@ pub struct Entry {
 /// content carries the source path, the crop and the resize, so a change
 /// there means a different table; the temp file's *location* never does.
 pub fn feed_vpy_hash(script: &str) -> String {
-    format!("{:016x}", fnv1a64(script.as_bytes()))
+    crate::caches::hash_hex(script)
 }
 
 /// The settings part of a cache key. `feed` describes HOW the tools got
