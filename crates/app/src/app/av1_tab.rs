@@ -17,6 +17,44 @@ pub(super) struct Av1State {
     msg: Option<(String, bool)>,
 }
 
+/// CRF slider range, and the quarter-CRF step the encoder allows.
+const CRF_MIN: f64 = 14.0;
+const CRF_MAX: f64 = 50.0;
+const CRF_STEP: f64 = 0.25;
+
+/// Round a CRF to the nearest quarter step of the slider's range.
+fn snap_crf(value: f64) -> f64 {
+    let steps = ((value - CRF_MIN) / CRF_STEP).round();
+    (CRF_MIN + steps * CRF_STEP).clamp(CRF_MIN, CRF_MAX)
+}
+
+/// The CRF slider, kept on the quarter grid with working arrow keys.
+///
+/// egui 0.38 rebuilt sliders and `step_by` alone no longer gives what it
+/// used to: dragging jumps by half a CRF or more, and the arrow keys do
+/// nothing because clicking a rail never gives it keyboard focus (only
+/// the number beside it takes focus, for text editing). So the behaviour
+/// is imposed here: every value the pointer moves gets snapped to the
+/// quarter grid, a click hands the rail its focus, and on a frame where
+/// the arrows were pressed the step goes to egui, which moves exactly
+/// one `step_by` per press (`stepped_value` in its `slider_core`).
+fn crf_slider(ui: &mut egui::Ui, crf: &mut f64) -> egui::Response {
+    let arrow_frame = ui
+        .input(|i| i.num_presses(egui::Key::ArrowLeft) + i.num_presses(egui::Key::ArrowRight) > 0);
+    let mut slider = egui::Slider::new(crf, CRF_MIN..=CRF_MAX).show_value(true);
+    if arrow_frame {
+        slider = slider.step_by(CRF_STEP);
+    }
+    let response = ui.add(slider).on_hover_text(
+        "Drag to set · or click the bar and use the ← → keys, one 0.25 step per press",
+    );
+    if response.is_pointer_button_down_on() {
+        response.request_focus();
+        *crf = snap_crf(*crf);
+    }
+    response
+}
+
 impl EssenCoderApp {
     pub(super) fn av1_tab(&mut self, ui: &mut egui::Ui) {
         let mut want_help = false;
@@ -118,11 +156,7 @@ impl EssenCoderApp {
                         match self.encode.settings.rate_control {
                             RateControl::Crf => {
                                 ui.label("CRF (0.25 steps)");
-                                ui.add(
-                                    egui::Slider::new(&mut self.encode.settings.crf, 14.0..=50.0)
-                                        .step_by(0.25)
-                                        .show_value(true),
-                                );
+                                crf_slider(ui, &mut self.encode.settings.crf);
                                 ui.end_row();
                                 ui.label("Max bitrate cap (--mbr)");
                                 let mut enabled = self.encode.settings.max_bitrate.is_some();
@@ -322,7 +356,161 @@ fn packaged_help_in(dir: &Path) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::packaged_help_in;
+    use super::{crf_slider, packaged_help_in, snap_crf, CRF_MAX, CRF_MIN, CRF_STEP};
+    use eframe::egui;
+
+    #[test]
+    fn snap_crf_lands_on_the_quarter_grid() {
+        assert_eq!(snap_crf(27.1), 27.0);
+        assert_eq!(snap_crf(27.13), 27.25);
+        assert_eq!(snap_crf(27.6), 27.5);
+        assert_eq!(snap_crf(10.0), CRF_MIN);
+        assert_eq!(snap_crf(60.0), CRF_MAX);
+    }
+
+    /// One egui frame with the real widget: the pointer may move to a
+    /// position and/or press or release there, keys may be pressed.
+    fn slider_frame(
+        ctx: &egui::Context,
+        crf: &mut f64,
+        rect_out: &mut Option<egui::Rect>,
+        move_to: Option<egui::Pos2>,
+        button: Option<bool>,
+        keys: &[egui::Key],
+    ) {
+        let mut events = Vec::new();
+        if let Some(pos) = move_to {
+            events.push(egui::Event::PointerMoved(pos));
+            if let Some(pressed) = button {
+                events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+        }
+        for &key in keys {
+            events.push(egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 800.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(raw, |ui| {
+            let response = crf_slider(ui, crf);
+            *rect_out = Some(response.rect);
+        });
+        // There is no renderer here to upload the font texture - the test
+        // only cares about the widget logic.
+        output.textures_delta.clear();
+    }
+
+    fn on_quarter_grid(v: f64) -> bool {
+        let q = (v - CRF_MIN) / CRF_STEP;
+        (q - q.round()).abs() < 1e-9
+    }
+
+    #[test]
+    fn dragging_the_rail_only_walks_quarter_steps() {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.0);
+        let mut crf = 30.0;
+        let mut rect = None;
+        slider_frame(&ctx, &mut crf, &mut rect, None, None, &[]);
+        let slider_rect = rect.expect("the slider was drawn");
+        let center = slider_rect.center();
+        let mut x = center.x;
+        // Press in the middle of the rail: the value jumps there, snapped.
+        slider_frame(
+            &ctx,
+            &mut crf,
+            &mut rect,
+            Some(egui::pos2(x, center.y)),
+            Some(true),
+            &[],
+        );
+        assert!(on_quarter_grid(crf), "the click landed off-grid: {crf}");
+        let base = crf;
+        // Then drag right, one pixel per frame.
+        let mut moved = 0.0f64;
+        for _ in 0..60 {
+            x += 1.0;
+            // No button event: the press from the frame before is held.
+            slider_frame(
+                &ctx,
+                &mut crf,
+                &mut rect,
+                Some(egui::pos2(x, center.y)),
+                None,
+                &[],
+            );
+            assert!(
+                on_quarter_grid(crf),
+                "the drag left the quarter grid at {crf}"
+            );
+            moved = moved.max(crf - base);
+        }
+        assert!(moved >= 1.0, "the drag barely moved the value ({moved})");
+    }
+
+    #[test]
+    fn arrows_move_a_clicked_slider_by_exactly_a_quarter() {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.0);
+        let mut crf = 30.0;
+        let mut rect = None;
+        slider_frame(&ctx, &mut crf, &mut rect, None, None, &[]);
+        let at = rect.expect("the slider was drawn").center();
+        // Click (press + release in place) - that is what gives the rail
+        // the focus egui's keyboard handling demands.
+        slider_frame(&ctx, &mut crf, &mut rect, Some(at), Some(true), &[]);
+        slider_frame(&ctx, &mut crf, &mut rect, Some(at), Some(false), &[]);
+        let base = crf;
+        slider_frame(
+            &ctx,
+            &mut crf,
+            &mut rect,
+            None,
+            None,
+            &[egui::Key::ArrowRight],
+        );
+        assert!(
+            (crf - (base + 0.25)).abs() < 1e-9,
+            "one press moved {crf} from {base}"
+        );
+        slider_frame(
+            &ctx,
+            &mut crf,
+            &mut rect,
+            None,
+            None,
+            &[egui::Key::ArrowRight],
+        );
+        assert!((crf - (base + 0.5)).abs() < 1e-9, "two presses gave {crf}");
+        slider_frame(
+            &ctx,
+            &mut crf,
+            &mut rect,
+            None,
+            None,
+            &[egui::Key::ArrowLeft],
+        );
+        assert!(
+            (crf - (base + 0.25)).abs() < 1e-9,
+            "then one left gave {crf}"
+        );
+    }
 
     #[test]
     fn packaged_help_is_the_newest_text_of_the_docs_folder() {
