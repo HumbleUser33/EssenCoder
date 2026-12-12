@@ -240,8 +240,10 @@ impl EssenCoderApp {
             let mut samples = Vec::new();
             let mut last_err = String::new();
             for t in times {
-                match Command::new(&ffmpeg)
-                    .arg("-hide_banner")
+                // run_capture (not .output()) adds CREATE_NO_WINDOW: without
+                // it the portable build flashes a console per cropdetect run.
+                let mut cmd = Command::new(&ffmpeg);
+                cmd.arg("-hide_banner")
                     .arg("-nostats")
                     .arg("-ss")
                     .arg(t.to_string())
@@ -257,9 +259,8 @@ impl EssenCoderApp {
                         "-f",
                         "null",
                         "-",
-                    ])
-                    .output()
-                {
+                    ]);
+                match essencoder_runner::run_capture(&mut cmd) {
                     Ok(out) => {
                         let text = String::from_utf8_lossy(&out.stderr);
                         samples.extend(
@@ -342,16 +343,15 @@ impl EssenCoderApp {
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let vf = format!("crop={w}:{h}:{x}:{y},format=rgb24");
-            let event = match Command::new(&ffmpeg)
-                .args(["-hide_banner", "-loglevel", "error", "-y"])
+            let mut cmd = Command::new(&ffmpeg);
+            cmd.args(["-hide_banner", "-loglevel", "error", "-y"])
                 .arg("-ss")
                 .arg(t.to_string())
                 .arg("-i")
                 .arg(&source)
                 .args(["-vf", &vf, "-frames:v", "1"])
-                .arg(&out)
-                .output()
-            {
+                .arg(&out);
+            let event = match essencoder_runner::run_capture(&mut cmd) {
                 Ok(o) if o.status.success() => {
                     let frame = std::fs::read(&out)
                         .ok()
