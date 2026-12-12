@@ -1,5 +1,5 @@
-//! Crop page: manual border values, ffmpeg black-bar detection and a large
-//! cropped-frame preview.
+//! Crop page: manual border values, ffmpeg black-bar detection and a big
+//! interactive 1:1 frame preview with pan sliders and a pixel loupe.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -12,20 +12,41 @@ use super::{EssenCoderApp, WorkerEvent};
 
 /// Everything the Crop page keeps between frames: the child-process flag,
 /// the preview frame/texture and its error, the inline message, and the
-/// counter naming preview temps. Only `crop_tab` reads or writes it.
-#[derive(Default)]
+/// counter naming preview temps, and the pan position of the 1:1 view.
+/// Only `crop_tab` reads or writes it.
 pub(super) struct CropState {
     /// A crop detection or crop preview child process is running.
     pub busy: bool,
-    /// Cropped preview frame, once decoded from ffmpeg's PPM output.
+    /// Full-frame preview, once decoded from ffmpeg's PPM output.
     pub preview_frame: Option<essencoder_core::crop::CroppedFrame>,
-    /// The preview as a GPU texture (built on the Crop page).
+    /// The preview as a GPU texture (built on the Crop page, NEAREST so
+    /// the 1:1 view and the loupe show real individual pixels).
     pub preview: Option<egui::TextureHandle>,
     pub preview_error: Option<String>,
     /// Inline one-line status under the crop buttons (text, is_error).
     pub msg: Option<(String, bool)>,
     /// Counter giving each preview temp file a fresh name.
     pub preview_seq: u64,
+    /// Normalized pan of the 1:1 window (0..=1, only used when the frame
+    /// is larger than the on-screen window).
+    pub pan_x: f32,
+    pub pan_y: f32,
+}
+
+impl Default for CropState {
+    fn default() -> Self {
+        Self {
+            busy: false,
+            preview_frame: None,
+            preview: None,
+            preview_error: None,
+            msg: None,
+            preview_seq: 0,
+            // Start centered: the middle is where the action is.
+            pan_x: 0.5,
+            pan_y: 0.5,
+        }
+    }
 }
 
 impl EssenCoderApp {
@@ -87,7 +108,6 @@ impl EssenCoderApp {
                         }
                     }
                 }
-                let crop_ok = src_w > 0 && f.crop.validate(src_w, src_h).is_ok();
                 ui.horizontal(|ui| {
                     if ui
                         .add_enabled(
@@ -104,10 +124,14 @@ impl EssenCoderApp {
                     }
                     if ui
                         .add_enabled(
-                            !self.encode.crop.busy && f.crop.is_active() && crop_ok,
+                            !self.encode.crop.busy && src_w > 0,
                             egui::Button::new("Preview"),
                         )
-                        .on_hover_text("extracts one frame from the middle of the video, cropped")
+                        .on_hover_text(
+                            "extracts one full frame from the middle of the video:\n\
+                             a 1:1 view you can pan, with a loupe while the mouse\n\
+                             is held on it - the crop lines draw on top",
+                        )
                         .clicked()
                     {
                         want_crop_preview = true;
@@ -158,27 +182,213 @@ impl EssenCoderApp {
                         [frame.width as usize, frame.height as usize],
                         &frame.rgb,
                     );
+                    // NEAREST sampling: the view is 1:1 and the loupe is an
+                    // integer zoom, so pixels must stay crisp square blocks.
                     self.encode.crop.preview = Some(ui.ctx().load_texture(
                         "essencoder-crop-preview",
                         image,
-                        egui::TextureOptions::LINEAR,
+                        egui::TextureOptions::NEAREST,
                     ));
                 }
                 if let Some(texture) = &self.encode.crop.preview {
-                    // Big preview: the frame takes the whole rest of the page,
-                    // so border lines and crop geometry are easy to check.
-                    let max_w = ui.available_width().max(320.0);
-                    let max_h = ui.available_height().max(260.0);
-                    ui.add(
-                        egui::Image::from_texture(texture)
-                            .max_size(egui::vec2(max_w, max_h))
-                            .maintain_aspect_ratio(true),
-                    )
-                    .on_hover_text(
-                        "one cropped frame from the middle of the video.\n\
-                         HDR sources are shown without tone-mapping, so the colors can\n\
-                         look pale or dark - what matters here is the crop geometry.",
+                    // Interactive 1:1 preview of the FULL frame: the window
+                    // shows as many real source pixels as fit on screen, the
+                    // two sliders pan it, and holding the mouse on the frame
+                    // opens a loupe with the pixel position counted from the
+                    // edges - so a black border can be measured, then typed
+                    // into the number fields above (same coordinate space).
+                    let crop_settings = self.encode.settings.filters.crop;
+                    let ppp = ui.ctx().pixels_per_point().max(0.1);
+                    let tex_size = texture.resolution(); // [w, h] in pixels (always > 0)
+                    let (tex_w, tex_h) = (tex_size[0] as u32, tex_size[1] as u32);
+                    // Leave room for the two slider rows and the hint line.
+                    let max_w_px = (ui.available_width().max(320.0) * ppp).floor() as u32;
+                    let max_h_px = ((ui.available_height() - 84.0).max(240.0) * ppp).floor() as u32;
+                    let view_w_px = tex_w.min(max_w_px).max(16);
+                    let view_h_px = tex_h.min(max_h_px).max(16);
+                    let (wide, tall) = (view_w_px < tex_w, view_h_px < tex_h);
+                    ui.add_enabled_ui(wide, |ui| {
+                        ui.add(
+                            egui::Slider::new(&mut self.encode.crop.pan_x, 0.0..=1.0)
+                                .text("Pan left/right")
+                                .show_value(false),
+                        );
+                    });
+                    ui.add_enabled_ui(tall, |ui| {
+                        ui.add(
+                            egui::Slider::new(&mut self.encode.crop.pan_y, 0.0..=1.0)
+                                .text("Pan up/down")
+                                .show_value(false),
+                        );
+                    });
+                    let view_size = egui::vec2(view_w_px as f32 / ppp, view_h_px as f32 / ppp);
+                    let (rect, resp) =
+                        ui.allocate_exact_size(view_size, egui::Sense::click_and_drag());
+                    let painter = ui.painter();
+                    painter.rect_filled(rect, 0.0, egui::Color32::BLACK);
+                    let ox = essencoder_core::crop::view_origin(
+                        tex_w,
+                        view_w_px,
+                        self.encode.crop.pan_x,
                     );
+                    let oy = essencoder_core::crop::view_origin(
+                        tex_h,
+                        view_h_px,
+                        self.encode.crop.pan_y,
+                    );
+                    let uv = egui::Rect::from_min_max(
+                        egui::pos2(ox as f32 / tex_w as f32, oy as f32 / tex_h as f32),
+                        egui::pos2(
+                            (ox + view_w_px) as f32 / tex_w as f32,
+                            (oy + view_h_px) as f32 / tex_h as f32,
+                        ),
+                    );
+                    painter.image(texture.id(), rect, uv, egui::Color32::WHITE);
+                    // Crop lines, in the frame's pixel coordinates.
+                    if crop_settings.is_active() && crop_settings.validate(tex_w, tex_h).is_ok() {
+                        let to_x = |fx: f32| {
+                            rect.left() + (fx - ox as f32) / view_w_px as f32 * rect.width()
+                        };
+                        let to_y = |fy: f32| {
+                            rect.top() + (fy - oy as f32) / view_h_px as f32 * rect.height()
+                        };
+                        let kept = egui::Rect::from_min_max(
+                            egui::pos2(
+                                to_x(crop_settings.left as f32),
+                                to_y(crop_settings.top as f32),
+                            ),
+                            egui::pos2(
+                                to_x((tex_w - crop_settings.right) as f32),
+                                to_y((tex_h - crop_settings.bottom) as f32),
+                            ),
+                        )
+                        .intersect(rect);
+                        // Fully inside the view: bright lines; the viewport
+                        // border alone means the crop cuts are off-screen.
+                        let fills_view = (kept.min - rect.min).length() < 0.5
+                            && (kept.max - rect.max).length() < 0.5;
+                        let color = if fills_view {
+                            egui::Color32::from_rgb(120, 120, 120)
+                        } else {
+                            egui::Color32::from_rgb(255, 210, 80)
+                        };
+                        painter.rect_stroke(
+                            kept,
+                            0.0,
+                            egui::Stroke::new(1.0, color),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    painter.rect_stroke(
+                        rect,
+                        0.0,
+                        egui::Stroke::new(1.0, egui::Color32::from_gray(90)),
+                        egui::StrokeKind::Inside,
+                    );
+                    // The loupe: hold the mouse button on the frame.
+                    const LOUPE_SPAN_PX: u32 = 25; // real pixels across the loupe
+                    const LOUPE_ZOOM: f32 = 8.0; // physical pixels per source pixel
+                    if let Some(hp) = resp
+                        .hover_pos()
+                        .filter(|_| resp.is_pointer_button_down_on())
+                    {
+                        let fx = ox as f32 + (hp.x - rect.left()) / rect.width() * view_w_px as f32;
+                        let fy = oy as f32 + (hp.y - rect.top()) / rect.height() * view_h_px as f32;
+                        let lx =
+                            essencoder_core::crop::loupe_origin(fx, LOUPE_SPAN_PX, tex_w) as f32;
+                        let ly =
+                            essencoder_core::crop::loupe_origin(fy, LOUPE_SPAN_PX, tex_h) as f32;
+                        let luv = egui::Rect::from_min_max(
+                            egui::pos2(lx / tex_w as f32, ly / tex_h as f32),
+                            egui::pos2(
+                                (lx + LOUPE_SPAN_PX as f32) / tex_w as f32,
+                                (ly + LOUPE_SPAN_PX as f32) / tex_h as f32,
+                            ),
+                        );
+                        let want = LOUPE_SPAN_PX as f32 * LOUPE_ZOOM / ppp;
+                        let size = want
+                            .min(rect.width() - 8.0)
+                            .min(rect.height() - 8.0)
+                            .max(48.0);
+                        let mut lr = egui::Rect::from_center_size(hp, egui::vec2(size, size));
+                        if lr.min.x < rect.min.x {
+                            lr.max.x += rect.min.x - lr.min.x;
+                            lr.min.x = rect.min.x;
+                        }
+                        if lr.max.x > rect.max.x {
+                            lr.min.x -= lr.max.x - rect.max.x;
+                            lr.max.x = rect.max.x;
+                        }
+                        if lr.min.y < rect.min.y {
+                            lr.max.y += rect.min.y - lr.min.y;
+                            lr.min.y = rect.min.y;
+                        }
+                        if lr.max.y > rect.max.y {
+                            lr.min.y -= lr.max.y - rect.max.y;
+                            lr.max.y = rect.max.y;
+                        }
+                        painter.image(texture.id(), lr, luv, egui::Color32::WHITE);
+                        // Crosshair on the hovered pixel + a box on that pixel.
+                        let cx = lr.min.x + (fx - lx) / LOUPE_SPAN_PX as f32 * lr.width();
+                        let cy = lr.min.y + (fy - ly) / LOUPE_SPAN_PX as f32 * lr.height();
+                        let hair = egui::Stroke::new(1.0, egui::Color32::from_rgb(255, 90, 90));
+                        painter.line_segment(
+                            [egui::pos2(lr.min.x, cy), egui::pos2(lr.max.x, cy)],
+                            hair,
+                        );
+                        painter.line_segment(
+                            [egui::pos2(cx, lr.min.y), egui::pos2(cx, lr.max.y)],
+                            hair,
+                        );
+                        let col = essencoder_core::crop::pixel_at(fx, tex_w);
+                        let row = essencoder_core::crop::pixel_at(fy, tex_h);
+                        let cell = lr.width() / LOUPE_SPAN_PX as f32;
+                        let bx = lr.min.x + (col as f32 - lx) * cell;
+                        let by = lr.min.y + (row as f32 - ly) * cell;
+                        painter.rect_stroke(
+                            egui::Rect::from_min_size(egui::pos2(bx, by), egui::vec2(cell, cell)),
+                            0.0,
+                            egui::Stroke::new(1.0, egui::Color32::from_rgb(0, 220, 255)),
+                            egui::StrokeKind::Inside,
+                        );
+                        painter.rect_stroke(
+                            lr,
+                            0.0,
+                            egui::Stroke::new(1.5, egui::Color32::from_gray(200)),
+                            egui::StrokeKind::Inside,
+                        );
+                        // Pixel position + distance to every edge (the
+                        // numbers the crop fields want).
+                        let label = format!(
+                            "x {col} y {row}  ·  L {col} R {}  T {row} B {}",
+                            tex_w - 1 - col,
+                            tex_h - 1 - row
+                        );
+                        let galley = painter.layout(
+                            label,
+                            egui::FontId::proportional(11.0),
+                            egui::Color32::WHITE,
+                            lr.width() - 6.0,
+                        );
+                        let bg = egui::Rect::from_min_size(
+                            lr.min + egui::vec2(2.0, 2.0),
+                            galley.size() + egui::vec2(4.0, 2.0),
+                        );
+                        painter.rect_filled(bg, 2.0, egui::Color32::from_black_alpha(180));
+                        painter.galley(bg.min + egui::vec2(2.0, 1.0), galley, egui::Color32::WHITE);
+                    }
+                    let shown = if wide || tall {
+                        format!(
+                            "1:1 view ({view_w_px} x {view_h_px} of the {tex_w} x {tex_h} frame) \
+                             - pan with the sliders"
+                        )
+                    } else {
+                        format!("whole frame at 1:1 ({tex_w} x {tex_h})")
+                    };
+                    ui.weak(format!(
+                        "{shown} · hold the mouse on the frame for the loupe and the pixel \
+                         counter · HDR frames show no tone-mapping, so the colors can look pale"
+                    ));
                 }
             });
 
@@ -309,20 +519,15 @@ impl EssenCoderApp {
         }
     }
 
-    /// Extract one cropped frame (middle of the video) as PPM for the big
-    /// preview (worker thread).
+    /// Extract one full frame (middle of the video) as PPM for the
+    /// interactive preview (worker thread). Deliberately NOT cropped: the
+    /// loupe counts pixels from the real frame edges and the crop lines
+    /// draw on top, so the borders can be measured before typing values.
     fn start_crop_preview(&mut self, ctx: &egui::Context) {
         let Some(source) = self.encode.source.clone() else {
             return;
         };
         let Some(info) = &self.encode.info else {
-            return;
-        };
-        let crop = self.encode.settings.filters.crop;
-        if !crop.is_active() || crop.validate(info.width, info.height).is_err() {
-            return;
-        }
-        let Some((w, h, x, y)) = crop.apply(info.width, info.height) else {
             return;
         };
         let Some(ffmpeg) = self.ffmpeg_exe() else {
@@ -331,8 +536,8 @@ impl EssenCoderApp {
             return;
         };
         // PPM (binary P6): ffmpeg writes the decoded pixels raw, so the
-        // preview shows exactly what the crop selects - no JPEG encoder
-        // or egui file loader in between. Fresh name per preview keeps
+        // preview shows exactly the source pixels - no JPEG encoder or
+        // egui file loader in between. Fresh name per preview keeps
         // concurrent captures apart.
         self.encode.crop.preview_seq += 1;
         let out = essencoder_tools::paths::data_dir()
@@ -342,14 +547,13 @@ impl EssenCoderApp {
         self.encode.crop.preview_error = None;
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let vf = format!("crop={w}:{h}:{x}:{y},format=rgb24");
             let mut cmd = Command::new(&ffmpeg);
             cmd.args(["-hide_banner", "-loglevel", "error", "-y"])
                 .arg("-ss")
                 .arg(t.to_string())
                 .arg("-i")
                 .arg(&source)
-                .args(["-vf", &vf, "-frames:v", "1"])
+                .args(["-vf", "format=rgb24", "-frames:v", "1"])
                 .arg(&out);
             let event = match essencoder_runner::run_capture(&mut cmd) {
                 Ok(o) if o.status.success() => {

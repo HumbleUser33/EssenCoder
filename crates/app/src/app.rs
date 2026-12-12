@@ -57,7 +57,7 @@ pub enum WorkerEvent {
     Probe(Result<Box<VideoInfo>, String>),
     /// Black bar detection result (None = nothing detected).
     CropDetect(Result<Option<essencoder_core::crop::CropSettings>, String>),
-    /// One decoded cropped preview frame.
+    /// One decoded full-frame preview.
     CropPreview(Result<essencoder_core::crop::CroppedFrame, String>),
     EncodeLine(String),
     /// Exact command line of the final pass (for the "Command line" block).
@@ -981,6 +981,13 @@ mod tests {
                 delay_ms: 250,
             }],
         };
+        // Crop page: a full-frame preview so the interactive 1:1 view,
+        // the pan sliders and the crop-line overlay all draw.
+        app.encode.crop.preview_frame = Some(essencoder_core::crop::CroppedFrame {
+            width: 320,
+            height: 180,
+            rgb: vec![9; 320 * 180 * 3],
+        });
         // Denoise page Auto section with a finished probe (from the cache):
         // the verdict line, the measured-frames note and the Apply button.
         app.encode.autofit.report = Some(autofit_pass::AutofitReport {

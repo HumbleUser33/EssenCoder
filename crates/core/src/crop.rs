@@ -227,6 +227,39 @@ pub fn parse_ppm(bytes: &[u8]) -> Option<CroppedFrame> {
     })
 }
 
+// --- Interactive 1:1 preview maths (unit-tested, no GUI) ------------------
+
+/// Top-left source pixel of a 1:1 window `view_px` pixels wide, panned by
+/// `pan` (0 = flush with the left/top edge, 1 = flush with the right/bottom
+/// edge). Out-of-range pans clamp; a frame that already fits the window is
+/// never panned (origin 0).
+pub fn view_origin(frame_px: u32, view_px: u32, pan: f32) -> u32 {
+    if view_px >= frame_px {
+        return 0;
+    }
+    let travel = (frame_px - view_px) as f32;
+    (travel * pan.clamp(0.0, 1.0)).round() as u32
+}
+
+/// The pixel index (0-based, the numbering the crop values use) under a
+/// source coordinate; the last pixel owns the far edge.
+pub fn pixel_at(src_px: f32, frame_px: u32) -> u32 {
+    if frame_px == 0 {
+        return 0;
+    }
+    (src_px.floor() as i64).clamp(0, frame_px as i64 - 1) as u32
+}
+
+/// Top-left source pixel of a loupe window `span` pixels wide centered on
+/// `center`, clamped so the window never samples outside the frame.
+pub fn loupe_origin(center: f32, span: u32, frame_px: u32) -> u32 {
+    if span >= frame_px {
+        return 0;
+    }
+    let max = (frame_px - span) as f32;
+    (center - span as f32 / 2.0).clamp(0.0, max).round() as u32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -280,6 +313,34 @@ mod tests {
         assert!(parse_ppm(b"P6\n2 1\n255\n\xFF\x00\x00").is_none()); // truncated
         assert!(parse_ppm(b"not an image").is_none());
         assert!(parse_ppm(b"P6\n0 1\n255\n").is_none()); // zero size
+    }
+
+    #[test]
+    fn preview_view_window_pans_inside_the_frame() {
+        assert_eq!(view_origin(3840, 1200, 0.0), 0);
+        assert_eq!(view_origin(3840, 1200, 0.5), 1320);
+        assert_eq!(view_origin(3840, 1200, 1.0), 2640); // last whole window
+                                                        // Out-of-range pans clamp; a frame smaller than the window sits still.
+        assert_eq!(view_origin(3840, 1200, 2.0), 2640);
+        assert_eq!(view_origin(3840, 1200, -0.5), 0);
+        assert_eq!(view_origin(800, 1200, 1.0), 0);
+    }
+
+    #[test]
+    fn preview_pixel_numbering_under_the_cursor() {
+        assert_eq!(pixel_at(0.0, 3840), 0);
+        assert_eq!(pixel_at(1920.9, 3840), 1920);
+        assert_eq!(pixel_at(3839.99, 3840), 3839); // the last pixel
+        assert_eq!(pixel_at(-2.0, 3840), 0);
+        assert_eq!(pixel_at(50.0, 0), 0); // degenerate frame, no panic
+    }
+
+    #[test]
+    fn preview_loupe_window_clamps_to_the_frame() {
+        assert_eq!(loupe_origin(100.0, 25, 3840), 88); // 100 - 12.5, rounded
+        assert_eq!(loupe_origin(0.0, 25, 3840), 0); // at the left edge
+        assert_eq!(loupe_origin(3839.0, 25, 3840), 3815); // at the right edge
+        assert_eq!(loupe_origin(500.0, 5000, 3840), 0); // span over the frame
     }
 
     #[test]
