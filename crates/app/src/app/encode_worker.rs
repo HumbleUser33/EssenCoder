@@ -21,8 +21,8 @@ use essencoder_core::progress::parse_progress_line;
 use super::encode_tab::{EncodeDoneReport, EncodeRun};
 use super::grain_pass::{grain_table_pass, GrainPass};
 use super::hdr_extract::{
-    extract_dolby_vision, extract_dyn_hdr_layer, guard_dovi_crop, DoviExtract, DoviOutcome,
-    DynCache, LayerOutcome, LayerSpec,
+    extract_dolby_vision, extract_hdr10plus, guard_dovi_crop, DoviExtract, DoviOutcome, DynCache,
+    Hdr10PlusExtract, LayerOutcome,
 };
 use super::page_paths::{dvstep_temp_path, dyn_meta_temp_path, mux_temp_path, vpy_path_for};
 use super::prep::{run_prep_tool, run_prep_tool_lines, Prep};
@@ -355,25 +355,26 @@ pub(crate) fn spawn_worker(
                 ),
             ));
         }
+        // ffmpeg next to ffprobe (the DV and HDR10+ Annex-B detours).
+        let ffmpeg = ffprobe
+            .as_ref()
+            .map(|p| p.with_file_name("ffmpeg.exe"))
+            .or_else(|| {
+                Some(
+                    essencoder_tools::paths::tools_dir()
+                        .join("ffmpeg")
+                        .join("bin")
+                        .join("ffmpeg.exe"),
+                )
+            })
+            .filter(|p| p.is_file());
+        // MP4/MOV + HEVC: neither dovi_tool nor hdr10plus_tool can open the
+        // container; each extraction goes through ffmpeg's Annex-B bitstream.
+        let annexb_detour = video.as_ref().is_some_and(|v| {
+            essencoder_core::encode::hevc_needs_annexb_detour(&v.format_name, &v.codec)
+        });
         if plan.extract_rpu {
             let out = dyn_meta_temp_path(&encode_out, "dvtemp.rpu");
-            let ffmpeg = ffprobe
-                .as_ref()
-                .map(|p| p.with_file_name("ffmpeg.exe"))
-                .or_else(|| {
-                    Some(
-                        essencoder_tools::paths::tools_dir()
-                            .join("ffmpeg")
-                            .join("bin")
-                            .join("ffmpeg.exe"),
-                    )
-                })
-                .filter(|p| p.is_file());
-            // MP4/MOV + HEVC: dovi_tool cannot open the container, the
-            // extraction goes through ffmpeg's Annex-B bitstream first.
-            let detour = video.as_ref().is_some_and(|v| {
-                essencoder_core::encode::dovi_needs_annexb_detour(&v.format_name, &v.codec)
-            });
             match extract_dolby_vision(
                 &DoviExtract {
                     exe: dovi_tool.as_ref(),
@@ -381,7 +382,7 @@ pub(crate) fn spawn_worker(
                     source: &source,
                     out: &out,
                     encode_out: &encode_out,
-                    annexb_detour: detour,
+                    annexb_detour,
                 },
                 &prep,
                 &dyn_cache,
@@ -448,19 +449,15 @@ pub(crate) fn spawn_worker(
         }
         if plan.extract_hdr10plus {
             let out = dyn_meta_temp_path(&encode_out, "hdr10plus-temp.json");
-            let a = essencoder_core::encode::hdr10plus_extract_args(&source, &out);
-            let spec = LayerSpec {
-                tool: "hdr10plus_tool",
-                layer: "the HDR10+ layer",
-                missing_msg: "HDR10+ source but hdr10plus_tool is not installed: \
-                              encoding without the dynamic layer",
-                kind: essencoder_core::hdrcache::LayerKind::Hdr10PlusJson,
-            };
-            match extract_dyn_hdr_layer(
-                hdr10plus_tool.as_ref(),
-                &a,
-                &out,
-                &spec,
+            match extract_hdr10plus(
+                &Hdr10PlusExtract {
+                    exe: hdr10plus_tool.as_ref(),
+                    ffmpeg: ffmpeg.as_ref(),
+                    source: &source,
+                    out: &out,
+                    encode_out: &encode_out,
+                    annexb_detour,
+                },
                 &prep,
                 &dyn_cache,
                 &send,

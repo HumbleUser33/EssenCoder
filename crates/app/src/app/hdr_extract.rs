@@ -168,6 +168,99 @@ fn run_dovi_tool(exe: &Path, args: &[&str], prep: &Prep) -> DoviToolRun {
     }
 }
 
+/// Outcome of preparing the Annex-B bitstream a dynamic-HDR tool needs for
+/// an MP4/MOV/TS source. `Direct` means "use the source directly" (the tool
+/// can open it); `Detour(path)` is a temp `.hevc` the caller must delete
+/// when the tool is done.
+enum AnnexbInput {
+    Direct,
+    Detour(PathBuf),
+    /// Could not build the bitstream (ffmpeg missing or failed): the layer
+    /// is dropped, already logged.
+    Skip,
+    Cancelled,
+}
+
+/// Arguments for `prepare_annexb_input` (bundled to keep it under the
+/// argument-count lint).
+struct AnnexbReq<'a> {
+    ffmpeg: Option<&'a PathBuf>,
+    source: &'a Path,
+    encode_out: &'a Path,
+    temp_name: &'a str,
+    /// "Dolby Vision" / "HDR10+" - log wording.
+    layer: &'a str,
+    /// "dovi_tool" / "hdr10plus_tool" - log wording.
+    tool: &'a str,
+    /// Whether the source container forces the detour AND the layer is not
+    /// already cached (a cached layer makes the copy pointless).
+    needed: bool,
+}
+
+/// Builds the Annex-B `.hevc` a dynamic-HDR tool needs when the source is in
+/// a container it cannot open (`hevc_needs_annexb_detour`). Shared by the
+/// Dolby Vision and HDR10+ extractions.
+fn prepare_annexb_input(
+    req: &AnnexbReq<'_>,
+    prep: &Prep,
+    send: &impl Fn(WorkerEvent),
+) -> AnnexbInput {
+    let AnnexbReq {
+        ffmpeg,
+        source,
+        encode_out,
+        temp_name,
+        layer,
+        tool,
+        needed,
+    } = *req;
+    if !needed {
+        return AnnexbInput::Direct;
+    }
+    let hevc = dyn_meta_temp_path(encode_out, temp_name);
+    let Some(ffmpeg) = ffmpeg else {
+        send(WorkerEvent::EncodeLine(format!(
+            "{layer} source in an MP4/MOV container but ffmpeg is not installed: \
+             encoding without the layer"
+        )));
+        return AnnexbInput::Skip;
+    };
+    send(WorkerEvent::EncodeLine(format!(
+        "{layer} source in an MP4/MOV container: copying the video stream to an \
+         Annex-B bitstream first ({tool} only reads Matroska or raw HEVC)"
+    )));
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(essencoder_core::encode::ffmpeg_hevc_annexb_args(
+        source, &hevc,
+    ));
+    match run_prep_tool(&mut cmd, prep) {
+        Ok(Some(o)) if o.status.success() && hevc.is_file() => AnnexbInput::Detour(hevc),
+        Ok(Some(o)) => {
+            let why = String::from_utf8_lossy(&o.stderr)
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("no output")
+                .to_string();
+            send(WorkerEvent::EncodeLine(format!(
+                "the Annex-B copy for {tool} failed ({why}): encoding without {layer}"
+            )));
+            let _ = std::fs::remove_file(&hevc);
+            AnnexbInput::Skip
+        }
+        Ok(None) => {
+            let _ = std::fs::remove_file(&hevc);
+            AnnexbInput::Cancelled
+        }
+        Err(err) => {
+            send(WorkerEvent::EncodeLine(format!(
+                "could not start ffmpeg for the Annex-B copy ({err}): encoding without {layer}"
+            )));
+            let _ = std::fs::remove_file(&hevc);
+            AnnexbInput::Skip
+        }
+    }
+}
+
 /// Everything one Dolby Vision extraction needs (bundled so the function
 /// keeps a clippy-friendly signature).
 #[derive(Clone, Copy)]
@@ -180,7 +273,7 @@ pub(crate) struct DoviExtract<'a> {
     pub out: &'a Path,
     /// The encode's output path: names the other temp files' folder.
     pub encode_out: &'a Path,
-    /// Probe-derived decision (`dovi_needs_annexb_detour`).
+    /// Probe-derived decision (`hevc_needs_annexb_detour`).
     pub annexb_detour: bool,
 }
 
@@ -215,7 +308,6 @@ pub(crate) fn extract_dolby_vision(
     // The MP4/MOV detour: worth a full stream copy only when the raw RPU
     // is not cached yet (the extraction helper below still checks, and a
     // cached raw for a source it saw before means no detour was needed).
-    let mut detour_file: Option<PathBuf> = None;
     let raw_cached_already = essencoder_core::hdrcache::lookup(
         cache.dir,
         essencoder_core::hdrcache::LayerKind::DolbyVisionRpu,
@@ -223,66 +315,24 @@ pub(crate) fn extract_dolby_vision(
         exe,
     )
     .is_some();
-    if annexb_detour && !raw_cached_already {
-        let hevc = dyn_meta_temp_path(encode_out, "dvannexb-temp.hevc");
-        // Done = the .hevc is ready and the extraction may read it.
-        enum Detour {
-            Done,
-            Skip,
-            Cancelled,
-        }
-        let detour = match ffmpeg {
-            None => {
-                send(WorkerEvent::EncodeLine(
-                    "Dolby Vision MP4 source but ffmpeg is not installed: encoding without the DV layer"
-                        .to_string(),
-                ));
-                Detour::Skip
-            }
-            Some(ffmpeg) => {
-                send(WorkerEvent::EncodeLine(
-                    "Dolby Vision source in an MP4/MOV container: copying the video stream to an Annex-B bitstream first (dovi_tool only reads Matroska or raw HEVC)"
-                        .to_string(),
-                ));
-                let mut cmd = Command::new(ffmpeg);
-                cmd.args(essencoder_core::encode::ffmpeg_hevc_annexb_args(
-                    source, &hevc,
-                ));
-                match run_prep_tool(&mut cmd, prep) {
-                    Ok(Some(o)) if o.status.success() && hevc.is_file() => Detour::Done,
-                    Ok(Some(o)) => {
-                        let why = String::from_utf8_lossy(&o.stderr)
-                            .lines()
-                            .find(|l| !l.trim().is_empty())
-                            .unwrap_or("no output")
-                            .to_string();
-                        send(WorkerEvent::EncodeLine(format!(
-                            "the Annex-B copy for dovi_tool failed ({why}): encoding without the DV layer"
-                        )));
-                        Detour::Skip
-                    }
-                    Ok(None) => Detour::Cancelled,
-                    Err(err) => {
-                        send(WorkerEvent::EncodeLine(format!(
-                            "could not start ffmpeg for the Annex-B copy ({err}): encoding without the DV layer"
-                        )));
-                        Detour::Skip
-                    }
-                }
-            }
-        };
-        match detour {
-            Detour::Done => detour_file = Some(hevc),
-            Detour::Skip => {
-                let _ = std::fs::remove_file(&hevc);
-                return DoviOutcome::Skipped;
-            }
-            Detour::Cancelled => {
-                let _ = std::fs::remove_file(&hevc);
-                return DoviOutcome::Cancelled;
-            }
-        }
-    }
+    let detour_file = match prepare_annexb_input(
+        &AnnexbReq {
+            ffmpeg,
+            source,
+            encode_out,
+            temp_name: "dvannexb-temp.hevc",
+            layer: "Dolby Vision",
+            tool: "dovi_tool",
+            needed: annexb_detour && !raw_cached_already,
+        },
+        prep,
+        send,
+    ) {
+        AnnexbInput::Direct => None,
+        AnnexbInput::Detour(hevc) => Some(hevc),
+        AnnexbInput::Skip => return DoviOutcome::Skipped,
+        AnnexbInput::Cancelled => return DoviOutcome::Cancelled,
+    };
     // 1. The raw RPU (fresh extraction or cache, same as any other tool).
     let raw_args =
         essencoder_core::encode::dovi_extract_args(detour_file.as_deref().unwrap_or(source), out);
@@ -353,6 +403,94 @@ pub(crate) fn extract_dolby_vision(
         cached: raw_cached,
         profile,
     }
+}
+
+/// Everything one HDR10+ extraction needs.
+#[derive(Clone, Copy)]
+pub(crate) struct Hdr10PlusExtract<'a> {
+    pub exe: Option<&'a PathBuf>,
+    /// ffmpeg for the Annex-B detour (MP4/MOV containers) - `hdr10plus_tool`
+    /// rejects those containers exactly like `dovi_tool` (measured 2026-12-12:
+    /// "Invalid input file type").
+    pub ffmpeg: Option<&'a PathBuf>,
+    pub source: &'a Path,
+    /// JSON temp path (the `hdr10plus-temp.json` next to the output).
+    pub out: &'a Path,
+    /// The encode's output path: names the temp file's folder.
+    pub encode_out: &'a Path,
+    /// Probe-derived decision (`hevc_needs_annexb_detour`).
+    pub annexb_detour: bool,
+}
+
+/// The HDR10+ JSON extraction (cache-aware, Annex-B detour for MP4/MOV like
+/// the Dolby Vision path). The JSON is a per-frame luminance list - cropping
+/// does not affect it, so there is no guard like the DV L5 one.
+pub(crate) fn extract_hdr10plus(
+    a: &Hdr10PlusExtract<'_>,
+    prep: &Prep,
+    cache: &DynCache,
+    send: &impl Fn(WorkerEvent),
+) -> LayerOutcome {
+    let Hdr10PlusExtract {
+        exe,
+        ffmpeg,
+        source,
+        out,
+        encode_out,
+        annexb_detour,
+    } = *a;
+    let Some(exe) = exe else {
+        send(WorkerEvent::EncodeLine(
+            "HDR10+ source but hdr10plus_tool is not installed: encoding without the dynamic layer"
+                .to_string(),
+        ));
+        return LayerOutcome::Skipped;
+    };
+    // Same rule as Dolby Vision: copy the stream only when the JSON is not
+    // cached yet (a cache hit makes `needed` false, no copy, no detour file).
+    let json_cached_already = essencoder_core::hdrcache::lookup(
+        cache.dir,
+        essencoder_core::hdrcache::LayerKind::Hdr10PlusJson,
+        cache.source,
+        exe,
+    )
+    .is_some();
+    let detour_file = match prepare_annexb_input(
+        &AnnexbReq {
+            ffmpeg,
+            source,
+            encode_out,
+            temp_name: "hdr10plus-annexb-temp.hevc",
+            layer: "HDR10+",
+            tool: "hdr10plus_tool",
+            needed: annexb_detour && !json_cached_already,
+        },
+        prep,
+        send,
+    ) {
+        AnnexbInput::Direct => None,
+        AnnexbInput::Detour(hevc) => Some(hevc),
+        AnnexbInput::Skip => return LayerOutcome::Skipped,
+        AnnexbInput::Cancelled => return LayerOutcome::Cancelled,
+    };
+    let args = essencoder_core::encode::hdr10plus_extract_args(
+        detour_file.as_deref().unwrap_or(source),
+        out,
+    );
+    let spec = LayerSpec {
+        tool: "hdr10plus_tool",
+        layer: "the HDR10+ layer",
+        missing_msg: "HDR10+ source but hdr10plus_tool is not installed: \
+                      encoding without the dynamic layer",
+        kind: essencoder_core::hdrcache::LayerKind::Hdr10PlusJson,
+    };
+    let outcome = extract_dyn_hdr_layer(Some(exe), &args, out, &spec, prep, cache, send);
+    // The Annex-B copy is a full-size duplicate of the video stream: gone
+    // the moment the tool is done with it, never at job end.
+    if let Some(h) = &detour_file {
+        let _ = std::fs::remove_file(h);
+    }
+    outcome
 }
 
 /// Re-compute the Dolby Vision L5 active-area metadata for a cropped

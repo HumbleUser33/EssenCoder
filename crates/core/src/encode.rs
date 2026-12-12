@@ -567,15 +567,16 @@ pub fn hdr10plus_extract_args(source: &std::path::Path, out: &std::path::Path) -
     ]
 }
 
-/// `dovi_tool extract-rpu` reads Matroska and raw HEVC bitstreams, but
-/// **not** MP4/MOV ("Invalid input file type") - the usual home of a DV P5
-/// purchase. The documented rescue is ffmpeg's own: copy the HEVC stream
-/// into an Annex-B bitstream the tool can parse (the README's own
+/// `dovi_tool extract-rpu` and `hdr10plus_tool extract` read Matroska and
+/// raw HEVC bitstreams, but **not** MP4/MOV ("Invalid input file type") -
+/// the usual home of a DV P5 purchase or an HDR10+ web-dl. The documented
+/// rescue is ffmpeg's own: copy the HEVC stream into an Annex-B bitstream
+/// the tools can parse (the dovi_tool README's
 /// `ffmpeg ... -bsf:v hevc_mp4toannexb -f hevc` pattern). Only an HEVC
 /// video qualifies: an AV1/HEVC-in-TS... anything else keeps the direct
 /// call (a raw `.hevc` file must NOT be re-wrapped: the bsf would reject
 /// its existing start codes).
-pub fn dovi_needs_annexb_detour(format_name: &str, codec: &str) -> bool {
+pub fn hevc_needs_annexb_detour(format_name: &str, codec: &str) -> bool {
     if codec != "hevc" {
         return false;
     }
@@ -589,7 +590,7 @@ pub fn dovi_needs_annexb_detour(format_name: &str, codec: &str) -> bool {
 }
 
 /// ffmpeg args: first video stream of `source`, bit-for-bit copy, MP4-style
-/// HEVC rewritten to Annex-B (`dovi_needs_annexb_detour`).
+/// HEVC rewritten to Annex-B (`hevc_needs_annexb_detour`).
 pub fn ffmpeg_hevc_annexb_args(source: &std::path::Path, out: &std::path::Path) -> Vec<String> {
     vec![
         "-y".to_string(),
@@ -2267,14 +2268,14 @@ mod tests {
     #[test]
     fn annexb_detour_only_for_hevc_in_mp4_style_containers() {
         // The real Avengers case: hevc inside the mov family.
-        assert!(dovi_needs_annexb_detour("mov,mp4,m4a,3gp,3g2,mj2", "hevc"));
-        assert!(dovi_needs_annexb_detour("mp4", "hevc"));
-        assert!(dovi_needs_annexb_detour("mpegts", "hevc"));
+        assert!(hevc_needs_annexb_detour("mov,mp4,m4a,3gp,3g2,mj2", "hevc"));
+        assert!(hevc_needs_annexb_detour("mp4", "hevc"));
+        assert!(hevc_needs_annexb_detour("mpegts", "hevc"));
         // Matroska (Ghostbusters) and raw bitstreams read directly.
-        assert!(!dovi_needs_annexb_detour("matroska,webm", "hevc"));
-        assert!(!dovi_needs_annexb_detour("hevc", "hevc"));
+        assert!(!hevc_needs_annexb_detour("matroska,webm", "hevc"));
+        assert!(!hevc_needs_annexb_detour("hevc", "hevc"));
         // Never for another codec (an AV1 mp4 would break the bsf anyway).
-        assert!(!dovi_needs_annexb_detour("mov,mp4,m4a,3gp,3g2,mj2", "av1"));
+        assert!(!hevc_needs_annexb_detour("mov,mp4,m4a,3gp,3g2,mj2", "av1"));
         let args = ffmpeg_hevc_annexb_args(
             std::path::Path::new("C:\\v\\movie.mp4"),
             std::path::Path::new("C:\\v\\out.hevc"),
