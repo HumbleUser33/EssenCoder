@@ -217,11 +217,12 @@ impl EssenCoderApp {
         });
         if self.encode.info.as_ref().is_some_and(|i| i.hdr.dovi_p5()) {
             // Reminder right above the buttons (the full wording is on the
-            // Video page): a P5 encode comes out with wrong colors.
+            // Video page): correct colors need a DV-capable player.
             ui.colored_label(
                 egui::Color32::from_rgb(235, 130, 90),
-                "Dolby Vision Profile 5 source: colors cannot be reproduced in AV1 yet \
-                 (DV layer dropped) - see the Video page note.",
+                "Dolby Vision Profile 5 source: the result plays with correct colors on a \
+                 Dolby Vision-capable player only (MKV output, mkvmerge on the Tools page) \
+                 - see the Video page note.",
             );
         }
         ui.separator();

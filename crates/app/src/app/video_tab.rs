@@ -78,16 +78,18 @@ impl EssenCoderApp {
                     hdr_card(ui, info);
                 }
                 if info.hdr.dovi_p5() {
-                    // The honest note for a P5 purchase (measured, AGENTS.md
-                    // item 30): re-encoding it into AV1 without a pixel
-                    // conversion produces wrong colors, so the app drops
-                    // the DV layer instead of pretending it is HDR.
+                    // The P5 passthrough (AGENTS.md item 31): the RPU goes
+                    // into the output untouched and mkvmerge writes the
+                    // container's Dolby Vision record, so a DV-capable
+                    // player converts the colors at render time. Others
+                    // would show a color cast - worth the orange line.
                     ui.colored_label(
                         egui::Color32::from_rgb(235, 130, 90),
-                        "Dolby Vision Profile 5: an AV1 re-encode cannot reproduce these \
-                         colors yet (the pixels would first need a Dolby Vision conversion). \
-                         The DV layer is dropped for this encode - keep the original file \
-                         for watching, it plays correctly on a Dolby Vision player.",
+                        "Dolby Vision Profile 5: the DV layer is embedded untouched - the \
+                         result shows correct colors only on a Dolby Vision-capable player \
+                         (MPC Video Renderer, mpv, a DV TV); other players show a color \
+                         cast. Keep the MKV container and install mkvmerge on the Tools \
+                         page: it writes the Dolby Vision record the player looks for.",
                     );
                 }
                 // Copy-mux keeps the tracks; a WebM output cannot hold them.

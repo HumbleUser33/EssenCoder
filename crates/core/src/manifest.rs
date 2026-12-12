@@ -15,6 +15,8 @@ pub struct ToolInfo {
     /// Name shown in the UI.
     pub display_name: String,
     /// GitHub repository as `owner/repo`, used by the update checker.
+    /// A `codeberg:` prefix queries Codeberg, a `web:` prefix scrapes the
+    /// project's own download site (see `tools::gh::list_releases`).
     pub repo: String,
     /// Binaries that must exist for the tool to count as installed,
     /// relative to the tool's install directory.

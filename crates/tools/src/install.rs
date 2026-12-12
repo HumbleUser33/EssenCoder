@@ -104,7 +104,13 @@ fn extract(archive: &Path, dest: &Path) -> Result<()> {
         .unwrap_or_default();
     if name.ends_with(".zip") {
         extract_zip(archive, dest)
-    } else if name.ends_with(".tar.xz") || name.ends_with(".tar.gz") || name.ends_with(".tar") {
+    } else if name.ends_with(".tar.xz")
+        || name.ends_with(".tar.gz")
+        || name.ends_with(".tar")
+        || name.ends_with(".7z")
+    {
+        // bsdtar sniffs the format from the content, so the MKVToolNix
+        // portable `.7z` extracts here exactly like a `.tar.xz` (measured).
         extract_with_bsdtar(archive, dest)
     } else if name.ends_with(".dll") || name.ends_with(".exe") {
         // Some releases ship the raw binary directly (FFT3dNeoCL v1.1 is
@@ -113,7 +119,7 @@ fn extract(archive: &Path, dest: &Path) -> Result<()> {
             .map(|_| ())
             .with_context(|| format!("staging raw binary {name}"))
     } else {
-        bail!("unsupported archive format: {name} (P0 supports .zip and .tar.xz)")
+        bail!("unsupported archive format: {name} (supports .zip, .tar.xz and .7z)")
     }
 }
 

@@ -3,7 +3,8 @@
 EssenCoder is licensed under the MIT license (see `LICENSE`). The portable
 package bundles separate, unmodified tools that run as their own processes
 (aggregation, not linking). Each tool stays under its own license, verified
-against the upstream repository on 2026-12-06.
+against the upstream repository on 2026-12-06 (the mkvmerge line: 2026-12-12,
+license confirmed GPL-2.0-only by the author on the project's forum).
 
 The app's built-in updater downloads these tools from the repositories below;
 the same URLs apply to the copies shipped in a pre-filled `tools/` folder.
@@ -21,6 +22,7 @@ the same URLs apply to the copies shipped in a pre-filled `tools/` folder.
 | FFT3dNeoCL | GPU denoise plugin (optional) | https://github.com/HumbleUser33/FFT3dNeoCL | GPL-2.0-only |
 | dovi_tool | Dolby Vision RPU handling (optional) | https://github.com/quietvoid/dovi_tool | MIT |
 | hdr10plus_tool | HDR10+ JSON handling (optional) | https://github.com/quietvoid/hdr10plus_tool | MIT |
+| mkvmerge (MKVToolNix, official 64-bit Windows build) | writes the Dolby Vision container record into MKV outputs (optional) | https://mkvtoolnix.download/ (source: https://codeberg.org/mbunkus/mkvtoolnix) | GPL-2.0-only (full source from the links above) |
 
 Notes:
 

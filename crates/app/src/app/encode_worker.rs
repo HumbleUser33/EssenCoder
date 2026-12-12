@@ -24,8 +24,8 @@ use super::hdr_extract::{
     extract_dolby_vision, extract_dyn_hdr_layer, guard_dovi_crop, DoviExtract, DoviOutcome,
     DynCache, LayerOutcome, LayerSpec,
 };
-use super::page_paths::{dyn_meta_temp_path, mux_temp_path, vpy_path_for};
-use super::prep::{run_prep_tool_lines, Prep};
+use super::page_paths::{dvstep_temp_path, dyn_meta_temp_path, mux_temp_path, vpy_path_for};
+use super::prep::{run_prep_tool, run_prep_tool_lines, Prep};
 use super::vs_probe::{
     lsmas_index_file, probe_ffprobe, refresh_vapoursynth_plugins, vapoursynth_paths,
     vapoursynth_root,
@@ -276,7 +276,15 @@ pub(crate) fn spawn_worker(
 
         // The y4m pipe carries no color metadata: pass what the probe
         // found as explicit encoder flags (direct input needs none).
-        let color = if pipeline.is_some() {
+        // DV Profile 5 is the exception on BOTH paths: its container
+        // declares no usable color signalling (ffprobe sees the range
+        // only), so the proven three flags (encode::p5_color_stamp) pin
+        // BT.2020 + PQ + full range for the DV record to govern. A P5
+        // the probe could not see (no DOVI record) is caught below from
+        // the extracted RPU's profile instead.
+        let mut color = if video.as_ref().is_some_and(|v| v.hdr.dovi_p5()) {
+            Some(essencoder_core::encode::p5_color_stamp())
+        } else if pipeline.is_some() {
             video.as_ref().map(essencoder_core::encode::color_meta)
         } else {
             None
@@ -318,11 +326,12 @@ pub(crate) fn spawn_worker(
         let plan = essencoder_core::encode::dynamic_hdr_plan(&hdr_info, sample.is_some());
         if hdr_info.dovi_p5() {
             // Loud and on the record (the Video/Encode pages also say it):
-            // the AV1 output will not carry Dolby Vision colors - the
-            // pixel conversion does not exist yet (item 30).
-            let msg = "Dolby Vision profile 5 detected: the DV layer is skipped and the \
-                       colors cannot be reproduced in AV1 yet (no pixel conversion) - the \
-                       original file plays correctly on a Dolby Vision player";
+            // the AV1 output carries the untouched P5 RPU (the mkvmerge
+            // mux step below adds the container's DV declaration), so
+            // correct colors need a Dolby Vision-capable player.
+            let msg = "Dolby Vision profile 5 detected: the DV layer is embedded untouched - \
+                       play the result on a Dolby Vision-capable player (MPC Video Renderer, \
+                       mpv, a DV TV) for correct colors; other players may show a color cast";
             log.line(msg);
             send(WorkerEvent::EncodeLine(msg.to_string()));
         }
@@ -378,10 +387,25 @@ pub(crate) fn spawn_worker(
                 &dyn_cache,
                 &send,
             ) {
-                DoviOutcome::Layer { file, cached } => {
+                DoviOutcome::Layer {
+                    file,
+                    cached,
+                    profile,
+                } => {
                     dyn_hdr.rpu = Some(file.clone());
                     if !cached {
                         dyn_temps.push(file);
+                    }
+                    // Profile 5 often only surfaces here (the container
+                    // carries no DOVI record to probe): the three P5
+                    // flags must still reach the encoder, or the colors
+                    // go unlabelled (measured e2e 2026-12-12).
+                    if profile == Some(5) {
+                        color = Some(essencoder_core::encode::p5_color_stamp());
+                        let msg = "Dolby Vision profile 5 (from the extracted RPU): forcing \
+                                   the P5 color flags on the encoder";
+                        log.line(msg);
+                        send(WorkerEvent::EncodeLine(msg.to_string()));
                     }
                 }
                 DoviOutcome::Skipped => {}
@@ -464,7 +488,7 @@ pub(crate) fn spawn_worker(
             ));
         }
         // The color flags as they will actually reach the encoder (the
-        // profile 5 → 8.1 conversion above may have replaced them).
+        // profile 5 stamp above replaces the probed ones on both paths).
         if let Some(c) = color.filter(|c| !c.is_empty()) {
             let shown = c.build_args().join(" ");
             send(WorkerEvent::EncodeLine(format!("color flags: {shown}")));
@@ -1095,14 +1119,94 @@ pub(crate) fn spawn_worker(
                     })
                     .filter(|p| p.is_file());
                 let mut mux_warning: Option<String> = None;
+                // Dolby Vision comes first (AGENTS.md item 31): remux the finished
+                // video through mkvmerge so the temp file becomes real Matroska with
+                // the container-level **Dolby Vision configuration record** - mkvmerge
+                // synthesizes it from the RPU the encoder embedded in the AV1 stream,
+                // ffmpeg cannot write it (measured 2026-12-12). Without the record
+                // players treat the file as plain HDR and a Profile 5 output shows
+                // wrong colors. The ffmpeg mux below preserves the record (measured
+                // too), so audio/subtitles behave exactly as before. A missing or
+                // failing mkvmerge is a logged warning only: the encode is complete
+                // and the file still plays as plain HDR.
+                let mut mux_input_is_mkv = false;
+                if dyn_hdr.rpu.is_some() {
+                    let mkvmerge = essencoder_tools::paths::tools_dir()
+                        .join("mkvmerge")
+                        .join("mkvmerge.exe");
+                    if !mkvmerge.is_file() {
+                        let msg = "Dolby Vision mux: mkvmerge is not installed, so the MKV \
+                                    will NOT carry the Dolby Vision record (a DV player may \
+                                    show a color cast) - install it on the Tools page";
+                        log.line(msg);
+                        send(WorkerEvent::EncodeLine(msg.to_string()));
+                    } else {
+                        let step_out = dvstep_temp_path(final_out);
+                        let _ = std::fs::remove_file(&step_out);
+                        let args =
+                            essencoder_core::encode::mkvmerge_dvconfig_args(&encode_out, &step_out);
+                        log.line(&format!("mkvmerge {}", args.join(" ")));
+                        send(WorkerEvent::EncodeLine(
+                            "Dolby Vision: writing the container record with mkvmerge..."
+                                .to_string(),
+                        ));
+                        match run_prep_tool(Command::new(&mkvmerge).args(&args), &prep) {
+                            Ok(Some(st)) if st.status.success() => {
+                                // Swap into the mux-temp path: everything below (mux,
+                                // safety net) keeps knowing the one file.
+                                if std::fs::remove_file(&encode_out).is_ok()
+                                    && std::fs::rename(&step_out, &encode_out).is_ok()
+                                {
+                                    mux_input_is_mkv = true;
+                                    log.line("mkvmerge: Dolby Vision record written");
+                                } else {
+                                    let _ = std::fs::remove_file(&step_out);
+                                    mux_warning = Some(
+                                        "could not move the Dolby Vision mux result into place"
+                                            .to_string(),
+                                    );
+                                }
+                            }
+                            Ok(Some(st)) => {
+                                let _ = std::fs::remove_file(&step_out);
+                                let msg = format!(
+                                    "mkvmerge exited with {}: the MKV will not carry the \
+                                     Dolby Vision record (encoding the rest anyway)",
+                                    st.status
+                                );
+                                log.line(&msg);
+                                send(WorkerEvent::EncodeLine(msg));
+                            }
+                            Ok(None) => {
+                                // Cancelled inside the step: skip the ffmpeg mux (the
+                                // guards below), the safety net keeps the finished
+                                // file - and the half-written step output goes.
+                                let _ = std::fs::remove_file(&step_out);
+                                mux_warning =
+                                    Some("cancelled during the Dolby Vision record step".into());
+                            }
+                            Err(err) => {
+                                let _ = std::fs::remove_file(&step_out);
+                                let msg = format!(
+                                    "could not start mkvmerge ({err}): the MKV will not carry \
+                                     the Dolby Vision record (encoding the rest anyway)"
+                                );
+                                log.line(&msg);
+                                send(WorkerEvent::EncodeLine(msg));
+                            }
+                        }
+                    }
+                }
+                // The None/Some arms run only when the DV step did not abort the mux
+                // (a cancel there); the catch-all drops through to the safety net.
                 match ffmpeg {
-                    None => {
+                    None if mux_warning.is_none() => {
                         mux_warning = Some(
                             "ffmpeg not found for the MKV mux step (set it up on the Tools page)"
                                 .to_string(),
                         );
                     }
-                    Some(exe) => {
+                    Some(exe) if mux_warning.is_none() => {
                         // The probe knows the subtitle codecs: Matroska
                         // rejects some (mov_text), and the mux re-encodes
                         // exactly those tracks to SRT.
@@ -1180,13 +1284,22 @@ pub(crate) fn spawn_worker(
                             }
                         }
                     }
+                    // The Dolby Vision mkvmerge step was cancelled: skip the mux,
+                    // the safety net below keeps the finished file.
+                    _ => {}
                 }
                 if let Some(w) = mux_warning {
                     // Keep the finished video: drop the partial MKV the
                     // failed muxer left (292 bytes of header on the real
                     // case) and rename the complete WebM to a clear name.
                     let _ = std::fs::remove_file(final_out);
-                    let kept = final_out.with_extension("video-only.webm");
+                    // After a successful mkvmerge swap the kept file is Matroska,
+                    // not the encoder's WebM temp: name it for what it holds.
+                    let kept = final_out.with_extension(if mux_input_is_mkv {
+                        "video-only.mkv"
+                    } else {
+                        "video-only.webm"
+                    });
                     let kept = if std::fs::rename(&encode_out, &kept).is_ok() {
                         kept
                     } else {

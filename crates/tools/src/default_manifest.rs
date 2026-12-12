@@ -1,8 +1,8 @@
 //! The default `tools/manifest.json`, written on first launch.
 //!
 //! Asset globs were verified against the live GitHub APIs on 2026-12-04.
-//! `.7z` assets (VapourSynth) are not extractable in P0 and will show a
-//! clear error; manual install instructions come with P2/P3.
+//! The `web:` prefix (mkvmerge) scrapes the project's download page - no
+//! release API exists there, see `gh::web_release`.
 
 use std::path::Path;
 
@@ -57,6 +57,16 @@ pub const DEFAULT_MANIFEST_JSON: &str = r#"{
       "asset_glob": "*x86_64-pc-windows-msvc.zip",
       "variant_hints": [],
       "install_dir": "hdr10plus_tool",
+      "version_args": ["--version"]
+    },
+    "mkvmerge": {
+      "display_name": "mkvmerge (Dolby Vision MKV record)",
+      "repo": "web:mkvtoolnix",
+      "binaries": ["mkvmerge.exe"],
+      "optional": true,
+      "asset_glob": "mkvtoolnix-64-bit-*.7z",
+      "variant_hints": [],
+      "install_dir": "mkvmerge",
       "version_args": ["--version"]
     },
     "fft3dneocl": {
@@ -131,5 +141,12 @@ mod tests {
         assert_eq!(vship.binaries, ["libvship.dll"]);
         assert_eq!(vship.asset_glob, "FFVship_Vulkan.zip");
         assert!(vship.optional);
+        // mkvmerge: no release API anywhere (measured 2026-12-12), the
+        // download page itself is the feed ("web:" prefix).
+        let mkvmerge = m.tools.get("mkvmerge").expect("mkvmerge entry");
+        assert_eq!(mkvmerge.repo, "web:mkvtoolnix");
+        assert_eq!(mkvmerge.binaries, ["mkvmerge.exe"]);
+        assert_eq!(mkvmerge.asset_glob, "mkvtoolnix-64-bit-*.7z");
+        assert!(mkvmerge.optional);
     }
 }

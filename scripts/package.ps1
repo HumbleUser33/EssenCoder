@@ -108,6 +108,16 @@ if ($LASTEXITCODE -ge 8) { throw "robocopy failed with code $LASTEXITCODE" }
 # tools\svt-av1\SvtAv1EncApp.exe, so the duplicate goes.
 $dup = Join-Path $appDir "tools\svt-av1-companion\SvtAv1EncApp.exe"
 if (Test-Path $dup) { Remove-Item $dup -Force }
+# mkvmerge: the app only ever runs tools\mkvmerge\mkvmerge.exe (the Dolby
+# Vision MKV record step). The portable suite's other tools, GUI, locales
+# and docs (~230 MB) never ship - the exe itself is self-contained.
+$mtx = Join-Path $appDir "tools\mkvmerge"
+if (Test-Path $mtx) {
+    Get-ChildItem $mtx -Exclude "mkvmerge.exe" | Remove-Item -Recurse -Force
+    if (-not (Test-Path (Join-Path $mtx "mkvmerge.exe"))) {
+        throw "tools\mkvmerge exists but has no mkvmerge.exe"
+    }
+}
 
 # Hard requirements the app cannot run without.
 $required = @(
@@ -130,6 +140,7 @@ $optional = [ordered]@{
     "HDR10+ tool"       = "tools\hdr10plus_tool\hdr10plus_tool.exe"
     "FFT3dNeoCL"        = "tools\vapoursynth\lib\site-packages\vapoursynth\plugins\fft3dneocl.dll"
     "VShip (GPU metric)" = "tools\vapoursynth\lib\site-packages\vapoursynth\plugins\libvship.dll"
+    "mkvmerge (DV record)" = "tools\mkvmerge\mkvmerge.exe"
 }
 foreach ($k in $optional.Keys) {
     $state = if (Test-Path (Join-Path $appDir $optional[$k])) { "included" } else { "absent (optional)" }

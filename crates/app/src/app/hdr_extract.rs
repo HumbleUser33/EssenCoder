@@ -139,10 +139,13 @@ pub(crate) fn extract_dyn_hdr_layer(
 /// Outcome of the Dolby Vision extraction (Annex-B detour aware, see
 /// `extract_dolby_vision`).
 pub(crate) enum DoviOutcome {
-    /// RPU ready for the encoder.
+    /// RPU ready for the encoder; `profile` is what `dovi_tool info`
+    /// reported (None when unreadable) - the worker forces the P5 color
+    /// flags from it when the container itself declared no profile.
     Layer {
         file: PathBuf,
         cached: bool,
+        profile: Option<u8>,
     },
     Skipped,
     Cancelled,
@@ -183,13 +186,11 @@ pub(crate) struct DoviExtract<'a> {
 
 /// The full Dolby Vision extraction: raw RPU (cache-aware, with the
 /// ffmpeg Annex-B detour for MP4/MOV sources that `dovi_tool` cannot
-/// open), then a profile check (`info -f 0`). Profile 5 is the one drop:
-/// its pixels live in Dolby Vision's own color space, which an AV1
-/// re-encode cannot reproduce without a pixel remap - converting only
-/// the RPU metadata and stamping PQ onto unconverted pixels makes every
-/// player guess wrong (measured, AGENTS.md item 30), so the layer is
-/// skipped with a warning instead. Every other step is cancel-aware and
-/// each failure only degrades (no layer) and is logged.
+/// open), then a profile check (`info -f 0`). Profile 5 embeds that raw
+/// RPU untouched - its color conversion happens player-side from the
+/// mapping (the mkvmerge DV record makes players find it; AGENTS.md
+/// item 31). Every other step is cancel-aware and each failure only
+/// degrades (no layer) and is logged.
 pub(crate) fn extract_dolby_vision(
     a: &DoviExtract<'_>,
     prep: &Prep,
@@ -331,25 +332,27 @@ pub(crate) fn extract_dolby_vision(
         return DoviOutcome::Layer {
             file: raw,
             cached: raw_cached,
+            profile,
         };
     }
-    // Profile 5 that the probe could not see (a remux without the DOVI
-    // configuration record): the same rule as `dynamic_hdr_plan`'s gate.
-    // Its pixels are Dolby Vision's own color space - re-encoding them
-    // into AV1 without a remap produces a picture no HDR label describes
-    // correctly, so no layer and no stamp (measured: the metadata
-    // conversion never touches the pixels; AGENTS.md item 30).
+    // Profile 5 (also the one a probe could not see - a remux without
+    // the DOVI configuration record): embed the RPU UNTOUCHED. The
+    // StaxRip comparison (2026-12-12) proved the route: intact P5
+    // mapping in the stream + the container's Dolby Vision record
+    // (written by mkvmerge, see encode::mkvmerge_dvconfig_args) => a
+    // DV-capable player applies the color conversion at render time.
+    // Converting the RPU instead (the old mode-3 attempt) relabels
+    // pixels that were never converted and shows wrong colors.
     send(WorkerEvent::EncodeLine(
-        "Dolby Vision profile 5 in the extracted RPU: encoding WITHOUT the DV layer \
-         (profile 5 colors cannot be reproduced in AV1 yet - the original file plays \
-         correctly on a Dolby Vision player)"
+        "Dolby Vision profile 5: re-embedding the RPU untouched (a Dolby Vision-capable \
+         player shows the correct colors; other players may show a color cast)"
             .to_string(),
     ));
-    if !raw_cached {
-        // The temp RPU nobody else holds; a cached one stays for lookup.
-        let _ = std::fs::remove_file(&raw);
+    DoviOutcome::Layer {
+        file: raw,
+        cached: raw_cached,
+        profile,
     }
-    DoviOutcome::Skipped
 }
 
 /// Re-compute the Dolby Vision L5 active-area metadata for a cropped

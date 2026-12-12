@@ -503,11 +503,13 @@ pub fn dynamic_hdr_plan(hdr: &crate::probe::HdrInfo, test_encode: bool) -> Dynam
     // are the common case and their files play back as DV. A DOVI
     // configuration record is not always present (mkvmerge remuxes), so
     // raw RPU side data seen in the frames counts too.
-    // Profile 5 is the one exception (`HdrInfo::dovi_p5`): its pixels are
-    // not HDR, embedding the RPU and stamping PQ only makes players guess
-    // wrong - the pages warn and the layer is skipped (AGENTS.md item 30).
+    // Profile 5 included since 2026-12-12 (the StaxRip comparison): an
+    // untouched P5 RPU + the container's DV declaration (mkvmerge writes
+    // it, ffmpeg cannot) lets a DV-capable player apply the color
+    // conversion at render time - no pixel remap needed. See
+    // `HdrInfo::dovi_p5` for the player requirement.
     DynamicHdrPlan {
-        extract_rpu: !hdr.dovi_p5() && (hdr.dovi_profile.is_some() || hdr.dovi_rpu_present),
+        extract_rpu: hdr.dovi_profile.is_some() || hdr.dovi_rpu_present,
         extract_hdr10plus: hdr.hdr10_plus,
     }
 }
@@ -627,10 +629,12 @@ pub fn parse_dovi_profile_info(text: &str) -> Option<u8> {
 /// ("Converts profile 5 to 8.1", dovi_tool README - it derives the L8
 /// trims from the L2 mapping and drops the P5-only curves).
 ///
-/// NOT wired into the pipeline (AGENTS.md item 30): converting metadata
-/// leaves the P5 pixels untouched, so stamping PQ on them shows wrong
-/// colors - the app skips the P5 layer instead. Kept for the day a pixel
-/// remap (libdovi) joins `tools/`, where this becomes half the job.
+/// NOT wired into the pipeline: the app re-embeds the P5 RPU untouched
+/// and lets the player convert colors (the StaxRip route, AGENTS.md
+/// item 31) - converting the metadata while the pixels stay untouched
+/// is what produced the wrong colors in the first attempt. Kept for the
+/// day a pixel remap (libdovi) joins `tools/`, where this becomes half
+/// the job.
 pub fn dovi_p5_to_p81_edit_json() -> String {
     "{\n    \"mode\": 3\n}".to_string()
 }
@@ -638,7 +642,7 @@ pub fn dovi_p5_to_p81_edit_json() -> String {
 /// The color flags a profile 5 → 8.1 conversion would force on the
 /// output (BT.2020 primaries, PQ transfer, bt2020nc matrix, source's
 /// range). Only correct together with pixel-remapped P5 input - see
-/// [`dovi_p5_to_p81_edit_json`] for why the pipeline does not use it yet.
+/// [`dovi_p5_to_p81_edit_json`] for why the pipeline does not use it.
 pub fn dovi_p81_color_meta(range: Option<u8>) -> ColorMeta {
     ColorMeta {
         primaries: Some(9),
@@ -646,6 +650,48 @@ pub fn dovi_p81_color_meta(range: Option<u8>) -> ColorMeta {
         matrix: Some(9),
         range,
     }
+}
+
+/// The color flags for a Dolby Vision Profile 5 encode (direct or
+/// piped): BT.2020 primaries, PQ transfer, FULL range, and deliberately
+/// **no matrix** flag - the pixels are ICtCp, and declaring a YCbCr
+/// matrix (bt2020nc) would make the player derive RGB the wrong way.
+/// Exactly the three flags StaxRip's working DV-P5 AV1 encodes pass
+/// (`--color-primaries 9 --transfer-characteristics 16 --color-range 1`,
+/// log verified 2026-12-12). The P5 base layer is full-range by spec,
+/// so range 1 is fixed rather than probed (ffprobe reports `pc`).
+pub fn p5_color_stamp() -> ColorMeta {
+    ColorMeta {
+        primaries: Some(9),
+        transfer: Some(16),
+        matrix: None,
+        range: Some(1),
+    }
+}
+
+/// `mkvmerge` invocation that remuxes the encoded video track into a
+/// fresh Matroska file so the container carries the **Dolby Vision
+/// configuration record**: mkvmerge synthesizes it from the RPU the
+/// encoder embedded in the AV1 bitstream (`dav1.10.03`, dv_profile 10
+/// for P5 - measured with our Essential output). FFmpeg's muxer cannot
+/// write that record (measured 2026-12-12: per-frame RPUs survive an
+/// ffmpeg mux, the stream-level record does not appear), and without it
+/// players treat the output as plain HDR and a P5 file shows wrong
+/// colors. The other tracks come later from ffmpeg (it preserves an
+/// existing record, measured too), hence everything else is switched
+/// off here.
+pub fn mkvmerge_dvconfig_args(video: &std::path::Path, out: &std::path::Path) -> Vec<String> {
+    vec![
+        "-o".into(),
+        out.to_string_lossy().into_owned(),
+        "--no-audio".into(),
+        "--no-subtitles".into(),
+        "--no-chapters".into(),
+        "--no-attachments".into(),
+        "--ui-language".into(),
+        "en".into(),
+        video.to_string_lossy().into_owned(),
+    ]
 }
 
 /// Builds the HDR flags for a piped encode from the probed source.
@@ -2127,15 +2173,15 @@ mod tests {
         );
         assert!(dynamic_hdr_plan(&rpu_only, false).extract_rpu);
         assert!(dynamic_hdr_plan(&HdrInfo::default(), false).is_none());
-        // Profile 5: no extraction at all (the pages warn instead - the
-        // pixels would stay unconverted under a PQ stamp, item 30).
+        // Profile 5: the RPU extracts and re-embeds untouched (the player
+        // does the color conversion from it - the StaxRip route, proven
+        // 2026-12-12 with mkvmerge writing the container's DV record).
         let dv5 = HdrInfo {
             dovi_profile: Some(5),
             ..Default::default()
         };
-        assert!(dynamic_hdr_plan(&dv5, false).is_none());
-        // ... but its HDR10+ layer, if the file also carries one, still
-        // extracts (it describes real HDR pixels the encoder can embed).
+        assert!(dynamic_hdr_plan(&dv5, false).extract_rpu);
+        // A hybrid carries HDR10+ on top: both layers extract.
         let dv5_plus = HdrInfo {
             dovi_profile: Some(5),
             hdr10_plus: true,
@@ -2144,9 +2190,47 @@ mod tests {
         assert_eq!(
             dynamic_hdr_plan(&dv5_plus, false),
             DynamicHdrPlan {
-                extract_rpu: false,
+                extract_rpu: true,
                 extract_hdr10plus: true
             }
+        );
+    }
+
+    #[test]
+    fn p5_stamp_pins_bt2020_pq_full_range_and_no_matrix() {
+        // Exactly StaxRip's working P5 flags; a matrix flag (bt2020nc)
+        // would mis-derive RGB from the ICtCp pixels, so it must stay None.
+        let m = p5_color_stamp();
+        assert_eq!(m.primaries, Some(9));
+        assert_eq!(m.transfer, Some(16));
+        assert_eq!(m.matrix, None);
+        assert_eq!(m.range, Some(1));
+        assert_eq!(
+            m.build_args().join(" "),
+            "--color-primaries 9 --transfer-characteristics 16 --color-range 1"
+        );
+    }
+
+    #[test]
+    fn mkvmerge_dvconfig_takes_only_the_video_track() {
+        let args = mkvmerge_dvconfig_args(
+            std::path::Path::new("C:\\v\\out.essencodertmp.webm"),
+            std::path::Path::new("C:\\v\\out.essencodertmp.dvconfig.mkv"),
+        );
+        assert_eq!(args[0], "-o");
+        assert_eq!(args[1], "C:\\v\\out.essencodertmp.dvconfig.mkv");
+        for flag in [
+            "--no-audio",
+            "--no-subtitles",
+            "--no-chapters",
+            "--no-attachments",
+        ] {
+            assert!(args.iter().any(|a| a == flag), "{flag} missing");
+        }
+        assert_eq!(
+            args.last().unwrap(),
+            "C:\\v\\out.essencodertmp.webm",
+            "the video file must be last (mkvmerge input position)"
         );
     }
 
