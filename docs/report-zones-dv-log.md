@@ -114,3 +114,36 @@ over 2047 characters) pinned it on the encoder CLI's fixed
 `app_config.c`) fast-failing on long values. Full minimal repro in
 `docs/report-zones-2048-crash.md`; the `Parsed zones` misprint above
 is a separate, cosmetic bug.
+
+## Update 2026-12-12: the misprint is NOT DV-specific - it also hits the `-c` config file, corrupting start **and** end frames
+
+While verifying that the config-file handoff (the #52 workaround,
+`-c zones.cfg`) applies its zones at the real frames, the print bug
+reproduced **without any Dolby Vision involvement**:
+
+300-frame y4m, `--crf 30`, zones `0,99,20;100,199,45;200,299,20` passed
+as `-c zones.cfg` (`Zones 0,99,20;...` - the realloc'd config-word path
+in `read_config_file`/`read_word`, no 2048 cap):
+
+```
+Svt[info]: Parsed 3 zones:
+Svt[info]:   Zone 1: frames 2224793059328-2224793059427, CRF 20.00
+Svt[info]:   Zone 2: frames 2224793059428-2224793059527, CRF 45.00
+Svt[info]:   Zone 3: frames 2224793059528-2224793059627, CRF 20.00
+```
+
+Real zones are 0-99 / 100-199 / 200-299: one constant is added to every
+start **and** end (the zone-to-zone differences are correct: 99/100
+spans intact), and like the DV case the constant is garbage that changes
+every process (observed across runs: `2907692859392`, `2314987372544`,
+`2224793059328`). So the earlier "DV RPU path configured earlier"
+hypothesis is too narrow - and unlike the CLI+DV case (ends printed
+correctly), here both values print corrupt.
+
+And again the encode itself is correct - measured by
+`scripts/test-zones-apply.ps1` (in this repo): per-frame PSNR against
+the source, config-file run vs CLI run, bit-for-bit comparable recipes:
+window means 49.3 / 39.3 / 49.3 dB **identical between the two runs**,
+transitions measured at frames 99 and 201 (the ±1 frame of encoder
+lookahead slack), equal output sizes. Only the verification print is
+broken; the parsed list is intact on both paths.
