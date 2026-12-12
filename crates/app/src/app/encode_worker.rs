@@ -1066,8 +1066,30 @@ pub(crate) fn spawn_worker(
                             .to_string();
                     }
                     Some(exe) => {
-                        let mux_args =
-                            build_mux_args(&encode_out, &source, final_out, &settings.audio);
+                        // The probe knows the subtitle codecs: Matroska
+                        // rejects some (mov_text), and the mux re-encodes
+                        // exactly those tracks to SRT.
+                        let sub_codecs: Vec<&str> = video
+                            .as_ref()
+                            .map(|info| info.subtitles.iter().map(|t| t.codec.as_str()).collect())
+                            .unwrap_or_default();
+                        let converted = sub_codecs
+                            .iter()
+                            .filter(|c| essencoder_core::encode::subtitle_mux_codec(c).is_some())
+                            .count();
+                        if converted > 0 {
+                            send(WorkerEvent::EncodeLine(format!(
+                                "mux: {converted} subtitle track(s) Matroska cannot store \
+                                 are re-encoded to SRT"
+                            )));
+                        }
+                        let mux_args = build_mux_args(
+                            &encode_out,
+                            &source,
+                            final_out,
+                            &settings.audio,
+                            &sub_codecs,
+                        );
                         send(WorkerEvent::EncodeLine(format!(
                             "muxing audio/subtitle tracks... ffmpeg {}",
                             mux_args.join(" ")

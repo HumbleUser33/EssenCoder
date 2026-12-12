@@ -974,14 +974,36 @@ pub fn build_encode_args_with_zones_cfg(
     args
 }
 
+/// The Matroska-incompatible subtitle codecs the mux re-encodes to SRT,
+/// keyed by the ffprobe codec name (`None` = copy through). Blacklist on
+/// purpose: the copyable set (subrip, ass, ssa, webvtt, text - measured
+/// with the bundled ffmpeg 2026-12-12) is large and image-based codecs
+/// (dvb_subtitle, dvd_subtitle, hdmv_pgs_subtitle...) could not convert
+/// to text anyway; unknown codecs stay on today's copy path. `mov_text`
+/// is the one Matroska refuses outright ("Subtitle codec mov_text (94213)
+/// is not supported", the same error that failed a 6 h encode's mux),
+/// and re-encoding a text subtitle to SRT is lossless in practice.
+pub fn subtitle_mux_codec(codec: &str) -> Option<&'static str> {
+    match codec {
+        "mov_text" => Some("srt"),
+        _ => None,
+    }
+}
+
 /// Builds the ffmpeg copy-mux arguments that combine the freshly encoded
 /// WebM with the source's audio and subtitle streams into an MKV.
 ///
 /// Everything is `-c copy` (the video is already AV1, audio/subs are taken
-/// as-is, nothing is re-encoded). Subtitles always pass; the `?` suffix on
-/// the blanket audio/subtitle maps keeps the command valid when the source
-/// has no such stream. `-y` is safe: overwrite is guarded before the
-/// encode starts.
+/// as-is, nothing is re-encoded) except the subtitle tracks
+/// [`subtitle_mux_codec`] rejects: `-c:s:<n> srt` re-encodes exactly those
+/// (the index counts output subtitle streams, which follow source order).
+/// Subtitles always pass; the `?` suffix on the blanket audio/subtitle
+/// maps keeps the command valid when the source has no such stream. `-y`
+/// is safe: overwrite is guarded before the encode starts.
+///
+/// `subtitle_codecs` is the ffprobe codec name of every source subtitle
+/// stream, in stream order (empty when unknown: behaves like the old
+/// blanket copy).
 ///
 /// `AudioSettings::Select` maps each chosen track by its ffprobe stream
 /// index (`<mount>:<index>`). A per-track delay uses `-itsoffset`, which
@@ -995,6 +1017,7 @@ pub fn build_mux_args(
     source: &std::path::Path,
     output: &std::path::Path,
     audio: &AudioSettings,
+    subtitle_codecs: &[&str],
 ) -> Vec<String> {
     // Chosen tracks in container order.
     let mut selected: Vec<&AudioTrack> = match audio.mode {
@@ -1042,13 +1065,16 @@ pub fn build_mux_args(
             }
         }
     }
-    args.extend([
-        "-map".to_string(),
-        "1:s?".to_string(),
-        "-c".to_string(),
-        "copy".to_string(),
-        output.display().to_string(),
-    ]);
+    args.extend(["-map".to_string(), "1:s?".to_string()]);
+    args.extend(["-c".to_string(), "copy".to_string()]);
+    // Blanket copy + per-track overrides: the maps put the subtitle
+    // streams in source order, so track k is output subtitle s:k.
+    for (k, codec) in subtitle_codecs.iter().enumerate() {
+        if let Some(to) = subtitle_mux_codec(codec) {
+            args.extend([format!("-c:s:{k}"), to.to_string()]);
+        }
+    }
+    args.push(output.display().to_string());
     args
 }
 
@@ -1091,8 +1117,9 @@ mod tests {
             std::path::Path::new("C:\\src.mkv"),
             std::path::Path::new("C:\\out.mkv"),
         );
-        // Default (All): byte for byte the old blanket command.
-        let all = build_mux_args(v, s, o, &AudioSettings::default()).join(" ");
+        // Default (All), no subtitle codecs known: byte for byte the old
+        // blanket command.
+        let all = build_mux_args(v, s, o, &AudioSettings::default(), &[]).join(" ");
         assert!(
             all.contains("-map 0:v:0 -map 1:a? -map 1:s? -c copy"),
             "{all}"
@@ -1103,7 +1130,7 @@ mod tests {
             mode: AudioMode::None,
             tracks: Vec::new(),
         };
-        let args = build_mux_args(v, s, o, &none).join(" ");
+        let args = build_mux_args(v, s, o, &none, &[]).join(" ");
         assert!(!args.contains("1:a?"), "{args}");
         assert!(args.contains("-map 1:s?"), "{args}");
         // Select: tracks in stream order, delay 0 on the plain mount,
@@ -1126,7 +1153,7 @@ mod tests {
                 },
             ],
         };
-        let args = build_mux_args(v, s, o, &sel).join(" ");
+        let args = build_mux_args(v, s, o, &sel, &[]).join(" ");
         assert_eq!(
             args.matches("-itsoffset").count(),
             2,
@@ -1147,13 +1174,41 @@ mod tests {
             mode: AudioMode::Select,
             tracks: Vec::new(),
         };
-        let args = build_mux_args(v, s, o, &empty).join(" ");
+        let args = build_mux_args(v, s, o, &empty, &[]).join(" ");
         // No audio map at all; only the video and the blanket subtitle map.
         assert!(args.contains("-map 0:v:0 -map 1:s?"), "{args}");
         assert!(
             !args.contains("1:a?") && !args.contains("itsoffset"),
             "{args}"
         );
+    }
+
+    #[test]
+    fn mux_converts_only_matroska_rejected_subtitle_tracks() {
+        let (v, s, o) = (
+            std::path::Path::new("v.webm"),
+            std::path::Path::new("C:\\src.mp4"),
+            std::path::Path::new("C:\\out.mkv"),
+        );
+        // mov_text in positions 0 and 2 (stream order), copyable codecs
+        // elsewhere: only the two mov_text tracks get the SRT override.
+        let args = build_mux_args(
+            v,
+            s,
+            o,
+            &AudioSettings::default(),
+            &["mov_text", "ass", "mov_text", "subrip"],
+        )
+        .join(" ");
+        assert!(args.contains("-c copy -c:s:0 srt -c:s:2 srt"), "{args}");
+        assert!(!args.contains("-c:s:1"), "ass must stay a copy: {args}");
+        assert!(!args.contains("-c:s:3"), "subrip must stay a copy: {args}");
+        // Unknown codecs keep the copy (measured copyable: the blanket
+        // command must stay byte-identical for them).
+        for codec in ["subrip", "ass", "ssa", "webvtt", "text", "dvb_subtitle"] {
+            assert_eq!(subtitle_mux_codec(codec), None, "{codec}");
+        }
+        assert_eq!(subtitle_mux_codec("mov_text"), Some("srt"));
     }
 
     #[test]

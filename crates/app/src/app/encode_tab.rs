@@ -517,10 +517,23 @@ impl EssenCoderApp {
         )
         .join(" ");
         if self.encode.settings.container == Container::Mkv {
+            // Mirror the worker's subtitle handling (mov_text -> SRT).
+            let sub_codecs: Vec<&str> = self
+                .encode
+                .info
+                .as_ref()
+                .map(|info| info.subtitles.iter().map(|t| t.codec.as_str()).collect())
+                .unwrap_or_default();
             preview.push_str("\nffmpeg ");
             preview.push_str(
-                &build_mux_args(&encoder_out, source, final_out, &self.encode.settings.audio)
-                    .join(" "),
+                &build_mux_args(
+                    &encoder_out,
+                    source,
+                    final_out,
+                    &self.encode.settings.audio,
+                    &sub_codecs,
+                )
+                .join(" "),
             );
         }
         if filters {
