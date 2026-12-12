@@ -420,6 +420,13 @@ impl StreamedChild {
     pub fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
         self.inner.wait()
     }
+
+    /// Non-blocking [`wait`](Self::wait): `Ok(None)` while the child is
+    /// still running - lets a caller enforce a deadline (a hung child)
+    /// without parking a thread on it.
+    pub fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
+        self.inner.try_wait()
+    }
 }
 
 /// Lowers a running child to `BELOW_NORMAL_PRIORITY_CLASS` so a background
@@ -441,6 +448,36 @@ pub fn set_below_normal_priority(child: &std::process::Child) {
     #[cfg(not(windows))]
     {
         let _ = child;
+    }
+}
+
+/// True when the pid still names a live process. Used to sweep temp
+/// folders left behind by killed runs (a killed process never runs its
+/// cleanup). A recycled pid answers alive: harmless, callers only sweep
+/// their own `prefix-<pid>` folder names.
+pub fn pid_alive(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+        use windows::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        // SAFETY: plain OpenProcess/GetExitCodeProcess pair; the handle is
+        // closed right after and every failure answer is checked.
+        unsafe {
+            let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+                return false;
+            };
+            let mut code = 0u32;
+            let ok = GetExitCodeProcess(handle, &mut code).is_ok();
+            let _ = CloseHandle(handle);
+            ok && code == STILL_ACTIVE.0 as u32
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        true
     }
 }
 
@@ -888,5 +925,33 @@ mod tests {
             "a killed-at-registration run must report None"
         );
         assert!(at.elapsed().as_secs_f64() < 10.0, "reaping took too long");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn try_wait_reports_a_live_child_then_its_exit() {
+        let mut cmd = Command::new("ping");
+        cmd.args(["-n", "5", "127.0.0.1"]);
+        let mut child = StreamedChild::spawn(&mut cmd).unwrap();
+        // The ping runs ~4 s: the first probe must see it alive...
+        assert!(child.try_wait().unwrap().is_none());
+        // ... and the bounded poll below must see it exit (killed on
+        // timeout so a failure cannot hang the suite).
+        let start = std::time::Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(start.elapsed().as_secs_f64() < 30.0, "ping never exited");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        let _ = status;
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pid_alive_knows_this_process_and_an_impossible_pid() {
+        assert!(pid_alive(std::process::id()));
+        assert!(!pid_alive(u32::MAX));
     }
 }

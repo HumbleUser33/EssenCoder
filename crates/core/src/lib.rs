@@ -2,6 +2,8 @@
 //!
 //! Everything here is offline and unit-testable: no processes, no network.
 
+pub mod autofit;
+pub mod autofitcache;
 pub mod boost;
 pub mod boostcache;
 pub mod caches;

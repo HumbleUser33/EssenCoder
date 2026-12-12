@@ -1,6 +1,7 @@
 //! Application state, worker-thread plumbing and the sidebar navigation.
 
 mod audio_tab;
+mod autofit_pass;
 mod av1_tab;
 mod boost_passes;
 mod boost_tab;
@@ -28,6 +29,7 @@ use essencoder_tools::discover::ToolStatus;
 use essencoder_tools::install::InstallReport;
 use essencoder_tools::update::UpdatePlan;
 
+pub(crate) use autofit_pass::{run as run_autofit_pass, AutofitReq};
 use av1_tab::Av1State;
 use encode_tab::EncodeDoneReport;
 pub(crate) use encode_tab::EncodeRun;
@@ -37,6 +39,7 @@ use essencoder_core::probe::VideoInfo;
 use essencoder_core::progress::EncodeProgress;
 use profiles_tab::ProfilesState;
 use queue_tab::QueueState;
+pub(crate) use vs_probe::{lsmas_index_file, probe_ffprobe, vapoursynth_paths};
 
 /// Messages from background workers (network + installs + encoding).
 pub enum WorkerEvent {
@@ -71,6 +74,14 @@ pub enum WorkerEvent {
     ToolProbeResult(usize, ToolStatus),
     /// The background `tools/` scan finished (every row has its answer).
     ToolsScanDone,
+    /// Auto FFT3D fitting step (Denoise page): `done`/`total` + what runs.
+    AutofitProgress {
+        done: usize,
+        total: usize,
+        label: String,
+    },
+    /// The auto fitting ended (Ok = a decision, Err = why not).
+    AutofitDone(Result<autofit_pass::AutofitReport, String>),
 }
 
 /// Left-sidebar pages, in pipeline order: tools first, then the source,
@@ -466,6 +477,10 @@ impl EssenCoderApp {
                 WorkerEvent::Probe(result) => self.handle_probe(result),
                 WorkerEvent::CropDetect(result) => self.handle_crop_detect(result),
                 WorkerEvent::CropPreview(result) => self.handle_crop_preview(result),
+                WorkerEvent::AutofitProgress { done, total, label } => {
+                    self.handle_autofit_progress(done, total, label);
+                }
+                WorkerEvent::AutofitDone(result) => self.handle_autofit_done(result),
                 WorkerEvent::EncodeLine(line) => self.encode.push_line(line),
                 WorkerEvent::CommandLine(args) => {
                     self.encode.command_line = Some(args.join(" "));
@@ -966,6 +981,21 @@ mod tests {
                 delay_ms: 250,
             }],
         };
+        // Denoise page Auto section with a finished probe (from the cache):
+        // the verdict line, the measured-frames note and the Apply button.
+        app.encode.autofit.report = Some(autofit_pass::AutofitReport {
+            decision: essencoder_core::autofit::AutoFitDecision {
+                denoise: true,
+                sigma: 3.0,
+                shrink_pct: 12.8,
+                qual_y2: Some(90.1),
+                qual_y3: Some(82.0),
+                reason: "grainy film (-12.8% complexity): denoise the luma only, sigma 3.0"
+                    .to_string(),
+            },
+            cached: true,
+            frames: vec![120, 480, 960, 1440, 1920],
+        });
         let ctx = egui::Context::default();
         for section in Section::ALL {
             app.section = section;
@@ -977,6 +1007,29 @@ mod tests {
             // purpose (epaint asserts they were handled otherwise).
             out.textures_delta.clear();
         }
+        // The Auto section's other two states: running (spinner + bar +
+        // Cancel) and a failed analysis.
+        app.encode.autofit.report = None;
+        app.encode.autofit.running = true;
+        app.encode.autofit.total = 36;
+        app.encode.autofit.done = 12;
+        app.encode.autofit.label = "test frame 960 - candidate y2".to_string();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let ctx = ui.ctx().clone();
+            egui::CentralPanel::default().show(ui, |ui| {
+                app.page(ui, &ctx, Section::Denoise);
+            });
+        });
+        out.textures_delta.clear();
+        app.encode.autofit.running = false;
+        app.encode.autofit.error = Some("ffmpeg not installed - use the Tools page".to_string());
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let ctx = ui.ctx().clone();
+            egui::CentralPanel::default().show(ui, |ui| {
+                app.page(ui, &ctx, Section::Denoise);
+            });
+        });
+        out.textures_delta.clear();
     }
 
     /// The queue's scheduled-start row must draw both ways: the picker

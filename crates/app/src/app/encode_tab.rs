@@ -123,6 +123,9 @@ pub struct EncodeState {
     /// Crop detection / preview state: owned by the Crop page
     /// (see `crop_tab::CropState`), nothing else reads it.
     pub crop: super::crop_tab::CropState,
+    /// Auto FFT3D fitting (the Denoise page analysis): owned by
+    /// `autofit_pass`, nothing else reads it.
+    pub autofit: super::autofit_pass::AutofitState,
 }
 
 impl EncodeState {

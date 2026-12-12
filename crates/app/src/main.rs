@@ -60,6 +60,29 @@ fn main() -> eframe::Result {
         std::process::exit(headless::run(Path::new(path), cancel_after));
     }
 
+    // `--autofit <source> [--autofit-crop l,t,r,b]`: run the auto FFT3D
+    // fitting probe with no window (the test-autofit.ps1 script).
+    if let Some(pos) = args.iter().position(|arg| arg == "--autofit") {
+        let Some(path) = args.get(pos + 1) else {
+            eprintln!("usage: EssenCoder --autofit <source> [--autofit-crop l,t,r,b]");
+            std::process::exit(2);
+        };
+        let crop = args
+            .iter()
+            .position(|arg| arg == "--autofit-crop")
+            .and_then(|p| args.get(p + 1))
+            .map(|v| {
+                let n: Vec<u32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                if n.len() == 4 {
+                    (n[0], n[1], n[2], n[3])
+                } else {
+                    eprintln!("error: --autofit-crop wants four numbers: l,t,r,b");
+                    std::process::exit(2);
+                }
+            });
+        std::process::exit(headless::run_autofit(Path::new(path), crop));
+    }
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1100.0, 760.0])

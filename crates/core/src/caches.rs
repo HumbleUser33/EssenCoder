@@ -3,7 +3,8 @@
 //! Every cache lives in its own folder under `data/` (portable, next to the
 //! exe) and is owned by its own module: [`crate::hdrcache`] (Dolby Vision /
 //! HDR10+ extractions), [`crate::graincache`] (film-grain tables),
-//! [`crate::boostcache`] (Auto-Boost analyses) and the LSMAS source indexes
+//! [`crate::boostcache`] (Auto-Boost analyses), [`crate::autofitcache`]
+//! (auto FFT3D fittings) and the LSMAS source indexes
 //! ([`crate::filters`]). Those modules write and read entries; this one
 //! only answers the two questions the Tools page asks about the whole set:
 //! how much is there, and is it time to tell the user.
@@ -26,6 +27,8 @@ pub enum CacheKind {
     Grain,
     /// `data/boostcache`: Auto-Boost analyses (scene scores + scene list).
     Boost,
+    /// `data/autofitcache`: auto FFT3D fitting probes (the 5-frame bench).
+    AutoFit,
     /// `data/lsmasindex`: the LSMAS (VapourSynth) source indexes.
     Index,
 }
@@ -36,6 +39,7 @@ impl CacheKind {
         CacheKind::Metadata,
         CacheKind::Grain,
         CacheKind::Boost,
+        CacheKind::AutoFit,
         CacheKind::Index,
     ];
 
@@ -45,6 +49,7 @@ impl CacheKind {
             CacheKind::Metadata => "hdrcache",
             CacheKind::Grain => "graincache",
             CacheKind::Boost => "boostcache",
+            CacheKind::AutoFit => "autofitcache",
             CacheKind::Index => "lsmasindex",
         }
     }
@@ -60,6 +65,7 @@ impl CacheKind {
             CacheKind::Metadata => "Metadata cache",
             CacheKind::Grain => "Grain analysis cache",
             CacheKind::Boost => "Auto-Boost analysis cache",
+            CacheKind::AutoFit => "Auto denoise probe cache",
             CacheKind::Index => "Source index cache",
         }
     }
@@ -76,6 +82,10 @@ impl CacheKind {
             CacheKind::Boost => {
                 "Auto-Boost analyses (per-scene scores + scene list), kept so a new CRF or \
                  profile skips the fast pass and the scoring"
+            }
+            CacheKind::AutoFit => {
+                "auto FFT3D fittings (brightness probe over a few frames), kept so re-encodes \
+                 of the same film answer the Auto denoise button instantly"
             }
             CacheKind::Index => {
                 "VapourSynth source indexes (.lwi) kept out of the video folders and reused \
@@ -98,6 +108,10 @@ impl CacheKind {
             CacheKind::Boost => {
                 "delete every cached Auto-Boost analysis (the next encode of that \
                  source redoes the fast pass and the scoring)"
+            }
+            CacheKind::AutoFit => {
+                "delete every cached auto-denoise probe (the next Auto analysis of that \
+                 source re-runs the brightness probe and the test frames)"
             }
             CacheKind::Index => {
                 "delete every cached source index (the next encode of a source rebuilds \

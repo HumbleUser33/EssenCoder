@@ -323,6 +323,11 @@ impl EssenCoderApp {
                                 essencoder_core::boostcache::clear(&dir)
                                     .map(|n| format!("{n} analysis(es) removed"))
                             }
+                            // Auto FFT3D fittings (the Denoise page probe).
+                            essencoder_core::caches::CacheKind::AutoFit => {
+                                essencoder_core::autofitcache::clear(&dir)
+                                    .map(|n| format!("{n} probe(s) removed"))
+                            }
                             essencoder_core::caches::CacheKind::Index => {
                                 essencoder_core::filters::clear_index_cache(&dir)
                                     .map(|n| format!("{n} index(es) removed"))

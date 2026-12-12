@@ -5,8 +5,12 @@
 //! mux, temp cleanup) and prints the encode log to stdout. No window is
 //! opened. Exit code: 0 success, 1 encode failed, 2 setup error,
 //! 3 cancelled. Built for scripted end-to-end tests and unattended batches.
+//!
+//! Also hosts `--autofit <source>`: runs the auto FFT3D fitting probe
+//! (`app::autofit_pass`) synchronously and prints the verdict, for the
+//! `test-autofit.ps1` end-to-end script.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 pub(crate) fn run(jobs_path: &Path, cancel_after: Option<u64>) -> i32 {
@@ -128,6 +132,107 @@ pub(crate) fn run(jobs_path: &Path, cancel_after: Option<u64>) -> i32 {
                 eprintln!("error: the encode worker stopped without a report");
                 return 1;
             }
+        }
+    }
+}
+
+/// `--autofit <source> [--autofit-crop l,t,r,b]`: run the auto FFT3D
+/// fitting probe on a source with no window and print the verdict
+/// (`AUTOFIT ...` lines). Exit code: 0 verdict reached, 1 probe failed,
+/// 2 setup error. The e2e script parses the machine line:
+/// `AUTOFIT denoise=<0|1> sigma=<n> shrink=<n> ...`.
+pub(crate) fn run_autofit(source: &Path, crop: Option<(u32, u32, u32, u32)>) -> i32 {
+    let manifest =
+        match essencoder_core::ToolManifest::load(&essencoder_tools::paths::manifest_path()) {
+            Ok(manifest) => manifest,
+            Err(err) => {
+                eprintln!("error: loading the tool manifest: {err}");
+                return 2;
+            }
+        };
+    let tools_dir = essencoder_tools::paths::tools_dir();
+    let bin = |id: &str, sub: &str| essencoder_tools::binary_path(&manifest, &tools_dir, id, sub);
+    let (Some(ffprobe), Some(ffmpeg)) = (
+        bin("ffmpeg", "bin/ffprobe.exe"),
+        bin("ffmpeg", "bin/ffmpeg.exe"),
+    ) else {
+        eprintln!("error: ffmpeg is not installed (Tools page)");
+        return 2;
+    };
+    let Some((vspipe, vs_root)) = crate::app::vapoursynth_paths() else {
+        eprintln!("error: VapourSynth is not installed (scripts\\install-vapoursynth.ps1)");
+        return 2;
+    };
+    let Some(fft3d_dll) = bin("fft3dneocl", "") else {
+        eprintln!("error: FFT3dNeoCL is not installed (Tools page)");
+        return 2;
+    };
+    // VShip is optional: without it the detail probe is skipped.
+    let vship_dll = bin("vship", "").unwrap_or_else(|| PathBuf::from("libvship-missing.dll"));
+    let info = match crate::app::probe_ffprobe(&ffprobe, source) {
+        Ok(info) => info,
+        Err(err) => {
+            eprintln!("error: probing {}: {err}", source.display());
+            return 1;
+        }
+    };
+    let req = crate::app::AutofitReq {
+        ffmpeg,
+        vspipe,
+        vs_root,
+        fft3d_dll,
+        vship_dll,
+        source: source.to_path_buf(),
+        index: crate::app::lsmas_index_file(source),
+        crop,
+        width: info.width,
+        height: info.height,
+        fps: info.fps,
+        duration_secs: info.duration_secs,
+        hdr: info.hdr.hdr10 || info.hdr.hlg,
+        cache_dir: essencoder_core::caches::CacheKind::AutoFit
+            .dir(&essencoder_tools::paths::data_dir()),
+        cancel: Arc::new(essencoder_runner::Cancel::new()),
+        pids: Arc::new(Mutex::new(Vec::new())),
+    };
+    println!(
+        "autofit probe: {} ({}x{}, {:.1} fps, {:.0} s, crop {crop:?})",
+        source.display(),
+        info.width,
+        info.height,
+        info.fps,
+        info.duration_secs
+    );
+    let send = |ev| {
+        if let crate::app::WorkerEvent::AutofitProgress { done, total, label } = ev {
+            println!("[autofit {done}/{total}] {label}");
+        }
+    };
+    match crate::app::run_autofit_pass(&req, &send) {
+        Ok(report) => {
+            let d = &report.decision;
+            let q = |v: Option<f64>| v.map_or_else(|| "n/a".to_string(), |v| format!("{v:.1}"));
+            println!(
+                "AUTOFIT denoise={} sigma={} shrink={} qual_y2={} qual_y3={} cached={} frames={}",
+                d.denoise as u8,
+                d.sigma,
+                d.shrink_pct,
+                q(d.qual_y2),
+                q(d.qual_y3),
+                report.cached as u8,
+                report
+                    .frames
+                    .iter()
+                    .map(|f| f.to_string())
+                    .collect::<Vec<_>>()
+                    .join("+")
+            );
+            println!("AUTOFIT reason: {}", d.reason);
+            0
+        }
+        Err(why) => {
+            eprintln!("AUTOFIT failed: {why}");
+            1
         }
     }
 }

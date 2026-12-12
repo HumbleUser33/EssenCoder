@@ -37,11 +37,111 @@ pub(super) fn vs_status(ui: &mut egui::Ui) {
 
 impl EssenCoderApp {
     pub(super) fn denoise_tab(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        // Deferred actions (no borrow conflicts with the frame closures).
+        let mut want_analyze = false;
+        let mut want_cancel = false;
+        let mut want_apply = false;
+
         egui::ScrollArea::vertical()
             .id_salt("denoise_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 vs_status(ui);
+                ui.separator();
+
+                // ---- Auto FFT3D fitting (the bench-validated probe) -----
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.strong("Auto FFT3D (analyse the film)");
+                        ui.weak("- picks the settings from a few test frames, no encode needed");
+                    });
+                    let st = &self.encode.autofit;
+                    let ready = self.encode.info.is_some();
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(!st.running && ready, egui::Button::new("Analyze film"))
+                            .on_hover_text(
+                                "samples the film's brightness, runs FFT3D variants on 5 frames\n\
+                                 and decides (grain meter + detail scores, bench-calibrated)\n\
+                                 takes about 2 minutes, cached per film and crop",
+                            )
+                            .clicked()
+                        {
+                            want_analyze = true;
+                        }
+                        if st.running {
+                            if ui.button("Cancel").clicked() {
+                                want_cancel = true;
+                            }
+                            ui.spinner();
+                            let frac = st.fraction();
+                            ui.add(
+                                egui::ProgressBar::new(frac)
+                                    .desired_width(180.0)
+                                    .text(&st.label),
+                            );
+                        }
+                    });
+                    if !ready {
+                        ui.weak("open a video first (the probe reads its frames)");
+                    }
+                    if let Some(err) = &st.error {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(235, 120, 100),
+                            format!("analysis failed: {err}"),
+                        );
+                    }
+                    if let Some(rep) = &st.report {
+                        let d = &rep.decision;
+                        let color = if d.denoise {
+                            egui::Color32::from_rgb(255, 190, 90)
+                        } else {
+                            egui::Color32::from_rgb(120, 200, 120)
+                        };
+                        ui.colored_label(color, &d.reason);
+                        let cached = if rep.cached {
+                            " - from the analysis cache"
+                        } else {
+                            ""
+                        };
+                        let quals = match (d.qual_y2, d.qual_y3) {
+                            (Some(a), Some(b)) => {
+                                format!(", detail kept {a:.0}/100 and {b:.0}/100")
+                            }
+                            (Some(a), None) | (None, Some(a)) => {
+                                format!(", detail kept {a:.0}/100")
+                            }
+                            (None, None) => String::new(),
+                        };
+                        ui.weak(format!(
+                            "measured on frames {}{cached}{quals}",
+                            rep.frames
+                                .iter()
+                                .map(|f| f.to_string())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ));
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(
+                                    !self.encode.autofit.running,
+                                    egui::Button::new("Apply to settings"),
+                                )
+                                .on_hover_text(
+                                    "writes the choice below: luma-only FFT3D with bt 5\n\
+                                     (or switches the denoiser off for a clean film)",
+                                )
+                                .clicked()
+                            {
+                                want_apply = true;
+                            }
+                            ui.weak(
+                                "(the settings stay manual afterwards - the analysis is one-shot)",
+                            );
+                        });
+                    }
+                });
                 ui.separator();
 
                 let f = &mut self.encode.settings.filters;
@@ -305,5 +405,22 @@ impl EssenCoderApp {
                     });
                 }
             });
+
+        if want_analyze {
+            self.start_autofit(&ctx);
+        }
+        if want_cancel {
+            self.cancel_autofit();
+        }
+        if want_apply {
+            // The apply is a copy of the stored decision (the frame closures
+            // above must not hold the settings borrow across a call).
+            if let Some(rep) = self.encode.autofit.report.clone() {
+                essencoder_core::autofit::apply_decision(
+                    &rep.decision,
+                    &mut self.encode.settings.filters.denoise,
+                );
+            }
+        }
     }
 }
