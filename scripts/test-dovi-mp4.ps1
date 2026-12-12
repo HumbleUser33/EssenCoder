@@ -1,21 +1,29 @@
-# EssenCoder - e2e test: Dolby Vision extraction from an MP4 (P5 -> 8.1).
+# EssenCoder - e2e test: Dolby Vision Profile 5 from an MP4 - honest skip.
 #
-# The Avengers failure: a Dolby Vision Profile 5 purchase in MP4. dovi_tool
-# only reads Matroska and raw HEVC ("Invalid input file type"), the
-# container declares no HDR at all, and the P5 base layer's pixel values
-# are unusable without the RPU mapping - a naive encode comes out violet.
-# The pipeline must: copy the HEVC stream to Annex-B with ffmpeg, extract
-# the RPU, convert it to profile 8.1 (dovi_tool editor, mode 3), stamp
-# BT.2020 + PQ color flags on the output, and cache the result.
+# History: a P5 purchase in MP4 encoded violet; the first fix converted the
+# RPU metadata to 8.1 and stamped PQ - which only relabelled pixels that
+# live in Dolby Vision's own color space (measured 2026-12-12: source and
+# output frames identical modulo encode loss, PSNR Y ~29.5 dB - metadata
+# conversion never touches pixels). The app now (AGENTS.md item 30):
+#   - reads the profile (with the ffmpeg Annex-B detour when dovi_tool
+#     cannot open the container),
+#   - drops the DV layer with a clear warning when it is Profile 5,
+#   - does NOT stamp BT.2020/PQ onto the output (no wrong HDR label),
+#   - still caches the raw RPU and reuses it on the warm run (no repeat
+#     of the heavy steps), and encodes everything else untouched.
+# A source whose container declares profile 5 straight away is skipped
+# even earlier (dynamic_hdr_plan gate, no tool call) - not testable with
+# this cut (the dvcC box does not survive a stream copy, so detection
+# goes through the frame-RPU path here).
 #
 # Checks (needs the movie, like the other DV sections - it skips itself):
 #   1. a 60 s cut is probed as hevc in the mov family;
-#   2. cold job: Annex-B detour line, dovi_tool extract, profile-5
-#      detection, conversion + verification, color stamp line, FINAL ok;
-#   3. the encoder got the converted RPU (dovi-p81-<hash>.rpu in its line);
-#   4. ffprobe of the MKV: smpte2084 + bt2020 + audio tracks copied;
-#   5. no Annex-B / dvtemp leftovers anywhere;
-#   6. warm job: "reusing the cached profile-8.1" line, zero tool calls.
+#   2. cold job: Annex-B detour line, dovi_tool extract, the P5 drop
+#      warning, FINAL ok, and NO conversion / stamp / --dolby-vision-rpu;
+#   3. ffprobe of the MKV: AV1, no HDR label stamped, audio copied;
+#   4. no Annex-B / dvtemp leftovers, no dovi-p81 cache entry;
+#   5. warm job: cached raw RPU reused, no re-extraction, same warning,
+#      sizes match +-15 %.
 #
 # Usage: powershell -ExecutionPolicy Bypass -File scripts\test-dovi-mp4.ps1
 #               [-Movie <path.mp4>]   keep work files with -Keep
@@ -44,7 +52,7 @@ if (-not (Test-Path $Movie)) {
     "SKIP : no large DV MP4 found (pass -Movie <path>) - nothing to test"
     exit 0
 }
-"dovi_tool MP4 e2e on: $Movie"
+"dovi_tool MP4 P5 e2e on: $Movie"
 
 Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Path $work | Out-Null
@@ -63,9 +71,8 @@ Check ($probe -match 'codec_name=hevc') 'sample video is HEVC' $probe
 Check ($probe -match 'format_name=mov,') 'sample container is the mov family' $probe
 
 # The metadata cache must start without this sample's entries (the run
-# measures the fresh path; like the other sections, only its own files).
+# measures the fresh path; like the other sections, only this folder).
 if (Test-Path $cacheDir) {
-    $key = 'sample.mp4'  # entries are keyed by full path; clear this folder fully:
     Remove-Item (Join-Path $cacheDir 'dovi-*.rpu'), (Join-Path $cacheDir 'dovi-*.json') -Force -ErrorAction SilentlyContinue
 }
 
@@ -106,42 +113,43 @@ function Run-Headless([string]$jobFile, [string]$tag) {
     @{ txt = $txt; log = $encLog; exit = $LASTEXITCODE }
 }
 
-# --- cold run: the whole new pipeline ---------------------------------
+# --- cold run: profile 5 detected -> honest drop -------------------------
 "`n-- cold run (60 s 4K DV P5 sample at CRF 45 - a few minutes)"
 $cold = Run-Headless (New-Job 'cold' 'out-cold.mkv') 'cold'
 Check ($cold.txt -match 'FINAL ok=true') 'cold encode finished OK' (([regex]::Match($cold.txt, 'FINAL reason: (.*)')).Groups[1].Value)
 Check ($cold.log -match 'copying the video stream to an Annex-B bitstream') 'Annex-B detour ran for the MP4 source' 'no detour line'
 Check ($cold.log -match 'extracting the DV layer: dovi_tool extract-') 'dovi_tool extracted the RPU' 'no extract line'
-Check ($cold.log -match 'Dolby Vision profile 5 detected: converting the RPU to profile 8\.1') 'profile 5 detected and conversion started' 'no detection line'
-Check ($cold.log -match 'RPU converted to profile 8\.1 and verified') 'converted RPU verified' 'no verify line'
-Check ($cold.log -match 'stamped BT\.2020 primaries \+ PQ transfer') 'the color-stamp line was logged' 'no stamp line'
-Check ($cold.log -match '--dolby-vision-rpu (\S*dovi-p81-\S+\.rpu)') 'the encoder got the converted (p81) RPU' 'no --dolby-vision-rpu to a dovi-p81 file'
+Check ($cold.log -match 'Dolby Vision profile 5 in the extracted RPU: encoding WITHOUT the DV layer') `
+    'the P5 drop warning was logged' 'no drop warning'
+Check ($cold.log -notmatch 'converting the RPU to profile 8\.1') 'no RPU conversion (disabled pending pixel remap)' 'conversion line present'
+Check ($cold.log -notmatch 'stamped BT\.2020') 'no PQ stamp line' 'stamp line present'
+Check ($cold.log -notmatch '--dolby-vision-rpu') 'the encoder got NO DV layer' '--dolby-vision-rpu present'
 
-# --- the MKV must be a proper HDR10-flagged file ------------------------
+# --- the MKV carries no false HDR label ----------------------------------
 $mkv = Join-Path $work 'out-cold.mkv'
-$vp = & $ffp -v error -select_streams v:0 -show_entries stream=codec_name,color_primaries,color_transfer,color_space -of default=nw=1 $mkv 2>&1 | Out-String
+$vp = & $ffp -v error -select_streams v:0 -show_entries stream=codec_name,color_primaries,color_transfer -of default=nw=1 $mkv 2>&1 | Out-String
 Check ($vp -match 'codec_name=av1') 'output video is AV1' $vp
-Check ($vp -match 'color_primaries=bt2020') 'output primaries stamped bt2020' $vp
-Check ($vp -match 'color_transfer=smpte2084') 'output transfer stamped PQ (smpte2084)' $vp
+Check ($vp -notmatch 'color_primaries=bt2020' -and $vp -notmatch 'color_transfer=smpte2084') `
+    'output is NOT labeled HDR (no wrong PQ stamp)' $vp
 $ac = & $ffp -v error -select_streams a -show_entries stream=index -of csv=p=0 $mkv 2>&1 | Out-String
 Check ($ac.Trim().Length -gt 0) 'audio tracks were copied into the MKV' 'no audio'
 
-# --- no temp litter -----------------------------------------------------
+# --- no temp litter, no converted-cache entry -----------------------------
 $left = @(Get-ChildItem $work -Filter '*dvannexb*'; Get-ChildItem $work -Filter '*dvtemp*'; Get-ChildItem $work -Filter '*.hevc')
 Check ($left.Count -eq 0) 'no Annex-B / dvtemp leftovers' ($left.Name -join ', ')
-$coldP81 = @(Get-ChildItem $cacheDir -Filter 'dovi-p81-*.rpu' -ErrorAction SilentlyContinue)
-$coldRaw = @(Get-ChildItem $cacheDir -Filter 'dovi-*.rpu' -ErrorAction SilentlyContinue |
-    Where-Object { $_.Name -notlike 'dovi-p81-*' })
-Check ($coldP81.Count -eq 1) 'converted RPU cached under its own kind' "found $($coldP81.Count)"
-Check ($coldRaw.Count -ge 1) 'raw RPU also cached' "found $($coldRaw.Count)"
+Check (@(Get-ChildItem $cacheDir -Filter 'dovi-p81-*' -ErrorAction SilentlyContinue).Count -eq 0) `
+    'no profile-8.1 cache entry written' 'p81 entry present'
 
-# --- warm run: cached converted RPU, zero extraction tool calls ---------
-"`n-- warm run (must reuse the cache end to end)"
+# --- warm run: the cached raw RPU still shortens the path -----------------
+"`n-- warm run (cached raw RPU, no detour, same warning, still no layer)"
 $warm = Run-Headless (New-Job 'warm' 'out-warm.mkv') 'warm'
 Check ($warm.txt -match 'FINAL ok=true') 'warm encode finished OK' (([regex]::Match($warm.txt, 'FINAL reason: (.*)')).Groups[1].Value)
-Check ($warm.log -match 'reusing the cached profile-8\.1 Dolby Vision RPU') 'warm run reused the cached converted RPU' 'no reuse line'
+Check ($warm.log -match 'reusing the cached dovi_tool extraction') 'warm run reused the cached raw RPU' 'no reuse line'
 Check ($warm.log -notmatch 'dovi_tool extract-') 'warm run never extracted again' 'extract line present'
 Check ($warm.log -notmatch 'Annex-B bitstream first') 'warm run never re-ran the detour' 'detour line present'
+Check ($warm.log -match 'Dolby Vision profile 5 in the extracted RPU: encoding WITHOUT the DV layer') `
+    'the P5 warning repeats on the warm run' 'no drop warning'
+Check ($warm.log -notmatch '--dolby-vision-rpu') 'warm run also encodes without the DV layer' '--dolby-vision-rpu present'
 
 $szC = (Get-Item $mkv).Length
 $szW = (Get-Item (Join-Path $work 'out-warm.mkv')).Length

@@ -503,8 +503,11 @@ pub fn dynamic_hdr_plan(hdr: &crate::probe::HdrInfo, test_encode: bool) -> Dynam
     // are the common case and their files play back as DV. A DOVI
     // configuration record is not always present (mkvmerge remuxes), so
     // raw RPU side data seen in the frames counts too.
+    // Profile 5 is the one exception (`HdrInfo::dovi_p5`): its pixels are
+    // not HDR, embedding the RPU and stamping PQ only makes players guess
+    // wrong - the pages warn and the layer is skipped (AGENTS.md item 30).
     DynamicHdrPlan {
-        extract_rpu: hdr.dovi_profile.is_some() || hdr.dovi_rpu_present,
+        extract_rpu: !hdr.dovi_p5() && (hdr.dovi_profile.is_some() || hdr.dovi_rpu_present),
         extract_hdr10plus: hdr.hdr10_plus,
     }
 }
@@ -623,16 +626,19 @@ pub fn parse_dovi_profile_info(text: &str) -> Option<u8> {
 /// `dovi_tool editor` config converting a profile 5 RPU to 8.1: mode 3
 /// ("Converts profile 5 to 8.1", dovi_tool README - it derives the L8
 /// trims from the L2 mapping and drops the P5-only curves).
+///
+/// NOT wired into the pipeline (AGENTS.md item 30): converting metadata
+/// leaves the P5 pixels untouched, so stamping PQ on them shows wrong
+/// colors - the app skips the P5 layer instead. Kept for the day a pixel
+/// remap (libdovi) joins `tools/`, where this becomes half the job.
 pub fn dovi_p5_to_p81_edit_json() -> String {
     "{\n    \"mode\": 3\n}".to_string()
 }
 
-/// The color flags a profile 5 → 8.1 conversion forces on the output: the
-/// converted stream is by definition BT.2020 primaries, PQ transfer,
-/// bt2020nc matrix. A DV P5 container usually declares no color at all,
-/// so without these the encode would look like SDR to every player. The
-/// range is kept as the source reports it (DV P5 bases ship full range,
-/// and the pixels are never rescaled by the pipeline).
+/// The color flags a profile 5 → 8.1 conversion would force on the
+/// output (BT.2020 primaries, PQ transfer, bt2020nc matrix, source's
+/// range). Only correct together with pixel-remapped P5 input - see
+/// [`dovi_p5_to_p81_edit_json`] for why the pipeline does not use it yet.
 pub fn dovi_p81_color_meta(range: Option<u8>) -> ColorMeta {
     ColorMeta {
         primaries: Some(9),
@@ -2121,6 +2127,27 @@ mod tests {
         );
         assert!(dynamic_hdr_plan(&rpu_only, false).extract_rpu);
         assert!(dynamic_hdr_plan(&HdrInfo::default(), false).is_none());
+        // Profile 5: no extraction at all (the pages warn instead - the
+        // pixels would stay unconverted under a PQ stamp, item 30).
+        let dv5 = HdrInfo {
+            dovi_profile: Some(5),
+            ..Default::default()
+        };
+        assert!(dynamic_hdr_plan(&dv5, false).is_none());
+        // ... but its HDR10+ layer, if the file also carries one, still
+        // extracts (it describes real HDR pixels the encoder can embed).
+        let dv5_plus = HdrInfo {
+            dovi_profile: Some(5),
+            hdr10_plus: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            dynamic_hdr_plan(&dv5_plus, false),
+            DynamicHdrPlan {
+                extract_rpu: false,
+                extract_hdr10plus: true
+            }
+        );
     }
 
     #[test]

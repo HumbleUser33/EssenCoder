@@ -215,6 +215,15 @@ impl EssenCoderApp {
                 ui.weak("none");
             }
         });
+        if self.encode.info.as_ref().is_some_and(|i| i.hdr.dovi_p5()) {
+            // Reminder right above the buttons (the full wording is on the
+            // Video page): a P5 encode comes out with wrong colors.
+            ui.colored_label(
+                egui::Color32::from_rgb(235, 130, 90),
+                "Dolby Vision Profile 5 source: colors cannot be reproduced in AV1 yet \
+                 (DV layer dropped) - see the Video page note.",
+            );
+        }
         ui.separator();
 
         // ---- how the rest of the window is shared -----------------------------
@@ -796,7 +805,7 @@ impl EssenCoderApp {
 }
 
 impl EssenCoderApp {
-    fn cancel_encode(&mut self) {
+    pub(super) fn cancel_encode(&mut self) {
         if !self.encode.running {
             return;
         }
@@ -856,6 +865,9 @@ impl EssenCoderApp {
             warning,
         } = report;
         self.encode.running = false;
+        // The dialog (if open) said "an encode is running" - not true
+        // anymore: the next X closes straight away.
+        self.confirm_close = false;
         self.encode.grain_progress = None;
         self.encode.last_log = Some(log_path);
         self.encode.done_msg = Some(if cancelled {

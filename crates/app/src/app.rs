@@ -143,6 +143,9 @@ pub struct EssenCoderApp {
     /// `SetThreadExecutionState` is currently held (a scheduled queue
     /// start is waiting or an encode runs); flipped only on transitions.
     keep_awake: bool,
+    /// The X was clicked while an encode ran: the confirmation dialog is
+    /// open and the window close has been cancelled (see `close_guard`).
+    confirm_close: bool,
     log: Vec<String>,
     section: Section,
     encode: EncodeState,
@@ -210,6 +213,7 @@ impl Default for EssenCoderApp {
             // "one scan at a time" guard skip the very first scan.
             scan_busy: false,
             keep_awake: false,
+            confirm_close: false,
             log: Vec::new(),
             section: Section::Tools,
             encode,
@@ -515,6 +519,7 @@ impl eframe::App for EssenCoderApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events(ctx);
         self.queue_tick(ctx);
+        self.close_guard(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -530,6 +535,68 @@ impl eframe::App for EssenCoderApp {
                 }
             });
         egui::CentralPanel::default().show(ui, |ui| self.page(ui, &ctx, self.section));
+        if self.confirm_close {
+            self.close_confirm_ui(&ctx);
+        }
+    }
+}
+
+impl EssenCoderApp {
+    /// The red X must never silently kill a running encode: the close is
+    /// cancelled and the confirmation dialog opens instead (the egui
+    /// `confirm_exit` example's pattern - `close_requested` +
+    /// `ViewportCommand::CancelClose`). An idle app closes straight away.
+    /// Separate from `logic` so a test can drive it without a `Frame`.
+    fn close_guard(&mut self, ctx: &egui::Context) {
+        if !ctx.input(|i| i.viewport().close_requested()) {
+            return;
+        }
+        if self.encode.running || self.queue.running_id.is_some() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.confirm_close = true;
+            ctx.request_repaint();
+        }
+    }
+
+    /// The dialog `close_guard` asks for: stay (default) or kill the
+    /// encode and quit. Kept apart from `ui` so the headless render tests
+    /// can draw it without a `Frame`.
+    fn close_confirm_ui(&mut self, ctx: &egui::Context) {
+        let mut quit = false;
+        egui::Window::new("Encode in progress")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label("An encode is running.\nQuitting now kills it and the result is lost.");
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(egui::Button::new(egui::RichText::new("Stay").strong()))
+                        .clicked()
+                    {
+                        self.confirm_close = false;
+                    }
+                    if ui
+                        .add(egui::Button::new(
+                            egui::RichText::new("Quit anyway")
+                                .color(egui::Color32::from_rgb(235, 120, 100)),
+                        ))
+                        .clicked()
+                    {
+                        quit = true;
+                    }
+                });
+            });
+        if quit {
+            self.confirm_close = false;
+            // The same paths the Cancel buttons use: the encode and the
+            // queue children all die with their pids before we exit, so
+            // no orphan encoder keeps running after the window is gone.
+            self.cancel_encode();
+            self.cancel_queue();
+            self.push_log("quit with an encode running - children stopped");
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
     }
 }
 
@@ -939,5 +1006,77 @@ mod tests {
             });
             out.textures_delta.clear();
         }
+    }
+
+    /// X during an encode must cancel the close (the real window stays) and
+    /// open the confirmation dialog. `run_logic` feeds the OS close event,
+    /// exactly like eframe's `logic` pass does.
+    #[test]
+    fn close_x_while_encoding_cancels_and_opens_the_dialog() {
+        for (running, queue_job, name) in
+            [(true, false, "Encode-tab run"), (false, true, "queue job")]
+        {
+            let mut app = EssenCoderApp::default();
+            app.encode.running = running;
+            if queue_job {
+                app.queue.running_id = Some(7);
+            }
+            let ctx = egui::Context::default();
+            let mut input = egui::RawInput::default();
+            input
+                .viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .events
+                .push(egui::ViewportEvent::Close);
+            let out = ctx.run_logic(&input, |ctx| app.close_guard(ctx));
+            let cancelled = out
+                .viewport_commands
+                .get(&egui::ViewportId::ROOT)
+                .is_some_and(|cmds| cmds.contains(&egui::ViewportCommand::CancelClose));
+            assert!(cancelled, "{name}: the close must be cancelled");
+            assert!(app.confirm_close, "{name}: the dialog must open");
+        }
+    }
+
+    /// With nothing running, X closes straight away: no CancelClose, no
+    /// dialog - the guard only ever fires for real work.
+    #[test]
+    fn close_x_when_idle_is_not_cancelled() {
+        let mut app = EssenCoderApp::default();
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput::default();
+        input
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .events
+            .push(egui::ViewportEvent::Close);
+        let out = ctx.run_logic(&input, |ctx| app.close_guard(ctx));
+        let cancelled = out
+            .viewport_commands
+            .get(&egui::ViewportId::ROOT)
+            .is_some_and(|cmds| cmds.contains(&egui::ViewportCommand::CancelClose));
+        assert!(!cancelled, "an idle app must close");
+        assert!(!app.confirm_close);
+    }
+
+    /// The dialog draws over the Encode page without panicking, and just
+    /// sitting there (no click) leaves it open.
+    #[test]
+    fn close_confirm_dialog_renders() {
+        let mut app = EssenCoderApp::default();
+        app.encode.running = true;
+        app.confirm_close = true;
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let ctx = ui.ctx().clone();
+            egui::CentralPanel::default().show(ui, |ui| {
+                app.page(ui, &ctx, Section::Encode);
+            });
+            app.close_confirm_ui(&ctx);
+        });
+        out.textures_delta.clear();
+        assert!(app.confirm_close, "no click: the dialog stays open");
     }
 }

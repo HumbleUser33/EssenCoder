@@ -276,10 +276,7 @@ pub(crate) fn spawn_worker(
 
         // The y4m pipe carries no color metadata: pass what the probe
         // found as explicit encoder flags (direct input needs none).
-        // Logged later (after the dynamic-HDR block below): a profile 5 →
-        // 8.1 conversion overrides these, and the log must show what the
-        // encoder actually receives.
-        let mut color = if pipeline.is_some() {
+        let color = if pipeline.is_some() {
             video.as_ref().map(essencoder_core::encode::color_meta)
         } else {
             None
@@ -319,6 +316,16 @@ pub(crate) fn spawn_worker(
         let mut dyn_temps: Vec<PathBuf> = Vec::new();
         let hdr_info = video.as_ref().map(|v| v.hdr.clone()).unwrap_or_default();
         let plan = essencoder_core::encode::dynamic_hdr_plan(&hdr_info, sample.is_some());
+        if hdr_info.dovi_p5() {
+            // Loud and on the record (the Video/Encode pages also say it):
+            // the AV1 output will not carry Dolby Vision colors - the
+            // pixel conversion does not exist yet (item 30).
+            let msg = "Dolby Vision profile 5 detected: the DV layer is skipped and the \
+                       colors cannot be reproduced in AV1 yet (no pixel conversion) - the \
+                       original file plays correctly on a Dolby Vision player";
+            log.line(msg);
+            send(WorkerEvent::EncodeLine(msg.to_string()));
+        }
         // The extraction lane: the tools print nothing, so the bar says
         // what is running (and Cancel can reach them, `run_prep_tool`).
         let prep = Prep {
@@ -367,31 +374,14 @@ pub(crate) fn spawn_worker(
                     encode_out: &encode_out,
                     annexb_detour: detour,
                 },
-                &mut dyn_temps,
                 &prep,
                 &dyn_cache,
                 &send,
             ) {
-                DoviOutcome::Layer {
-                    file,
-                    cached,
-                    converted_p81,
-                } => {
+                DoviOutcome::Layer { file, cached } => {
                     dyn_hdr.rpu = Some(file.clone());
                     if !cached {
                         dyn_temps.push(file);
-                    }
-                    if converted_p81 {
-                        // A P5 container declares no HDR: without these the
-                        // encode would read as SDR to every player.
-                        let range = video
-                            .as_ref()
-                            .and_then(|v| essencoder_core::encode::color_meta(v).range);
-                        color = Some(essencoder_core::encode::dovi_p81_color_meta(range));
-                        send(WorkerEvent::EncodeLine(
-                            "profile 5 converted to 8.1: the output is stamped BT.2020 primaries + PQ transfer (the source container declared nothing)"
-                                .to_string(),
-                        ));
                     }
                 }
                 DoviOutcome::Skipped => {}

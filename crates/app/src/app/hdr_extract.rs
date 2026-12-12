@@ -136,16 +136,13 @@ pub(crate) fn extract_dyn_hdr_layer(
     LayerOutcome::Skipped
 }
 
-/// Outcome of the Dolby Vision extraction (Annex-B detour + P5 → 8.1
-/// conversion aware, see `extract_dolby_vision`).
+/// Outcome of the Dolby Vision extraction (Annex-B detour aware, see
+/// `extract_dolby_vision`).
 pub(crate) enum DoviOutcome {
-    /// RPU ready for the encoder. `converted_p81` marks a profile 5 RPU
-    /// that was converted to 8.1: the caller then stamps the BT.2020 + PQ
-    /// color flags the converted stream requires.
+    /// RPU ready for the encoder.
     Layer {
         file: PathBuf,
         cached: bool,
-        converted_p81: bool,
     },
     Skipped,
     Cancelled,
@@ -186,19 +183,15 @@ pub(crate) struct DoviExtract<'a> {
 
 /// The full Dolby Vision extraction: raw RPU (cache-aware, with the
 /// ffmpeg Annex-B detour for MP4/MOV sources that `dovi_tool` cannot
-/// open), then the profile 5 → 8.1 conversion (`dovi_tool editor`, mode
-/// 3) that turns a P5 purchase - the ones whose container declares no HDR
-/// at all and whose "encrypted" pixel values produced the violet Avengers
-/// encode - into a stream a standard HDR player understands. Every step
-/// is cancel-aware; each failure only degrades (raw RPU instead of
-/// converted, no layer at all) and is logged.
-///
-/// Cache layout (`essencoder_core::hdrcache`): the raw RPU under
-/// `LayerKind::DolbyVisionRpu` (reused by P8 sources directly), the
-/// converted one under `DolbyVisionRpu81` - a hit there skips every tool.
+/// open), then a profile check (`info -f 0`). Profile 5 is the one drop:
+/// its pixels live in Dolby Vision's own color space, which an AV1
+/// re-encode cannot reproduce without a pixel remap - converting only
+/// the RPU metadata and stamping PQ onto unconverted pixels makes every
+/// player guess wrong (measured, AGENTS.md item 30), so the layer is
+/// skipped with a warning instead. Every other step is cancel-aware and
+/// each failure only degrades (no layer) and is logged.
 pub(crate) fn extract_dolby_vision(
     a: &DoviExtract<'_>,
-    dyn_temps: &mut Vec<PathBuf>,
     prep: &Prep,
     cache: &DynCache,
     send: &impl Fn(WorkerEvent),
@@ -218,23 +211,6 @@ pub(crate) fn extract_dolby_vision(
         ));
         return DoviOutcome::Skipped;
     };
-    // A converted RPU from an earlier run: no tool call at all.
-    if let Some(hit) = essencoder_core::hdrcache::lookup(
-        cache.dir,
-        essencoder_core::hdrcache::LayerKind::DolbyVisionRpu81,
-        cache.source,
-        exe,
-    ) {
-        send(WorkerEvent::EncodeLine(format!(
-            "extracting the DV layer: reusing the cached profile-8.1 Dolby Vision RPU ({})",
-            hit.display()
-        )));
-        return DoviOutcome::Layer {
-            file: hit,
-            cached: true,
-            converted_p81: true,
-        };
-    }
     // The MP4/MOV detour: worth a full stream copy only when the raw RPU
     // is not cached yet (the extraction helper below still checks, and a
     // cached raw for a source it saw before means no detour was needed).
@@ -355,128 +331,25 @@ pub(crate) fn extract_dolby_vision(
         return DoviOutcome::Layer {
             file: raw,
             cached: raw_cached,
-            converted_p81: false,
         };
     }
-    // 3. Profile 5: convert to 8.1 (editor mode 3) and verify profile 8.
+    // Profile 5 that the probe could not see (a remux without the DOVI
+    // configuration record): the same rule as `dynamic_hdr_plan`'s gate.
+    // Its pixels are Dolby Vision's own color space - re-encoding them
+    // into AV1 without a remap produces a picture no HDR label describes
+    // correctly, so no layer and no stamp (measured: the metadata
+    // conversion never touches the pixels; AGENTS.md item 30).
     send(WorkerEvent::EncodeLine(
-        "Dolby Vision profile 5 detected: converting the RPU to profile 8.1 (dovi_tool editor, mode 3)"
+        "Dolby Vision profile 5 in the extracted RPU: encoding WITHOUT the DV layer \
+         (profile 5 colors cannot be reproduced in AV1 yet - the original file plays \
+         correctly on a Dolby Vision player)"
             .to_string(),
     ));
-    let cfg = dyn_meta_temp_path(encode_out, "dvp81-edit-temp.json");
-    let p81 = dyn_meta_temp_path(encode_out, "dvtemp-p81.rpu");
-    dyn_temps.push(cfg.clone());
-    dyn_temps.push(p81.clone());
-    let conversion_failed = |why: &str| {
-        send(WorkerEvent::EncodeLine(format!(
-            "the profile 5 to 8.1 conversion failed ({why}): encoding with the profile 5 RPU as extracted"
-        )));
-    };
-    let converted = match std::fs::write(&cfg, essencoder_core::encode::dovi_p5_to_p81_edit_json())
-    {
-        Err(err) => {
-            conversion_failed(&format!("could not write the editor config ({err})"));
-            false
-        }
-        Ok(()) => match run_dovi_tool(
-            exe,
-            &[
-                "editor",
-                "-i",
-                &raw.display().to_string(),
-                "-j",
-                &cfg.display().to_string(),
-                "-o",
-                &p81.display().to_string(),
-            ],
-            prep,
-        ) {
-            DoviToolRun::Done(o) if o.status.success() && p81.is_file() => {
-                match run_dovi_tool(exe, &["info", "-f", "0", &p81.display().to_string()], prep) {
-                    DoviToolRun::Done(v)
-                        if essencoder_core::encode::parse_dovi_profile_info(
-                            &String::from_utf8_lossy(&v.stdout),
-                        ) == Some(8) =>
-                    {
-                        true
-                    }
-                    DoviToolRun::Done(_) => {
-                        conversion_failed(
-                            "the converted RPU did not verify (frame 0 is not profile 8)",
-                        );
-                        false
-                    }
-                    DoviToolRun::Cancelled => return DoviOutcome::Cancelled,
-                    DoviToolRun::Failed(err) => {
-                        conversion_failed(&err);
-                        false
-                    }
-                }
-            }
-            DoviToolRun::Done(o) => {
-                conversion_failed(
-                    String::from_utf8_lossy(&o.stderr)
-                        .lines()
-                        .next()
-                        .unwrap_or("no output"),
-                );
-                false
-            }
-            DoviToolRun::Cancelled => return DoviOutcome::Cancelled,
-            DoviToolRun::Failed(err) => {
-                conversion_failed(&err);
-                false
-            }
-        },
-    };
-    if !converted {
-        return DoviOutcome::Layer {
-            file: raw,
-            cached: raw_cached,
-            converted_p81: false,
-        };
+    if !raw_cached {
+        // The temp RPU nobody else holds; a cached one stays for lookup.
+        let _ = std::fs::remove_file(&raw);
     }
-    send(WorkerEvent::EncodeLine(
-        "RPU converted to profile 8.1 and verified (L8 trims from the P5 mapping)".to_string(),
-    ));
-    // 4. Cache the converted RPU under its own kind (the raw one stays
-    // cached too: it is what produced this file).
-    match essencoder_core::hdrcache::store(
-        cache.dir,
-        essencoder_core::hdrcache::LayerKind::DolbyVisionRpu81,
-        cache.source,
-        exe,
-        &p81,
-    ) {
-        Ok(hit) => {
-            let _ = std::fs::remove_file(&p81);
-            if !raw_cached {
-                // The raw temp file: the converted RPU is now the cached
-                // twin, so the temp would only leak (a cached raw stays).
-                let _ = std::fs::remove_file(&raw);
-            }
-            DoviOutcome::Layer {
-                file: hit,
-                cached: true,
-                converted_p81: true,
-            }
-        }
-        Err(err) => {
-            send(WorkerEvent::EncodeLine(format!(
-                "DV layer: could not write the metadata cache ({err}) - using the temp conversion"
-            )));
-            if !raw_cached {
-                // Nobody else has this temp file's path: hand it to the
-                // caller's cleanup list (the returned path is the p81).
-                dyn_temps.push(raw);
-            }
-            DoviOutcome::Layer {
-                file: p81,
-                cached: false,
-                converted_p81: true,
-            }
-        }
-    }
+    DoviOutcome::Skipped
 }
 
 /// Re-compute the Dolby Vision L5 active-area metadata for a cropped

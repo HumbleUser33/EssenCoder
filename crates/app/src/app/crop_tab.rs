@@ -132,7 +132,7 @@ impl EssenCoderApp {
                 }
                 if f.crop.is_active() {
                     if let Some(info) = &self.encode.info {
-                        if info.dovi_label().is_some() {
+                        if info.dovi_label().is_some() && !info.hdr.dovi_p5() {
                             ui.colored_label(
                                 egui::Color32::from_rgb(255, 190, 90),
                                 "Dolby Vision detected: the encode re-computes the L5 active-area \

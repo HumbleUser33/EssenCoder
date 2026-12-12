@@ -77,6 +77,19 @@ impl EssenCoderApp {
                 if info.hdr.label() != "SDR" {
                     hdr_card(ui, info);
                 }
+                if info.hdr.dovi_p5() {
+                    // The honest note for a P5 purchase (measured, AGENTS.md
+                    // item 30): re-encoding it into AV1 without a pixel
+                    // conversion produces wrong colors, so the app drops
+                    // the DV layer instead of pretending it is HDR.
+                    ui.colored_label(
+                        egui::Color32::from_rgb(235, 130, 90),
+                        "Dolby Vision Profile 5: an AV1 re-encode cannot reproduce these \
+                         colors yet (the pixels would first need a Dolby Vision conversion). \
+                         The DV layer is dropped for this encode - keep the original file \
+                         for watching, it plays correctly on a Dolby Vision player.",
+                    );
+                }
                 // Copy-mux keeps the tracks; a WebM output cannot hold them.
                 let note = match self.encode.settings.container {
                     Container::Mkv => "copied as-is",

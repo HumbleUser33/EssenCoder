@@ -164,6 +164,15 @@ pub struct MasteringDisplay {
 }
 
 impl HdrInfo {
+    /// Dolby Vision Profile 5: the pixels live in Dolby Vision's own
+    /// (Theatre) color space - not PQ, not anything standard. An AV1
+    /// re-encode without a pixel remap cannot reproduce its colors, so
+    /// the app warns and skips the DV layer instead of embedding
+    /// metadata onto unconverted pixels (AGENTS.md item 30).
+    pub fn dovi_p5(&self) -> bool {
+        self.dovi_profile == Some(5)
+    }
+
     /// Short label for the source card.
     pub fn label(&self) -> &'static str {
         if self.dovi_profile.is_some() && self.hdr10 {
@@ -922,6 +931,30 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(with_profile.label(), "HDR - Dolby Vision");
+    }
+
+    #[test]
+    fn only_profile_5_is_the_pixel_space_case() {
+        let p5 = HdrInfo {
+            dovi_profile: Some(5),
+            ..Default::default()
+        };
+        assert!(p5.dovi_p5());
+        // P7/P8 carry real HDR pixels: no warning, the layer re-embeds.
+        for p in [7u8, 8, 0] {
+            let other = HdrInfo {
+                dovi_profile: Some(p),
+                ..Default::default()
+            };
+            assert!(!other.dovi_p5(), "profile {p} must not gate");
+        }
+        // RPU present but the profile unknown: not yet a P5 verdict (the
+        // extraction itself still checks the real profile).
+        let unknown = HdrInfo {
+            dovi_rpu_present: true,
+            ..Default::default()
+        };
+        assert!(!unknown.dovi_p5());
     }
 
     #[test]

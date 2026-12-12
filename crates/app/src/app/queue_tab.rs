@@ -681,6 +681,9 @@ impl EssenCoderApp {
     pub(super) fn handle_queue_done(&mut self, report: EncodeDoneReport, ctx: &egui::Context) {
         let Some(id) = report.job_id else { return };
         self.queue.running_id = None;
+        // A running job just ended: a close-confirmation dialog that is
+        // still open no longer describes the truth (see `close_guard`).
+        self.confirm_close = false;
         let state = if report.cancelled {
             JobState::Cancelled
         } else if report.ok {
