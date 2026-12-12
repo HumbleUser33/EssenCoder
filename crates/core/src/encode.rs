@@ -1206,6 +1206,15 @@ pub fn build_mux_args(
             args.extend([format!("-c:s:{k}"), to.to_string()]);
         }
     }
+    // Privacy (the shared-file paths leak, user report 2026-12-12): the
+    // encoder stores its full command line - temp and cache paths with
+    // the user name included - in the video track tag ENCODER_SETTINGS.
+    // Writing the tag with no value deletes it; the separate ENCODER tag
+    // (just the version) stays.
+    args.extend([
+        "-metadata:s:v:0".to_string(),
+        "ENCODER_SETTINGS=".to_string(),
+    ]);
     args.push(output.display().to_string());
     args
 }
@@ -1249,8 +1258,8 @@ mod tests {
             std::path::Path::new("C:\\src.mkv"),
             std::path::Path::new("C:\\out.mkv"),
         );
-        // Default (All), no subtitle codecs known: byte for byte the old
-        // blanket command.
+        // Default (All), no subtitle codecs known: the old blanket maps,
+        // plus the ENCODER_SETTINGS privacy strip (see mux_strips_encoder_settings).
         let all = build_mux_args(v, s, o, &AudioSettings::default(), &[]).join(" ");
         assert!(
             all.contains("-map 0:v:0 -map 1:a? -map 1:s? -c copy"),
@@ -1341,6 +1350,27 @@ mod tests {
             assert_eq!(subtitle_mux_codec(codec), None, "{codec}");
         }
         assert_eq!(subtitle_mux_codec("mov_text"), Some("srt"));
+    }
+
+    #[test]
+    fn mux_strips_the_encoder_settings_tag() {
+        // The encoder writes its full command line (temp/cache paths,
+        // user name) into the ENCODER_SETTINGS video-track tag; the mux
+        // deletes it on every path (privacy, user report 2026-12-12):
+        // writing the tag with no value removes it, measured. The
+        // separate ENCODER tag (version only) stays.
+        let (v, s, o) = (
+            std::path::Path::new("v.webm"),
+            std::path::Path::new("C:\\src.mkv"),
+            std::path::Path::new("C:\\out.mkv"),
+        );
+        let args = build_mux_args(v, s, o, &AudioSettings::default(), &[]);
+        let i = args
+            .iter()
+            .position(|a| a == "-metadata:s:v:0")
+            .expect("the ENCODER_SETTINGS strip must be in every mux");
+        assert_eq!(args[i + 1], "ENCODER_SETTINGS=");
+        assert_eq!(args.last().unwrap(), "C:\\out.mkv");
     }
 
     #[test]

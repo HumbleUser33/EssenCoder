@@ -1325,6 +1325,88 @@ pub(crate) fn spawn_worker(
                 let _ = std::fs::remove_file(&encode_out);
             }
         }
+        // WebM output: the encoder wrote the final file itself, and that
+        // file carries ENCODER_SETTINGS - the full command line with
+        // temp/cache paths and the user's name (the MKV mux deletes the
+        // tag; there is no encoder option to not write it, verified
+        // against --full-help). Same privacy strip as a copy remux here,
+        // cancellable and never able to fail the finished encode.
+        if ok && mux_target.is_none() && !cancel.is_cancelled() {
+            let ffmpeg = ffprobe
+                .as_ref()
+                .map(|p| p.with_file_name("ffmpeg.exe"))
+                .or_else(|| {
+                    Some(
+                        essencoder_tools::paths::tools_dir()
+                            .join("ffmpeg")
+                            .join("bin")
+                            .join("ffmpeg.exe"),
+                    )
+                })
+                .filter(|p| p.is_file());
+            match ffmpeg {
+                None => {
+                    log.line(
+                        "privacy strip skipped: ffmpeg not found, the WebM keeps its \
+                         encoder-settings tag",
+                    );
+                }
+                Some(exe) => {
+                    let stripped = output.with_extension("webm.strip-temp.webm");
+                    let _ = std::fs::remove_file(&stripped);
+                    let args = vec![
+                        "-hide_banner".to_string(),
+                        "-loglevel".to_string(),
+                        "error".to_string(),
+                        "-y".to_string(),
+                        "-i".to_string(),
+                        output.display().to_string(),
+                        "-map".to_string(),
+                        "0".to_string(),
+                        "-c".to_string(),
+                        "copy".to_string(),
+                        "-metadata:s:v:0".to_string(),
+                        "ENCODER_SETTINGS=".to_string(),
+                        stripped.display().to_string(),
+                    ];
+                    match run_prep_tool(Command::new(&exe).args(&args), &prep) {
+                        Ok(Some(st)) if st.status.success() => {
+                            // std rename replaces the destination on Windows.
+                            if std::fs::rename(&stripped, &output).is_ok() {
+                                log.line(
+                                    "encoder-settings tag removed from the output (it held \
+                                     the command line with local paths)",
+                                );
+                            } else {
+                                let _ = std::fs::remove_file(&stripped);
+                                log.line(
+                                    "privacy strip: could not replace the output, it keeps \
+                                     its encoder-settings tag (contents untouched)",
+                                );
+                            }
+                        }
+                        Ok(Some(st)) => {
+                            let _ = std::fs::remove_file(&stripped);
+                            log.line(&format!(
+                                "privacy strip: ffmpeg exited with {} - the output keeps its \
+                                 encoder-settings tag (contents untouched)",
+                                st.status
+                            ));
+                        }
+                        Ok(None) => {
+                            let _ = std::fs::remove_file(&stripped);
+                        }
+                        Err(err) => {
+                            let _ = std::fs::remove_file(&stripped);
+                            log.line(&format!(
+                                "privacy strip: could not run ffmpeg ({err}) - the output \
+                                 keeps its encoder-settings tag"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
         let cancelled = cancelled || cancel.is_cancelled();
         // The extracted dynamic-HDR files are done with (the encoder
         // read them during the encode).
