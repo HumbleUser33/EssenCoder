@@ -499,15 +499,28 @@ if (-not (Test-Path $fgExe) -or -not (Test-Path $dvClip)) {
         $outCan = Join-Path $work 'ovl-cancel.webm'
         $jobCanFile = Join-Path $work 'ovl-cancel.job.json'
         [IO.File]::WriteAllText($jobCanFile, (New-OverlapJob 999 $outCan $true), $utf8NoBom)
-        $tCan = Measure-Command { cmd /c "`"$exe`" --headless `"$jobCanFile`" --cancel-after $after" 1> (Join-Path $work 'ovl-cancel.out.txt') 2> (Join-Path $work 'ovl-cancel.err.txt') }
-        $codeC = $LASTEXITCODE
-        $encCan = ((Get-Content (Join-Path $work 'ovl-cancel.out.txt') -ErrorAction SilentlyContinue) -join "`n")
-        Check ($codeC -eq 3) 'cancel during the overlap: exit 3' "exit=$codeC cancel-after=$after"
-        Check ($encCan -match 'grain feed: vspipe') 'the cancel window caught the running analysis'
-        Check ($encCan -match 'FINAL ok=false cancelled=true') 'cancel reported as cancelled'
-        Check ($tCan.TotalSeconds -lt ($after + 60)) 'no hung join after the cancel' "wall=$([int]$tCan.TotalSeconds)s cancel-after=$after"
-        $strays = @(Get-Process -Name vspipe, SvtFgEssential -ErrorAction SilentlyContinue)
-        Check ($strays.Count -eq 0) 'no orphan vspipe/SvtFgEssential after the cancel' (($strays | ForEach-Object Name) -join ', ')
+        # The cancel window is derived from the PREVIOUS run's fast-pass
+        # duration, and that duration swings run to run (docs item 7g): with
+        # one shot the cancel can land while the fast pass is still running,
+        # before any analysis tool started. Retry up to 3 times - each
+        # attempt still verifies the full cancel contract (exit 3, the
+        # cancelled report, no hung join, no orphans).
+        $caught = $false
+        for ($try = 1; $try -le 3; $try++) {
+            $tCan = Measure-Command { cmd /c "`"$exe`" --headless `"$jobCanFile`" --cancel-after $after" 1> (Join-Path $work "ovl-cancel.out.txt") 2> (Join-Path $work "ovl-cancel.err.txt") }
+            $codeC = $LASTEXITCODE
+            $encCan = ((Get-Content (Join-Path $work 'ovl-cancel.out.txt') -ErrorAction SilentlyContinue) -join "`n")
+            Check ($codeC -eq 3) "cancel during the overlap: exit 3 (try $try)" "exit=$codeC cancel-after=$after"
+            $caught = $encCan -match 'grain feed: vspipe'
+            Check ($encCan -match 'FINAL ok=false cancelled=true') "cancel reported as cancelled (try $try)"
+            Check ($tCan.TotalSeconds -lt ($after + 60)) "no hung join after the cancel (try $try)" "wall=$([int]$tCan.TotalSeconds)s cancel-after=$after"
+            $strays = @(Get-Process -Name vspipe, SvtFgEssential -ErrorAction SilentlyContinue)
+            Check ($strays.Count -eq 0) "no orphan vspipe/SvtFgEssential after the cancel (try $try)" (($strays | ForEach-Object Name) -join ', ')
+            if ($caught) { break }
+            Log "  (cancel try $try missed the analysis window: the fast pass ran longer than the measured baseline - retrying)"
+            Clear-BothCaches
+        }
+        Check $caught 'the cancel window caught the running analysis' 'all 3 tries missed the window (fast-pass timing swung past the +1 s)'
     }
 
     # Resume (all stages cached in the abtemp folder - kept, only the
