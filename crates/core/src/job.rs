@@ -59,6 +59,12 @@ pub enum JobState {
     Done {
         size_bytes: u64,
         secs: u64,
+        /// The output is usable but something degraded the job (currently:
+        /// the MKV mux failed, so the finished video-only file was kept
+        /// next to the output). The row still shows "done", with the note.
+        /// `serde(default)`: job files written before the field load fine.
+        #[serde(default)]
+        warning: Option<String>,
     },
     Failed(String),
     Cancelled,
@@ -213,6 +219,32 @@ mod tests {
     }
 
     #[test]
+    fn a_done_state_written_without_the_warning_field_loads() {
+        // Job files saved before the mux safety net: the Done variant had
+        // no `warning` key - serde default must load them as None.
+        let path = temp_path("nowarning.json");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"{ "schema_version": 1, "jobs": [ { "id": 1, "source": "a.mkv",
+                "output": "b.mkv", "settings": {},
+                "state": { "state": "done", "size_bytes": 1, "secs": 2 } } ] }"#,
+        )
+        .unwrap();
+        let jobs = load_jobs(&path).unwrap();
+        assert_eq!(
+            jobs[0].state,
+            JobState::Done {
+                size_bytes: 1,
+                secs: 2,
+                warning: None
+            }
+        );
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
     fn queue_helpers() {
         let mut jobs = vec![
             Job {
@@ -220,6 +252,7 @@ mod tests {
                 state: JobState::Done {
                     size_bytes: 10,
                     secs: 5,
+                    warning: None,
                 },
                 ..Default::default()
             },

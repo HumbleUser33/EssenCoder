@@ -39,6 +39,9 @@ pub struct EncodeDoneReport {
     pub job_id: Option<u64>,
     /// The persistent per-encode log file (written even when cancelled).
     pub log_path: PathBuf,
+    /// The job finished usable but degraded (the mux safety net: `ok` is
+    /// still true, the video exists at `output` under a video-only name).
+    pub warning: Option<String>,
 }
 
 /// Everything the shared encode worker needs. The Encode page builds one for
@@ -850,12 +853,17 @@ impl EssenCoderApp {
             secs,
             job_id: _,
             log_path,
+            warning,
         } = report;
         self.encode.running = false;
         self.encode.grain_progress = None;
         self.encode.last_log = Some(log_path);
         self.encode.done_msg = Some(if cancelled {
             ("Encode cancelled.".to_string(), false)
+        } else if let Some(w) = warning {
+            // Finished usable, degraded: the mux safety net kept the video
+            // (red like an error so it is not missed, but it says DONE).
+            (format!("Done WITH WARNING: {w}"), true)
         } else if ok {
             (
                 format!(

@@ -311,15 +311,29 @@ impl EssenCoderApp {
                         );
                         bar_align = Some((bar.rect.left(), bar_width));
                     }
-                    JobState::Done { size_bytes, secs } => {
-                        ui.colored_label(
-                            egui::Color32::from_rgb(120, 200, 120),
-                            format!(
-                                "done - {:.1} MB in {}",
-                                *size_bytes as f64 / 1e6,
-                                super::progress_ui::fmt_secs(*secs as f64)
-                            ),
+                    JobState::Done {
+                        size_bytes,
+                        secs,
+                        warning,
+                    } => {
+                        let line = format!(
+                            "done - {:.1} MB in {}",
+                            *size_bytes as f64 / 1e6,
+                            super::progress_ui::fmt_secs(*secs as f64)
                         );
+                        match warning {
+                            Some(w) => {
+                                // Mux safety net: orange, and the whole
+                                // reason in the tooltip (the row is short).
+                                let short: String = w.chars().take(90).collect();
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(240, 180, 90),
+                                    format!("{line} - warning: {short}"),
+                                )
+                                .on_hover_text(w.clone())
+                            }
+                            None => ui.colored_label(egui::Color32::from_rgb(120, 200, 120), line),
+                        };
                     }
                     JobState::Failed(why) => {
                         let short: String = why.chars().take(140).collect();
@@ -673,6 +687,7 @@ impl EssenCoderApp {
             JobState::Done {
                 size_bytes: report.size_bytes,
                 secs: report.secs,
+                warning: report.warning.clone(),
             }
         } else {
             JobState::Failed(report.why.clone())
@@ -688,11 +703,21 @@ impl EssenCoderApp {
             .find(|j| j.id == id)
             .map(|j| j.state.clone())
         {
-            Some(JobState::Done { size_bytes, secs }) => format!(
-                "job #{id} finished: {:.1} MB in {}",
-                size_bytes as f64 / 1e6,
-                super::progress_ui::fmt_secs(secs as f64)
-            ),
+            Some(JobState::Done {
+                size_bytes,
+                secs,
+                warning,
+            }) => {
+                let base = format!(
+                    "job #{id} finished: {:.1} MB in {}",
+                    size_bytes as f64 / 1e6,
+                    super::progress_ui::fmt_secs(secs as f64)
+                );
+                match warning {
+                    Some(w) => format!("{base} - WARNING: {w}"),
+                    None => base,
+                }
+            }
             Some(JobState::Failed(why)) => format!("job #{id} FAILED: {why}"),
             Some(_) => format!("job #{id} cancelled"),
             None => String::new(),

@@ -119,7 +119,14 @@ pub(crate) fn probe_ffprobe(ffprobe: &Path, source: &Path) -> Result<VideoInfo, 
     // The HDR10 static metadata (mastering display + MaxCLL/MaxFALL) lives
     // in the *decoded frame* side data, not in the stream metadata: read
     // one frame to get it. Missing data only means fewer encoder flags.
-    if info.hdr.hdr10 || info.hdr.hlg {
+    // Sources whose container says nothing about a dynamic layer need this
+    // too: a Dolby Vision RPU (and HDR10+) only ever shows up per frame -
+    // an MP4 cut or a remuxed MKV with no DOVI configuration record is
+    // otherwise invisible (measured: ffmpeg stream-copies drop the dvcC
+    // box, the "Dolby Vision RPU Data" frame side data survives).
+    let dynamic_known =
+        info.hdr.dovi_profile.is_some() || info.hdr.hdr10_plus || info.hdr.dovi_rpu_present;
+    if info.hdr.hdr10 || info.hdr.hlg || !dynamic_known {
         // Re-select the exact main video stream found above: in some MKV
         // files the cover art is the first video stream (`v:0`).
         let stream_sel = info

@@ -108,6 +108,9 @@ pub(crate) fn run(jobs_path: &Path, cancel_after: Option<u64>) -> i32 {
                     report.secs,
                     report.log_path.display()
                 );
+                if let Some(w) = &report.warning {
+                    println!("FINAL warning: {w}");
+                }
                 if !report.why.is_empty() {
                     println!("FINAL reason: {}", report.why);
                 }

@@ -24,6 +24,11 @@ use serde::{Deserialize, Serialize};
 pub enum LayerKind {
     /// Dolby Vision RPU (`dovi_tool extract`).
     DolbyVisionRpu,
+    /// Dolby Vision RPU converted profile 5 → 8.1 (`dovi_tool editor`,
+    /// mode 3). Separate from the raw extraction: the same source's two
+    /// RPUs are different files, and an old raw entry must never be
+    /// served for a P5 source that needs the conversion.
+    DolbyVisionRpu81,
     /// HDR10+ JSON (`hdr10plus_tool extract`).
     Hdr10PlusJson,
 }
@@ -33,6 +38,7 @@ impl LayerKind {
     fn file_name(self, hash: &str) -> String {
         match self {
             Self::DolbyVisionRpu => format!("dovi-{hash}.rpu"),
+            Self::DolbyVisionRpu81 => format!("dovi-p81-{hash}.rpu"),
             Self::Hdr10PlusJson => format!("hdr10plus-{hash}.json"),
         }
     }
@@ -285,6 +291,8 @@ mod tests {
         );
         // The other layer never reads this entry.
         assert!(lookup(&f.cache, LayerKind::Hdr10PlusJson, &f.source, &f.tool).is_none());
+        // ... and neither does the converted-P5 variant (own file name).
+        assert!(lookup(&f.cache, LayerKind::DolbyVisionRpu81, &f.source, &f.tool).is_none());
     }
 
     #[test]

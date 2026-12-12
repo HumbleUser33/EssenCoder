@@ -21,7 +21,8 @@ use essencoder_core::progress::parse_progress_line;
 use super::encode_tab::{EncodeDoneReport, EncodeRun};
 use super::grain_pass::{grain_table_pass, GrainPass};
 use super::hdr_extract::{
-    extract_dyn_hdr_layer, guard_dovi_crop, DynCache, LayerOutcome, LayerSpec,
+    extract_dolby_vision, extract_dyn_hdr_layer, guard_dovi_crop, DoviExtract, DoviOutcome,
+    DynCache, LayerOutcome, LayerSpec,
 };
 use super::page_paths::{dyn_meta_temp_path, mux_temp_path, vpy_path_for};
 use super::prep::{run_prep_tool_lines, Prep};
@@ -155,6 +156,7 @@ pub(crate) fn spawn_worker(
                 secs: 0,
                 job_id,
                 log_path: log.path.clone().unwrap_or_default(),
+                warning: None,
             })));
         };
         // A Cancel click during a preparation stage (HDR extraction, source
@@ -171,6 +173,7 @@ pub(crate) fn spawn_worker(
                 secs: started.elapsed().as_secs(),
                 job_id,
                 log_path: log.path.clone().unwrap_or_default(),
+                warning: None,
             })));
         };
 
@@ -273,17 +276,14 @@ pub(crate) fn spawn_worker(
 
         // The y4m pipe carries no color metadata: pass what the probe
         // found as explicit encoder flags (direct input needs none).
-        let color = if pipeline.is_some() {
+        // Logged later (after the dynamic-HDR block below): a profile 5 →
+        // 8.1 conversion overrides these, and the log must show what the
+        // encoder actually receives.
+        let mut color = if pipeline.is_some() {
             video.as_ref().map(essencoder_core::encode::color_meta)
         } else {
             None
         };
-        if let Some(c) = color.filter(|c| !c.is_empty()) {
-            let shown = c.build_args().join(" ");
-            send(WorkerEvent::EncodeLine(format!(
-                "color flags for the pipe: {shown}"
-            )));
-        }
         // Same reasoning for the HDR10 static metadata (mediainfo would
         // otherwise show the output without HDR mastering/display info).
         let hdr = if pipeline.is_some() {
@@ -341,31 +341,61 @@ pub(crate) fn spawn_worker(
         }
         if plan.extract_rpu {
             let out = dyn_meta_temp_path(&encode_out, "dvtemp.rpu");
-            let a = essencoder_core::encode::dovi_extract_args(&source, &out);
-            let spec = LayerSpec {
-                tool: "dovi_tool",
-                layer: "the DV layer",
-                missing_msg: "Dolby Vision source but dovi_tool is not installed: \
-                              encoding without the DV layer",
-                kind: essencoder_core::hdrcache::LayerKind::DolbyVisionRpu,
-            };
-            match extract_dyn_hdr_layer(
-                dovi_tool.as_ref(),
-                &a,
-                &out,
-                &spec,
+            let ffmpeg = ffprobe
+                .as_ref()
+                .map(|p| p.with_file_name("ffmpeg.exe"))
+                .or_else(|| {
+                    Some(
+                        essencoder_tools::paths::tools_dir()
+                            .join("ffmpeg")
+                            .join("bin")
+                            .join("ffmpeg.exe"),
+                    )
+                })
+                .filter(|p| p.is_file());
+            // MP4/MOV + HEVC: dovi_tool cannot open the container, the
+            // extraction goes through ffmpeg's Annex-B bitstream first.
+            let detour = video.as_ref().is_some_and(|v| {
+                essencoder_core::encode::dovi_needs_annexb_detour(&v.format_name, &v.codec)
+            });
+            match extract_dolby_vision(
+                &DoviExtract {
+                    exe: dovi_tool.as_ref(),
+                    ffmpeg: ffmpeg.as_ref(),
+                    source: &source,
+                    out: &out,
+                    encode_out: &encode_out,
+                    annexb_detour: detour,
+                },
+                &mut dyn_temps,
                 &prep,
                 &dyn_cache,
                 &send,
             ) {
-                LayerOutcome::Extracted { file, cached } => {
+                DoviOutcome::Layer {
+                    file,
+                    cached,
+                    converted_p81,
+                } => {
                     dyn_hdr.rpu = Some(file.clone());
                     if !cached {
                         dyn_temps.push(file);
                     }
+                    if converted_p81 {
+                        // A P5 container declares no HDR: without these the
+                        // encode would read as SDR to every player.
+                        let range = video
+                            .as_ref()
+                            .and_then(|v| essencoder_core::encode::color_meta(v).range);
+                        color = Some(essencoder_core::encode::dovi_p81_color_meta(range));
+                        send(WorkerEvent::EncodeLine(
+                            "profile 5 converted to 8.1: the output is stamped BT.2020 primaries + PQ transfer (the source container declared nothing)"
+                                .to_string(),
+                        ));
+                    }
                 }
-                LayerOutcome::Skipped => {}
-                LayerOutcome::Cancelled => {
+                DoviOutcome::Skipped => {}
+                DoviOutcome::Cancelled => {
                     clean_dyn_temps(&dyn_temps);
                     fail_cancelled("the HDR metadata extraction", &output);
                     return;
@@ -442,6 +472,12 @@ pub(crate) fn spawn_worker(
                 "test encode: the dynamic HDR layer is skipped (--skip would misalign it)"
                     .to_string(),
             ));
+        }
+        // The color flags as they will actually reach the encoder (the
+        // profile 5 → 8.1 conversion above may have replaced them).
+        if let Some(c) = color.filter(|c| !c.is_empty()) {
+            let shown = c.build_args().join(" ");
+            send(WorkerEvent::EncodeLine(format!("color flags: {shown}")));
         }
         // Any early failure from here on must not leave the extracted
         // metadata files behind (a function, not a closure: the grain
@@ -604,6 +640,7 @@ pub(crate) fn spawn_worker(
                         secs: started.elapsed().as_secs(),
                         job_id,
                         log_path: log.path.clone().unwrap_or_default(),
+                        warning: None,
                     })));
                     return;
                 }
@@ -686,6 +723,7 @@ pub(crate) fn spawn_worker(
                 secs: started.elapsed().as_secs(),
                 job_id,
                 log_path: log.path.clone().unwrap_or_default(),
+                warning: None,
             })));
             return;
         }
@@ -1028,7 +1066,9 @@ pub(crate) fn spawn_worker(
         }
         // The processes are gone once they exited.
         pid_slot.lock().unwrap().clear();
-        let (mut ok, mut why) = match status {
+        // `ok` is never cleared after this point: the mux step (the only
+        // stage that used to be able to) keeps the video instead (P2 net).
+        let (ok, mut why) = match status {
             Ok(status) if status.success() => (true, String::new()),
             Ok(status) => {
                 let mut why = format!("encoder exited with {status}");
@@ -1045,6 +1085,11 @@ pub(crate) fn spawn_worker(
         // together with the source's audio/subtitle streams (nothing is
         // re-encoded: -c copy). TrueHD, DTS/DTS-HD, E-AC-3 and PGS are
         // invalid in WebM but fine in Matroska.
+        // A MUX FAILURE IS NOT AN ENCODE FAILURE (the Avengers job: 6 h of
+        // video marked failed over a subtitle codec): the finished video
+        // is kept under a clear name, the partial MKV garbage is deleted,
+        // and the job reports done-with-warning instead of failed.
+        let mut kept_video: Option<PathBuf> = None;
         if let Some(final_out) = &mux_target {
             if ok && !cancel.is_cancelled() {
                 let ffmpeg = ffprobe
@@ -1059,11 +1104,13 @@ pub(crate) fn spawn_worker(
                         )
                     })
                     .filter(|p| p.is_file());
+                let mut mux_warning: Option<String> = None;
                 match ffmpeg {
                     None => {
-                        ok = false;
-                        why = "ffmpeg not found for the MKV mux step - set it up on the Tools page"
-                            .to_string();
+                        mux_warning = Some(
+                            "ffmpeg not found for the MKV mux step (set it up on the Tools page)"
+                                .to_string(),
+                        );
                     }
                     Some(exe) => {
                         // The probe knows the subtitle codecs: Matroska
@@ -1131,21 +1178,42 @@ pub(crate) fn spawn_worker(
                                         let _ = std::fs::remove_file(&encode_out);
                                     }
                                     Ok(s) => {
-                                        ok = false;
-                                        why = format!("mux failed: ffmpeg exited with {s}");
+                                        mux_warning = Some(format!("ffmpeg exited with {s}"));
                                     }
                                     Err(err) => {
-                                        ok = false;
-                                        why = format!("mux failed: {err}");
+                                        mux_warning = Some(format!("{err}"));
                                     }
                                 }
                             }
                             Err(err) => {
-                                ok = false;
-                                why = format!("could not start ffmpeg for the mux: {err}");
+                                mux_warning = Some(format!("could not start ffmpeg: {err}"));
                             }
                         }
                     }
+                }
+                if let Some(w) = mux_warning {
+                    // Keep the finished video: drop the partial MKV the
+                    // failed muxer left (292 bytes of header on the real
+                    // case) and rename the complete WebM to a clear name.
+                    let _ = std::fs::remove_file(final_out);
+                    let kept = final_out.with_extension("video-only.webm");
+                    let kept = if std::fs::rename(&encode_out, &kept).is_ok() {
+                        kept
+                    } else {
+                        // Same-volume rename cannot really fail, but never
+                        // lose the file over it: keep the temp path.
+                        encode_out.clone()
+                    };
+                    why = format!(
+                        "mux failed ({w}) - the finished video is kept at {}, \
+                         mux its audio later or re-encode once the cause is fixed",
+                        kept.display()
+                    );
+                    log.line(&why);
+                    send(WorkerEvent::EncodeLine(
+                        "mux failed: the video is NOT lost - kept, see the log".to_string(),
+                    ));
+                    kept_video = Some(kept);
                 }
             } else {
                 // Failed or cancelled: the temporary WebM is never
@@ -1160,7 +1228,18 @@ pub(crate) fn spawn_worker(
         for p in &dyn_temps {
             let _ = std::fs::remove_file(p);
         }
-        let size_bytes = std::fs::metadata(&output).map(|m| m.len()).unwrap_or(0);
+        // The mux safety net left the video under the video-only name:
+        // that file IS the result the report and the UI should point at.
+        let warning = kept_video.as_ref().map(|kept| {
+            format!(
+                "the MKV mux failed - video kept (video only) at {}",
+                kept.display()
+            )
+        });
+        let size_source = kept_video.clone().unwrap_or_else(|| output.clone());
+        let size_bytes = std::fs::metadata(&size_source)
+            .map(|m| m.len())
+            .unwrap_or(0);
         log.line(&format!(
             "FINAL ok={ok} size={size_bytes} bytes secs={}",
             started.elapsed().as_secs()
@@ -1176,7 +1255,8 @@ pub(crate) fn spawn_worker(
             secs: started.elapsed().as_secs(),
             job_id,
             log_path: log.path.clone().unwrap_or_default(),
-            output,
+            output: size_source,
+            warning,
         })));
     });
 }

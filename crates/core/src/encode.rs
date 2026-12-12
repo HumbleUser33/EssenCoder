@@ -562,6 +562,86 @@ pub fn hdr10plus_extract_args(source: &std::path::Path, out: &std::path::Path) -
     ]
 }
 
+/// `dovi_tool extract-rpu` reads Matroska and raw HEVC bitstreams, but
+/// **not** MP4/MOV ("Invalid input file type") - the usual home of a DV P5
+/// purchase. The documented rescue is ffmpeg's own: copy the HEVC stream
+/// into an Annex-B bitstream the tool can parse (the README's own
+/// `ffmpeg ... -bsf:v hevc_mp4toannexb -f hevc` pattern). Only an HEVC
+/// video qualifies: an AV1/HEVC-in-TS... anything else keeps the direct
+/// call (a raw `.hevc` file must NOT be re-wrapped: the bsf would reject
+/// its existing start codes).
+pub fn dovi_needs_annexb_detour(format_name: &str, codec: &str) -> bool {
+    if codec != "hevc" {
+        return false;
+    }
+    // ffprobe lists the mov family as "mov,mp4,m4a,3gp,3g2,mj2".
+    format_name.split(',').any(|f| {
+        matches!(
+            f.trim(),
+            "mov" | "mp4" | "m4a" | "m4v" | "3gp" | "3g2" | "mj2" | "mpegts"
+        )
+    })
+}
+
+/// ffmpeg args: first video stream of `source`, bit-for-bit copy, MP4-style
+/// HEVC rewritten to Annex-B (`dovi_needs_annexb_detour`).
+pub fn ffmpeg_hevc_annexb_args(source: &std::path::Path, out: &std::path::Path) -> Vec<String> {
+    vec![
+        "-y".to_string(),
+        "-hide_banner".to_string(),
+        "-loglevel".to_string(),
+        "error".to_string(),
+        "-i".to_string(),
+        source.display().to_string(),
+        "-map".to_string(),
+        "0:v:0".to_string(),
+        "-c".to_string(),
+        "copy".to_string(),
+        "-bsf:v".to_string(),
+        "hevc_mp4toannexb".to_string(),
+        "-f".to_string(),
+        "hevc".to_string(),
+        out.display().to_string(),
+    ]
+}
+
+/// Reads `"dovi_profile": N` out of `dovi_tool info -f 0` JSON output
+/// (verified against dovi_tool 2.3.4 on real P5 and converted-to-8 RPUs).
+pub fn parse_dovi_profile_info(text: &str) -> Option<u8> {
+    let key = "\"dovi_profile\"";
+    let at = text.find(key)? + key.len();
+    let rest = &text[at..];
+    let after_colon = &rest[rest.find(':')? + 1..];
+    let digits: String = after_colon
+        .chars()
+        .skip_while(|c| c.is_whitespace())
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse().ok()
+}
+
+/// `dovi_tool editor` config converting a profile 5 RPU to 8.1: mode 3
+/// ("Converts profile 5 to 8.1", dovi_tool README - it derives the L8
+/// trims from the L2 mapping and drops the P5-only curves).
+pub fn dovi_p5_to_p81_edit_json() -> String {
+    "{\n    \"mode\": 3\n}".to_string()
+}
+
+/// The color flags a profile 5 → 8.1 conversion forces on the output: the
+/// converted stream is by definition BT.2020 primaries, PQ transfer,
+/// bt2020nc matrix. A DV P5 container usually declares no color at all,
+/// so without these the encode would look like SDR to every player. The
+/// range is kept as the source reports it (DV P5 bases ship full range,
+/// and the pixels are never rescaled by the pipeline).
+pub fn dovi_p81_color_meta(range: Option<u8>) -> ColorMeta {
+    ColorMeta {
+        primaries: Some(9),
+        transfer: Some(16),
+        matrix: Some(9),
+        range,
+    }
+}
+
 /// Builds the HDR flags for a piped encode from the probed source.
 /// SDR sources (and HLG without display metadata) yield an empty meta.
 pub fn hdr_meta(info: &crate::probe::VideoInfo) -> HdrMeta {
@@ -2041,6 +2121,67 @@ mod tests {
         );
         assert!(dynamic_hdr_plan(&rpu_only, false).extract_rpu);
         assert!(dynamic_hdr_plan(&HdrInfo::default(), false).is_none());
+    }
+
+    #[test]
+    fn annexb_detour_only_for_hevc_in_mp4_style_containers() {
+        // The real Avengers case: hevc inside the mov family.
+        assert!(dovi_needs_annexb_detour("mov,mp4,m4a,3gp,3g2,mj2", "hevc"));
+        assert!(dovi_needs_annexb_detour("mp4", "hevc"));
+        assert!(dovi_needs_annexb_detour("mpegts", "hevc"));
+        // Matroska (Ghostbusters) and raw bitstreams read directly.
+        assert!(!dovi_needs_annexb_detour("matroska,webm", "hevc"));
+        assert!(!dovi_needs_annexb_detour("hevc", "hevc"));
+        // Never for another codec (an AV1 mp4 would break the bsf anyway).
+        assert!(!dovi_needs_annexb_detour("mov,mp4,m4a,3gp,3g2,mj2", "av1"));
+        let args = ffmpeg_hevc_annexb_args(
+            std::path::Path::new("C:\\v\\movie.mp4"),
+            std::path::Path::new("C:\\v\\out.hevc"),
+        );
+        let joined = args.join(" ");
+        assert!(
+            joined.contains("-bsf:v hevc_mp4toannexb -f hevc"),
+            "{joined}"
+        );
+        assert!(joined.contains("-map 0:v:0 -c copy"), "{joined}");
+    }
+
+    #[test]
+    fn profile_is_parsed_from_dovi_tool_info_json() {
+        // Shape of `dovi_tool info -f 0` (dovi_tool 2.3.4, real P5 source).
+        assert_eq!(
+            parse_dovi_profile_info("{\n  \"dovi_profile\": 5,\n"),
+            Some(5)
+        );
+        assert_eq!(parse_dovi_profile_info("\"dovi_profile\":8 }"), Some(8));
+        assert_eq!(parse_dovi_profile_info("no json here"), None);
+        assert_eq!(parse_dovi_profile_info("\"dovi_profile\": ,"), None);
+    }
+
+    #[test]
+    fn p81_conversion_forces_bt2020_pq_but_keeps_the_range() {
+        let m = dovi_p81_color_meta(Some(1));
+        assert_eq!(
+            m.build_args(),
+            [
+                "--color-primaries",
+                "9",
+                "--transfer-characteristics",
+                "16",
+                "--matrix-coefficients",
+                "9",
+                "--color-range",
+                "1"
+            ]
+        );
+        // Unknown source range: the encoder stays unspecified on that one.
+        let no_range = dovi_p81_color_meta(None).build_args();
+        assert!(
+            !no_range.contains(&"--color-range".to_string()),
+            "{no_range:?}"
+        );
+        // The editor config the mode 3 conversion writes.
+        assert_eq!(dovi_p5_to_p81_edit_json(), "{\n    \"mode\": 3\n}");
     }
 
     #[test]

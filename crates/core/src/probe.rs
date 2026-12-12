@@ -170,6 +170,10 @@ impl HdrInfo {
             "HDR - Dolby Vision (HDR10 compatible)"
         } else if self.dovi_profile.is_some() {
             "HDR - Dolby Vision"
+        } else if self.dovi_rpu_present {
+            // The per-frame RPU without the container's configuration
+            // record (remuxed MKV, stream-cut MP4): profile unknown.
+            "HDR - Dolby Vision (RPU in stream)"
         } else if self.hdr10_plus {
             "HDR10+"
         } else if self.hdr10 {
@@ -901,6 +905,23 @@ mod tests {
         assert_eq!(parse_rate(Some("")), None);
         assert_eq!(parse_rate(None), None);
         assert!((parse_hms("01:02:03.5") - 3723.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rpu_record_without_configuration_labelled() {
+        // The stream-cut case: frame RPU data, no DOVI configuration record.
+        let h = HdrInfo {
+            dovi_rpu_present: true,
+            ..Default::default()
+        };
+        assert_eq!(h.label(), "HDR - Dolby Vision (RPU in stream)");
+        // A profile record wins over the RPU-only spelling.
+        let with_profile = HdrInfo {
+            dovi_rpu_present: true,
+            dovi_profile: Some(5),
+            ..Default::default()
+        };
+        assert_eq!(with_profile.label(), "HDR - Dolby Vision");
     }
 
     #[test]
