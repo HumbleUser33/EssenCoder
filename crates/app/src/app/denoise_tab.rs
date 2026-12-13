@@ -44,6 +44,7 @@ impl EssenCoderApp {
         let mut want_cancel = false;
         let mut want_apply = false;
         let mut want_samples: Option<super::autofit_pass::AutofitSamples> = None;
+        let mut want_sample_sel: Option<usize> = None;
 
         egui::ScrollArea::vertical()
             .id_salt("denoise_scroll")
@@ -162,7 +163,8 @@ impl EssenCoderApp {
                                 let info = &samples.info;
                                 ui.weak(format!(
                                     "same {}x{} source pixels of frame {}, 1:1 (where the \
-                                     grain and the detail are strongest):",
+                                     grain and the detail are strongest) - switch with the \
+                                     buttons to compare in place:",
                                     info.region[2], info.region[3], info.frame
                                 ));
                                 let best_caption =
@@ -186,39 +188,68 @@ impl EssenCoderApp {
                                     info.region[2] as f32 / ppp,
                                     info.region[3] as f32 / ppp,
                                 );
-                                let pics = [
-                                    ("no denoiser (reference)", &tex.off),
-                                    (best_caption.as_str(), &tex.best),
-                                    (over_caption.as_str(), &tex.over),
-                                ];
-                                ui.horizontal_wrapped(|ui| {
-                                    for (caption, texture) in &pics {
-                                        ui.vertical(|ui| {
-                                            ui.label(*caption);
-                                            match texture {
-                                                Some(t) => {
-                                                    let (rect, _) = ui.allocate_exact_size(
-                                                        size,
-                                                        egui::Sense::hover(),
-                                                    );
-                                                    ui.painter().image(
-                                                        t.id(),
-                                                        rect,
-                                                        egui::Rect::from_min_max(
-                                                            egui::pos2(0.0, 0.0),
-                                                            egui::pos2(1.0, 1.0),
-                                                        ),
-                                                        egui::Color32::WHITE,
-                                                    );
-                                                }
-                                                None => {
-                                                    ui.weak("(picture unavailable)");
-                                                }
-                                            }
-                                        });
-                                        ui.separator();
+                                // One picture at a time in a single fixed
+                                // frame: the three buttons swap the image
+                                // INSIDE the same rectangle, so switching
+                                // between strengths is an in-place A/B the
+                                // eye can hold - not three windows to scan
+                                // across. The frame size never changes, so
+                                // the pixels stay under the cursor.
+                                let sel = self.encode.autofit.sample_sel.min(2);
+                                let labels = ["Reference", "Recommended", "Too strong"];
+                                ui.horizontal(|ui| {
+                                    for (i, name) in labels.iter().enumerate() {
+                                        let tip = match i {
+                                            0 => "the raw film, grain and all",
+                                            1 => "the recommended FFT3D settings",
+                                            _ => "one sigma stronger: the detail loss that ruled it out",
+                                        };
+                                        if ui
+                                            .selectable_label(sel == i, *name)
+                                            .on_hover_text(tip)
+                                            .clicked()
+                                        {
+                                            want_sample_sel = Some(i);
+                                        }
                                     }
                                 });
+                                let caption = match sel {
+                                    0 => "no denoiser (reference)",
+                                    1 => best_caption.as_str(),
+                                    _ => over_caption.as_str(),
+                                };
+                                ui.label(caption);
+                                let texture = match sel {
+                                    0 => tex.off.as_ref(),
+                                    1 => tex.best.as_ref(),
+                                    _ => tex.over.as_ref(),
+                                };
+                                match texture {
+                                    Some(t) => {
+                                        let (rect, _) =
+                                            ui.allocate_exact_size(size, egui::Sense::hover());
+                                        ui.painter().image(
+                                            t.id(),
+                                            rect,
+                                            egui::Rect::from_min_max(
+                                                egui::pos2(0.0, 0.0),
+                                                egui::pos2(1.0, 1.0),
+                                            ),
+                                            egui::Color32::WHITE,
+                                        );
+                                        // Border so the fixed frame reads as
+                                        // one slot even while the image swaps.
+                                        ui.painter().rect_stroke(
+                                            rect,
+                                            1.0,
+                                            egui::Stroke::new(1.0, egui::Color32::from_gray(110)),
+                                            egui::StrokeKind::Outside,
+                                        );
+                                    }
+                                    None => {
+                                        ui.weak("(picture unavailable)");
+                                    }
+                                }
                                 ui.weak(format!(
                                     "the pictures stay with the analysis cache ({})",
                                     samples.paths[0].display()
@@ -493,6 +524,11 @@ impl EssenCoderApp {
 
         if let Some(samples) = want_samples {
             self.load_autofit_sample_tex(&ctx, &samples);
+        }
+        if let Some(i) = want_sample_sel {
+            // The swap buttons: keep the choice across page changes and
+            // repaints (the frame closures could not write it directly).
+            self.encode.autofit.sample_sel = i;
         }
         if want_analyze {
             self.start_autofit(&ctx);

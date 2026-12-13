@@ -929,6 +929,10 @@ pub(crate) struct AutofitState {
     /// the entry's reference picture, see `load_autofit_sample_tex`).
     pub sample_tex: Option<AutofitSampleTex>,
     pub sample_key: Option<std::path::PathBuf>,
+    /// Which of the three comparison pictures the single frame shows
+    /// (0 = reference, 1 = recommended, 2 = too strong). The buttons on
+    /// the page flip this so the SAME window can be compared in place.
+    pub sample_sel: usize,
 }
 
 /// The three comparison textures, one per picture - any may be missing
@@ -981,6 +985,7 @@ impl EssenCoderApp {
         }
         self.encode.autofit.sample_tex = Some(tex);
         self.encode.autofit.sample_key = Some(samples.paths[0].clone());
+        self.encode.autofit.sample_sel = 0;
     }
 
     /// Launch the auto FFT3D probe on a worker thread (Denoise page
@@ -1037,6 +1042,7 @@ impl EssenCoderApp {
         st.report = None;
         st.sample_tex = None;
         st.sample_key = None;
+        st.sample_sel = 0;
         st.cancel = Arc::new(essencoder_runner::Cancel::new());
         let req = AutofitReq {
             ffmpeg,
