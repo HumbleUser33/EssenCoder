@@ -90,7 +90,16 @@ timeout, and TDR cannot fire since the GPU hangs on nothing) - but the
 Suggestions 1-3 (pinned rings, batched/overlapped syncs, real
 `num_streams`) reduce how often a single submit sits unprotected and
 should stay on the list. A `procdump -mm` of the next stuck vspipe will
-be appended here (the capture loop is part of EssenCoder's follow-up).
+be appended here (capture loop: `scripts/fft3d-hang-catch.ps1`).
+
+Driver-branch context for the next repros (December 2026, public release
+notes): this machine runs **610.88**; the 621.x branch (621.14 WHQL
+onwards) **switched NVIDIA's OpenCL stack to the new Clang/NVVM 7.0
+compiler by default** and fixed "video playback freeze" bugs (scoped to
+RTX 50), while users reported G-SYNC stutter and Event-ID-153 issues
+unfixed on that branch. Nothing published names our exact wait, but an
+A/B of the two branches (610.88 vs a 621.x with the new OpenCL compiler)
+is a cheap, reversible experiment for whoever reproduces this.
 
 ## Refined model, same day: the fast state is "first FFT3D use after the device was left alone"
 
