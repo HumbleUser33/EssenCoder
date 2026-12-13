@@ -272,11 +272,14 @@ impl EssenCoderApp {
                         } else {
                             egui::Color32::from_rgb(255, 210, 80)
                         };
+                        // Outside so the 1 px line covers the FIRST BLACK
+                        // row that gets cut - an Inside line would sit on
+                        // the last content row and look like it eats one.
                         painter.rect_stroke(
                             kept,
                             0.0,
                             egui::Stroke::new(1.0, color),
-                            egui::StrokeKind::Inside,
+                            egui::StrokeKind::Outside,
                         );
                     }
                     painter.rect_stroke(
@@ -328,6 +331,87 @@ impl EssenCoderApp {
                             lr.max.y = rect.max.y;
                         }
                         painter.image(texture.id(), lr, luv, egui::Color32::WHITE);
+                        // The crop lines at loupe zoom: yellow boundary +
+                        // the area that will be cut shaded, so the setting
+                        // can be checked against the real black border.
+                        if crop_settings.is_active() && crop_settings.validate(tex_w, tex_h).is_ok()
+                        {
+                            let span = LOUPE_SPAN_PX as f32;
+                            let lto_x = |fx: f32| lr.min.x + (fx - lx) / span * lr.width();
+                            let lto_y = |fy: f32| lr.min.y + (fy - ly) / span * lr.height();
+                            let edges = [
+                                (true, crop_settings.left as f32),
+                                (true, (tex_w - crop_settings.right) as f32),
+                                (false, crop_settings.top as f32),
+                                (false, (tex_h - crop_settings.bottom) as f32),
+                            ];
+                            let shade = egui::Color32::from_black_alpha(90);
+                            let (cl, cr, ct, cb) = (edges[0].1, edges[1].1, edges[2].1, edges[3].1);
+                            if cl > lx {
+                                painter.rect_filled(
+                                    egui::Rect::from_min_max(
+                                        lr.min,
+                                        egui::pos2(lto_x(cl), lr.max.y),
+                                    ),
+                                    0.0,
+                                    shade,
+                                );
+                            }
+                            if cr < lx + span {
+                                painter.rect_filled(
+                                    egui::Rect::from_min_max(
+                                        egui::pos2(lto_x(cr), lr.min.y),
+                                        lr.max,
+                                    ),
+                                    0.0,
+                                    shade,
+                                );
+                            }
+                            if ct > ly {
+                                painter.rect_filled(
+                                    egui::Rect::from_min_max(
+                                        lr.min,
+                                        egui::pos2(lr.max.x, lto_y(ct)),
+                                    ),
+                                    0.0,
+                                    shade,
+                                );
+                            }
+                            if cb < ly + span {
+                                painter.rect_filled(
+                                    egui::Rect::from_min_max(
+                                        egui::pos2(lr.min.x, lto_y(cb)),
+                                        lr.max,
+                                    ),
+                                    0.0,
+                                    shade,
+                                );
+                            }
+                            let cstroke =
+                                egui::Stroke::new(1.0, egui::Color32::from_rgb(255, 210, 80));
+                            for (vert, x) in edges {
+                                let (from, to) = if vert {
+                                    (lx, lx + span)
+                                } else {
+                                    (ly, ly + span)
+                                };
+                                if x > from && x < to {
+                                    if vert {
+                                        let sx = lto_x(x);
+                                        painter.line_segment(
+                                            [egui::pos2(sx, lr.min.y), egui::pos2(sx, lr.max.y)],
+                                            cstroke,
+                                        );
+                                    } else {
+                                        let sy = lto_y(x);
+                                        painter.line_segment(
+                                            [egui::pos2(lr.min.x, sy), egui::pos2(lr.max.x, sy)],
+                                            cstroke,
+                                        );
+                                    }
+                                }
+                            }
+                        }
                         // Crosshair on the hovered pixel + a box on that pixel.
                         let cx = lr.min.x + (fx - lx) / LOUPE_SPAN_PX as f32 * lr.width();
                         let cy = lr.min.y + (fy - ly) / LOUPE_SPAN_PX as f32 * lr.height();
@@ -433,10 +517,8 @@ impl EssenCoderApp {
         self.encode.crop.preview = None;
         self.encode.crop.preview_error = None;
         // Five 1-second samples for a normal movie, three for a short clip.
-        let count = if duration >= 15.0 { 5 } else { 3 };
-        let times: Vec<f64> = (0..count)
-            .map(|i| ((i as f64 + 0.5) / count as f64 * duration).max(0.0))
-            .collect();
+        let times = essencoder_core::crop::sample_times(duration);
+        let count = times.len();
         let tx = self.tx.clone();
         self.push_log(format!(
             "cropdetect: {count} sample(s) at {}s...",
@@ -453,23 +535,14 @@ impl EssenCoderApp {
                 // run_capture (not .output()) adds CREATE_NO_WINDOW: without
                 // it the portable build flashes a console per cropdetect run.
                 let mut cmd = Command::new(&ffmpeg);
+                let vf = essencoder_core::crop::cropdetect_vf();
                 cmd.arg("-hide_banner")
                     .arg("-nostats")
                     .arg("-ss")
                     .arg(t.to_string())
                     .arg("-i")
                     .arg(&source)
-                    .args([
-                        "-t",
-                        "1",
-                        "-an",
-                        "-sn",
-                        "-vf",
-                        "cropdetect",
-                        "-f",
-                        "null",
-                        "-",
-                    ]);
+                    .args(["-t", "1", "-an", "-sn", "-vf", vf, "-f", "null", "-"]);
                 match essencoder_runner::run_capture(&mut cmd) {
                     Ok(out) => {
                         let text = String::from_utf8_lossy(&out.stderr);

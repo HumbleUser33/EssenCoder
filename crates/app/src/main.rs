@@ -83,6 +83,21 @@ fn main() -> eframe::Result {
         std::process::exit(headless::run_autofit(Path::new(path), crop));
     }
 
+    // `--crop-detect <source> [--crop-detect-at <secs>]`: run the Crop
+    // page's black-bar detection with no window (the test-crop.ps1 script).
+    if let Some(pos) = args.iter().position(|arg| arg == "--crop-detect") {
+        let Some(path) = args.get(pos + 1) else {
+            eprintln!("usage: EssenCoder --crop-detect <source> [--crop-detect-at <secs>]");
+            std::process::exit(2);
+        };
+        let at = args
+            .iter()
+            .position(|arg| arg == "--crop-detect-at")
+            .and_then(|p| args.get(p + 1))
+            .and_then(|v| v.parse::<f64>().ok());
+        std::process::exit(headless::run_crop_detect(Path::new(path), at));
+    }
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1100.0, 760.0])

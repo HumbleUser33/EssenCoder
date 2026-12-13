@@ -229,6 +229,24 @@ pub fn parse_ppm(bytes: &[u8]) -> Option<CroppedFrame> {
 
 // --- Interactive 1:1 preview maths (unit-tested, no GUI) ------------------
 
+/// The ffmpeg filter for black-bar detection. `round=2` matters: the
+/// default `round=16` rounds the detected box to multiples of 16 and
+/// RE-CENTERS it, so it eats content - measured on a true 42/42
+/// letterbox (Endgame-ORIG frame 716) it reported 48/48. The encoder
+/// needs even dimensions, so 2 is the smallest safe rounding.
+pub fn cropdetect_vf() -> &'static str {
+    "cropdetect=round=2"
+}
+
+/// Sample points (seconds) spread over a video for black-bar detection:
+/// five for a normal movie, three for a short clip.
+pub fn sample_times(duration_secs: f64) -> Vec<f64> {
+    let count = if duration_secs >= 15.0 { 5 } else { 3 };
+    (0..count)
+        .map(|i| ((i as f64 + 0.5) / count as f64 * duration_secs).max(0.0))
+        .collect()
+}
+
 /// Top-left source pixel of a 1:1 window `view_px` pixels wide, panned by
 /// `pan` (0 = flush with the left/top edge, 1 = flush with the right/bottom
 /// edge). Out-of-range pans clamp; a frame that already fits the window is
@@ -341,6 +359,22 @@ mod tests {
         assert_eq!(loupe_origin(0.0, 25, 3840), 0); // at the left edge
         assert_eq!(loupe_origin(3839.0, 25, 3840), 3815); // at the right edge
         assert_eq!(loupe_origin(500.0, 5000, 3840), 0); // span over the frame
+    }
+
+    #[test]
+    fn cropdetect_avoids_the_16px_rounding() {
+        // round=16 (ffmpeg's default) re-centers the box and eats up to
+        // 7 px of content on each edge (measured 42 -> 48).
+        assert_eq!(cropdetect_vf(), "cropdetect=round=2");
+    }
+
+    #[test]
+    fn sample_times_spread_over_the_video() {
+        let five = sample_times(72.0);
+        assert_eq!(five.len(), 5);
+        assert!(five.iter().all(|t| *t > 0.0 && *t < 72.0));
+        assert!(five.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(sample_times(9.0).len(), 3);
     }
 
     #[test]

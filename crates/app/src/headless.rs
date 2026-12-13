@@ -8,7 +8,8 @@
 //!
 //! Also hosts `--autofit <source>`: runs the auto FFT3D fitting probe
 //! (`app::autofit_pass`) synchronously and prints the verdict, for the
-//! `test-autofit.ps1` end-to-end script.
+//! `test-autofit.ps1` end-to-end script. And `--crop-detect <source>`:
+//! runs the Crop page's black-bar detection, for `test-crop.ps1`.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -235,4 +236,84 @@ pub(crate) fn run_autofit(source: &Path, crop: Option<(u32, u32, u32, u32)>) -> 
             1
         }
     }
+}
+
+/// `--crop-detect <source> [--crop-detect-at <secs>]`: run the Crop page's
+/// black-bar detection headless and print what ffmpeg cropdetect reported
+/// per distinct line (`CROPDETECT-RAW w=.. h=.. x=.. y=.. n=..`) plus the
+/// merged borders (`CROPDETECT merged l=.. t=.. r=.. b=..` or
+/// `CROPDETECT merged none`), for `test-crop.ps1`. Without `--at` the same
+/// five windows as the GUI are sampled. Exit code: 0 lines parsed,
+/// 1 nothing parsed / probe failed, 2 setup error.
+pub(crate) fn run_crop_detect(source: &Path, at: Option<f64>) -> i32 {
+    let manifest =
+        match essencoder_core::ToolManifest::load(&essencoder_tools::paths::manifest_path()) {
+            Ok(manifest) => manifest,
+            Err(err) => {
+                eprintln!("error: loading the tool manifest: {err}");
+                return 2;
+            }
+        };
+    let tools_dir = essencoder_tools::paths::tools_dir();
+    let bin = |id: &str, sub: &str| essencoder_tools::binary_path(&manifest, &tools_dir, id, sub);
+    let (Some(ffprobe), Some(ffmpeg)) = (
+        bin("ffmpeg", "bin/ffprobe.exe"),
+        bin("ffmpeg", "bin/ffmpeg.exe"),
+    ) else {
+        eprintln!("error: ffmpeg is not installed (Tools page)");
+        return 2;
+    };
+    let info = match crate::app::probe_ffprobe(&ffprobe, source) {
+        Ok(info) => info,
+        Err(err) => {
+            eprintln!("error: probing {}: {err}", source.display());
+            return 1;
+        }
+    };
+    let times = match at {
+        Some(t) => vec![t],
+        None => essencoder_core::crop::sample_times(info.duration_secs),
+    };
+    let vf = essencoder_core::crop::cropdetect_vf();
+    let mut samples = Vec::new();
+    for t in &times {
+        let mut cmd = std::process::Command::new(&ffmpeg);
+        cmd.arg("-hide_banner")
+            .arg("-nostats")
+            .arg("-ss")
+            .arg(t.to_string())
+            .arg("-i")
+            .arg(source)
+            .args(["-t", "1", "-an", "-sn", "-vf", vf, "-f", "null", "-"]);
+        match essencoder_runner::run_capture(&mut cmd) {
+            Ok(out) => samples.extend(
+                String::from_utf8_lossy(&out.stderr)
+                    .lines()
+                    .filter_map(essencoder_core::crop::parse_cropdetect_line),
+            ),
+            Err(err) => {
+                eprintln!("error: running ffmpeg at {t}s: {err}");
+                return 1;
+            }
+        }
+    }
+    if samples.is_empty() {
+        println!("CROPDETECT no lines");
+        return 1;
+    }
+    let mut unique = samples.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    for (w, h, x, y) in &unique {
+        let n = samples.iter().filter(|s| s == &&(*w, *h, *x, *y)).count();
+        println!("CROPDETECT-RAW w={w} h={h} x={x} y={y} n={n}");
+    }
+    match essencoder_core::crop::merge_cropdetect(&samples, info.width, info.height) {
+        Some(c) => println!(
+            "CROPDETECT merged l={} t={} r={} b={}",
+            c.left, c.top, c.right, c.bottom
+        ),
+        None => println!("CROPDETECT merged none"),
+    }
+    0
 }

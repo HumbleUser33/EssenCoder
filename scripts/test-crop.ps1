@@ -16,6 +16,9 @@
 #                          layer survives the encode.
 #   6. crop on a .y4m   -> the encoder cannot crop raw inputs, so the job
 #                          must be forced through the VapourSynth pipe.
+#   7. cropdetect round -> a true 42/42 letterbox must come back 42/42
+#                          (ffmpeg's default round=16 re-centers the box
+#                          and eats rows) - needs Test-samples\Endgame-ORIG.mkv.
 #
 # Needs VapourSynth + vs-zip installed (scripts\install-vapoursynth.ps1).
 # Report -> Test-samples\bench\crop-report.md ; exit code = failures.
@@ -351,6 +354,30 @@ Check ($r.text -notmatch '--crop 640:') 'the encoder --crop is never used'
 $size6 = Probe-Size $out6
 Check ($size6 -eq '640,400') 'output is 640x400 (cropped)' "ffprobe: $size6"
 Log ""
+
+# ---------------------------------------------------------------------------
+# 7. cropdetect rounding (Endgame regression): a true 42/42 letterbox must
+#    come back 42/42. ffmpeg's cropdetect default round=16 rounded the box
+#    to h=2064 and re-centered it, so detection reported 48/48 - six rows
+#    of real picture eaten. Frame 716 (t=29.85 s at 24 fps) has content
+#    verified row-by-row at exactly rows 42..2117.
+# ---------------------------------------------------------------------------
+$endgame = Join-Path $root 'Test-samples\Endgame-ORIG.mkv'
+if (-not (Test-Path $endgame)) {
+    Log "## 7. cropdetect rounding: SKIPPED (Test-samples\Endgame-ORIG.mkv absent)"
+    Log ""
+}
+else {
+    Log "## 7. cropdetect rounding (a true 42/42 stays 42/42)"
+    $cd = & $exe --crop-detect $endgame --crop-detect-at 29.85 2>&1 | Out-String
+    $raw = ($cd -split "`n" | Select-String 'CROPDETECT-RAW' | Select-Object -First 1) -as [string]
+    $merged = ($cd -split "`n" | Select-String 'CROPDETECT merged' | Select-Object -First 1) -as [string]
+    Check ($cd -match 'CROPDETECT-RAW w=3840 h=2076 x=0 y=42') `
+        'round=2 keeps the true box 3840x2076+0+42' $raw
+    Check ($cd -notmatch 'h=2064') 'no 16px-rounded box (h=2064) anywhere'
+    Check ($cd -match 'CROPDETECT merged l=0 t=42 r=0 b=42') 'merged borders are 42/42 exactly' $merged
+    Log ""
+}
 
 if (-not $Keep -and (Test-Path $work)) { Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue }
 
