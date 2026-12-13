@@ -18,17 +18,21 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::autofit::{AutoFitDecision, ProbeMeasurements};
+use crate::autofit::{AutoFitDecision, ProbeMeasurements, SampleInfo};
 use crate::graincache::ToolStamp;
 use crate::hdrcache::{fnv1a64, stamp_of};
 
 /// What a finished probe stores: the raw per-frame numbers (so the UI
 /// can re-display them on a cache hit) and the decision derived from
-/// them.
+/// them, plus the optional 1:1 comparison pictures (`.ppm` files named
+/// through [`sample_path`] - a clean film or a pre-feature entry has
+/// none, old payloads without the field still load).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Fit {
     pub measurements: ProbeMeasurements,
     pub decision: AutoFitDecision,
+    #[serde(default)]
+    pub samples: Option<SampleInfo>,
 }
 
 impl Fit {
@@ -59,6 +63,14 @@ fn data_name(source: &Path, signature: &str) -> String {
     bytes.push(0xff); // no path/signature splice can mimic another pair
     bytes.extend_from_slice(signature.as_bytes());
     format!("autofit-{:016x}.json", fnv1a64(&bytes))
+}
+
+/// Where one 1:1 comparison picture lives next to its fit (`kind` is
+/// off / best / over). Same key as the payload, so a fit and its
+/// pictures always come and go together - `clear` removes both.
+pub fn sample_path(cache_dir: &Path, source: &Path, signature: &str, kind: &str) -> PathBuf {
+    let stem = data_name(source, signature).replace(".json", "");
+    cache_dir.join(format!("{stem}.sample-{kind}.ppm"))
 }
 
 fn meta_path(data: &Path) -> PathBuf {
@@ -179,12 +191,15 @@ pub fn clear(cache_dir: &Path) -> std::io::Result<usize> {
                     continue;
                 }
                 // Payloads match the data-name shape; their stamps end
-                // in ".meta", the crash leftovers in ".tmp-<pid>".
+                // in ".meta", the crash leftovers in ".tmp-<pid>", and
+                // the 1:1 comparison pictures in ".ppm".
                 let is_payload = name.starts_with("autofit-")
                     && name.ends_with(".json")
                     && !name.contains(".tmp-");
                 let is_leftover = name.starts_with("autofit-")
-                    && (name.ends_with(".meta") || name.contains(".tmp-"));
+                    && (name.ends_with(".meta")
+                        || name.contains(".tmp-")
+                        || name.ends_with(".ppm"));
                 if !is_leftover && !(is_payload && !name.ends_with(".json.meta")) {
                     continue;
                 }
@@ -261,6 +276,7 @@ mod tests {
         Fit {
             measurements: m.clone(),
             decision: decide(&m),
+            samples: None,
         }
     }
 
@@ -307,6 +323,7 @@ mod tests {
         let empty = Fit {
             measurements: ProbeMeasurements::default(),
             decision: decide(&ProbeMeasurements::default()),
+            samples: None,
         };
         assert!(store(&cache, &source, &tool_refs(&tools), "s", &empty).is_err());
     }
@@ -324,5 +341,43 @@ mod tests {
         assert!(lookup(&cache, &source, &tool_refs(&tools), "s").is_none());
         let left: Vec<_> = std::fs::read_dir(&cache).unwrap().flatten().collect();
         assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[test]
+    fn samples_round_trip_and_clear_with_their_entry() {
+        let (_tmp, source, tools, cache) = fixture("samples");
+        let mut f = fit();
+        f.samples = Some(SampleInfo {
+            frame: 1200,
+            region: [960, 540, 480, 270],
+            over_sigma: 3.0,
+            over_qual: Some(68.3),
+        });
+        store(&cache, &source, &tool_refs(&tools), "s", &f).unwrap();
+        let got = lookup(&cache, &source, &tool_refs(&tools), "s").unwrap();
+        assert_eq!(got.samples, f.samples);
+        // The picture paths follow the entry key (same file stem).
+        let p = sample_path(&cache, &source, "s", "over");
+        assert!(p
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with(".sample-over.ppm"));
+        write(&p, b"P6 2 2 255 pixel data");
+        assert_eq!(clear(&cache).unwrap(), 1);
+        assert!(!p.exists(), "a cleared entry leaves no orphan pictures");
+    }
+
+    #[test]
+    fn a_pre_sample_payload_still_loads() {
+        // Cache files written before the pictures existed: the field is
+        // absent, the entry must still be usable (samples: None).
+        let json = r#"{"measurements":{"frames":[10],"png_off":[1000],"png_probe":[800],
+            "png_y2":[900],"png_y3":[700],"qual_y2":[90.0],"qual_y3":[80.0]},
+            "decision":{"denoise":true,"sigma":2.0,"shrink_pct":12.0,
+            "qual_y2":90.0,"qual_y3":80.0,"reason":"x"}}"#;
+        let loaded: Fit = serde_json::from_str(json).unwrap();
+        assert_eq!(loaded.samples, None);
+        assert_eq!(loaded.measurements.frames, vec![10]);
     }
 }

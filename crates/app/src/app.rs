@@ -989,7 +989,9 @@ mod tests {
             rgb: vec![9; 320 * 180 * 3],
         });
         // Denoise page Auto section with a finished probe (from the cache):
-        // the verdict line, the measured-frames note and the Apply button.
+        // the verdict line, the measured-frames note, the Apply button -
+        // and the 1:1 comparison pictures, with their textures pre-loaded
+        // (same key) so the three-image row draws.
         app.encode.autofit.report = Some(autofit_pass::AutofitReport {
             decision: essencoder_core::autofit::AutoFitDecision {
                 denoise: true,
@@ -1002,8 +1004,34 @@ mod tests {
             },
             cached: true,
             frames: vec![120, 480, 960, 1440, 1920],
+            samples: Some(autofit_pass::AutofitSamples {
+                info: essencoder_core::autofit::SampleInfo {
+                    frame: 960,
+                    region: [960, 540, 480, 270],
+                    over_sigma: 4.0,
+                    over_qual: Some(68.3),
+                },
+                paths: ["off", "best", "over"].map(|k| {
+                    std::path::PathBuf::from(format!("data/autofitcache/fake.sample-{k}.ppm"))
+                }),
+            }),
         });
         let ctx = egui::Context::default();
+        let tex = |name: &str| {
+            ctx.load_texture(
+                name,
+                egui::ColorImage::from_rgb([8, 8], &[7u8; 8 * 8 * 3]),
+                egui::TextureOptions::NEAREST,
+            )
+        };
+        app.encode.autofit.sample_tex = Some(autofit_pass::AutofitSampleTex {
+            off: Some(tex("test-off")),
+            best: Some(tex("test-best")),
+            over: Some(tex("test-over")),
+        });
+        app.encode.autofit.sample_key = Some(std::path::PathBuf::from(
+            "data/autofitcache/fake.sample-off.ppm",
+        ));
         for section in Section::ALL {
             app.section = section;
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {

@@ -8,7 +8,9 @@
 #   4) an HDR film (Riddick) goes through the tonemap probe path fine;
 #   5) a grain-free synthetic clip gets the clean-skip verdict;
 #   6) killing the probe mid-run leaves no orphan vspipe/ffmpeg;
-#   7) temp hygiene: every autofit-tmp-<pid> folder is gone afterwards.
+#   7) temp hygiene: every autofit-tmp-<pid> folder is gone afterwards;
+#   8) the 1:1 comparison samples land next to the cache entry (three P6
+#      PPMs of 480x270, all different) and a warm run serves them.
 #
 # Expected verdicts are measurements, not guesses: Sample-ORIG (grainy)
 # denoise=1 sigma=2 (shrink 12.8%); Riddick-ORIG is grainy too (15.1%) -
@@ -78,6 +80,7 @@ foreach ($s in @($Grainy, $Clean)) {
 Write-Host "`n[1] cold probe on the grainy source"
 Remove-Item (Join-Path $cache 'autofit-*.json') -Force -ErrorAction SilentlyContinue
 Remove-Item (Join-Path $cache 'autofit-*.meta') -Force -ErrorAction SilentlyContinue
+Remove-Item (Join-Path $cache 'autofit-*.ppm') -Force -ErrorAction SilentlyContinue
 $gq = (Get-Item $Grainy).FullName; $cq = (Get-Item $Clean).FullName
 $r1 = Run-Autofit @("--autofit", "`"$gq`"")
 $v1 = Get-Verdict $r1.text
@@ -162,6 +165,7 @@ if (-not $Keep) { Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinu
 Write-Host "`n[6] kill mid-run: no orphan children"
 Remove-Item (Join-Path $cache 'autofit-*.json') -Force -ErrorAction SilentlyContinue
 Remove-Item (Join-Path $cache 'autofit-*.meta') -Force -ErrorAction SilentlyContinue
+Remove-Item (Join-Path $cache 'autofit-*.ppm') -Force -ErrorAction SilentlyContinue
 $killOut = Join-Path $env:TEMP "autofit-kill-$PID.txt"
 Remove-Item $killOut -Force -ErrorAction SilentlyContinue
 $p = Start-Process -FilePath $exe -ArgumentList @('--autofit', "`"$gq`"") `
@@ -200,6 +204,52 @@ Check ($r6.exit -eq 0) 'the sweep run exits 0'
 $dead2 = @(Get-ChildItem $data -Directory -Filter 'autofit-tmp-*' -ErrorAction SilentlyContinue |
     Where-Object { $_.Name -match '^autofit-tmp-(\d+)$' -and -not (Get-Process -Id ([int]$Matches[1]) -ErrorAction SilentlyContinue) })
 Check ($dead2.Count -eq 0) 'the next run swept the dead leftover folder' ($dead2.Name -join ',')
+
+# --- 8) the 1:1 comparison samples (Denoise page pictures) -------------------
+# A fresh analysis renders three 480x270 PPMs beside its cache entry (the
+# reference, the recommended strength, one sigma too strong). They are
+# cached with the fit and removed with it. A cold run pays ~1-2 s for
+# them; a warm run just serves the files.
+Write-Host "`n[8] comparison samples on disk"
+Remove-Item (Join-Path $cache 'autofit-*.json') -Force -ErrorAction SilentlyContinue
+Remove-Item (Join-Path $cache 'autofit-*.meta') -Force -ErrorAction SilentlyContinue
+Remove-Item (Join-Path $cache 'autofit-*.ppm') -Force -ErrorAction SilentlyContinue
+$r7 = Run-Autofit @("--autofit", "`"$gq`"")
+$v7 = Get-Verdict $r7.text
+Check ($r7.exit -eq 0 -and $null -ne $v7 -and $v7.cached -eq 0) 'fresh run for the samples' "exit=$($r7.exit)"
+$sl = $null
+if ($r7.text -match 'AUTOFIT samples frame=(\d+) region=(\d+),(\d+),(\d+)x(\d+) over_sigma=([\d.]+) over_qual=(\S+) files=(.+)') {
+    $sl = [pscustomobject]@{
+        frame = [int]$Matches[1]; x = [int]$Matches[2]; y = [int]$Matches[3]
+        w = [int]$Matches[4]; h = [int]$Matches[5]; over = [double]$Matches[6]
+    }
+}
+Check ($null -ne $sl) 'the samples machine line printed' $r7.text.Substring([Math]::Max(0, $r7.text.Length - 200))
+Check ($r7.text -match '\[autofit \d+/\d+\] comparison picture off') 'the three picture steps logged'
+if ($null -ne $sl) {
+    Check ($sl.frame -gt 0) 'the sample frame number is real' ($sl.frame)
+    Check (($sl.x % 2) -eq 0 -and ($sl.y % 2) -eq 0) 'the region origin is even-aligned' "$($sl.x),$($sl.y)"
+    Check ($sl.w -eq 480 -and $sl.h -eq 270) 'the region is the 480x270 window' "$($sl.w)x$($sl.h)"
+    Check ($sl.over -gt $v7.sigma) 'the too-strong sigma is above the chosen one' "over=$($sl.over) sigma=$($v7.sigma)"
+}
+$ppms = @{}
+foreach ($k in @('off', 'best', 'over')) {
+    $f = @(Get-ChildItem $cache -Filter "autofit-*.sample-$k.ppm" -ErrorAction SilentlyContinue)
+    Check ($f.Count -eq 1) "sample $k written" "count=$($f.Count)"
+    if ($f.Count -eq 1) {
+        $bytes = [IO.File]::ReadAllBytes($f[0].FullName)
+        $head = [Text.Encoding]::ASCII.GetString($bytes[0..14])
+        Check ($head.StartsWith('P6') -and $head -match '480\s+270') "sample $k is a P6 480x270 PPM" $head
+        $hash = [BitConverter]::ToString(([Security.Cryptography.SHA256]::Create()).ComputeHash($bytes))
+        $ppms[$k] = $hash
+    }
+}
+Check ($ppms.ContainsKey('off') -and $ppms['off'] -ne $ppms['best']) 'the reference differs from the recommended'
+Check ($ppms.ContainsKey('over') -and $ppms['off'] -ne $ppms['over'] -and $ppms['best'] -ne $ppms['over']) 'the too-strong picture differs from both'
+$r7b = Run-Autofit @("--autofit", "`"$gq`"")
+Check ($r7b.text -match 'AUTOFIT samples ') 'a warm run serves the pictures from the cache'
+$ppms2 = @(Get-ChildItem $cache -Filter 'autofit-*.sample-*.ppm' -ErrorAction SilentlyContinue)
+Check ($ppms2.Count -eq 3) 'the warm run did not rewrite or orphan files' "count=$($ppms2.Count)"
 
 if (-not $Keep) {
     Remove-Item (Join-Path $env:TEMP "autofit-e2e-$PID.txt") -Force -ErrorAction SilentlyContinue

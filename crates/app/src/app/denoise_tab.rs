@@ -1,6 +1,7 @@
 //! Denoise page: FFT3dNeoCL (GPU) parameters.
 
 use eframe::egui;
+use essencoder_core::autofit as af;
 
 use super::vs_probe::vapoursynth_paths;
 use super::EssenCoderApp;
@@ -42,6 +43,7 @@ impl EssenCoderApp {
         let mut want_analyze = false;
         let mut want_cancel = false;
         let mut want_apply = false;
+        let mut want_samples: Option<super::autofit_pass::AutofitSamples> = None;
 
         egui::ScrollArea::vertical()
             .id_salt("denoise_scroll")
@@ -145,6 +147,84 @@ impl EssenCoderApp {
                                 "(the settings stay manual afterwards - the analysis is one-shot)",
                             );
                         });
+                        // The 1:1 comparison pictures: the same window of
+                        // the same frame, three strengths - so the sigma
+                        // ladder can be SEEN, not just read. A new report
+                        // asks for its textures (loaded after this
+                        // closure, the disk read must not sit in the
+                        // report borrow); they draw on the next frame.
+                        if let Some(samples) = &rep.samples {
+                            if self.encode.autofit.sample_key.as_deref()
+                                != Some(samples.paths[0].as_path())
+                            {
+                                want_samples = Some(samples.clone());
+                            } else if let Some(tex) = &self.encode.autofit.sample_tex {
+                                let info = &samples.info;
+                                ui.weak(format!(
+                                    "same {}x{} source pixels of frame {}, 1:1 (where the \
+                                     grain and the detail are strongest):",
+                                    info.region[2], info.region[3], info.frame
+                                ));
+                                let best_caption =
+                                    format!("recommended: luma-only sigma {:.1}", d.sigma);
+                                let over_caption = match info.over_qual {
+                                    Some(q) => format!(
+                                        "too strong: sigma {:.1} - keeps {q:.0}/100 detail{}",
+                                        info.over_sigma,
+                                        if q < af::QUALITY_MIN {
+                                            format!(" (below the {:.0} bar)", af::QUALITY_MIN)
+                                        } else {
+                                            String::new()
+                                        }
+                                    ),
+                                    None => format!("too strong: sigma {:.1}", info.over_sigma),
+                                };
+                                // 1:1 like the crop preview: real pixels
+                                // at any Windows display scaling.
+                                let ppp = ui.ctx().pixels_per_point().max(0.1);
+                                let size = egui::vec2(
+                                    info.region[2] as f32 / ppp,
+                                    info.region[3] as f32 / ppp,
+                                );
+                                let pics = [
+                                    ("no denoiser (reference)", &tex.off),
+                                    (best_caption.as_str(), &tex.best),
+                                    (over_caption.as_str(), &tex.over),
+                                ];
+                                ui.horizontal_wrapped(|ui| {
+                                    for (caption, texture) in &pics {
+                                        ui.vertical(|ui| {
+                                            ui.label(*caption);
+                                            match texture {
+                                                Some(t) => {
+                                                    let (rect, _) = ui.allocate_exact_size(
+                                                        size,
+                                                        egui::Sense::hover(),
+                                                    );
+                                                    ui.painter().image(
+                                                        t.id(),
+                                                        rect,
+                                                        egui::Rect::from_min_max(
+                                                            egui::pos2(0.0, 0.0),
+                                                            egui::pos2(1.0, 1.0),
+                                                        ),
+                                                        egui::Color32::WHITE,
+                                                    );
+                                                }
+                                                None => {
+                                                    ui.weak("(picture unavailable)");
+                                                }
+                                            }
+                                        });
+                                        ui.separator();
+                                    }
+                                });
+                                ui.weak(format!(
+                                    "the pictures stay with the analysis cache ({})",
+                                    samples.paths[0].display()
+                                ));
+                            }
+                        }
                     }
                 });
                 ui.separator();
@@ -411,6 +491,9 @@ impl EssenCoderApp {
                 }
             });
 
+        if let Some(samples) = want_samples {
+            self.load_autofit_sample_tex(&ctx, &samples);
+        }
         if want_analyze {
             self.start_autofit(&ctx);
         }

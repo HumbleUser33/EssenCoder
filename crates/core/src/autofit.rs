@@ -244,18 +244,48 @@ pub fn probe_qual_vpy(
     lines.join("\n")
 }
 
-/// ffmpeg args turning the vspipe y4m stdout into one PNG (first frame).
-/// HDR sources go through the bench's Hable tonemap so the PNG shows the
-/// frame as a person (and the encoder's PQ curve) sees it; the input
-/// colour flags are what the un-flagged y4m pipe needs for the chain to
-/// not mis-tag it (measured in bench2).
-pub fn probe_png_args(out: &Path, hdr: bool) -> Vec<String> {
-    let vf = if hdr {
-        "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,\
-         tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
-    } else {
-        "format=yuv444p"
-    };
+/// `.vpy` for one native-resolution grayscale frame (window of exactly
+/// one frame, no filter, no resize): the input of the sample region
+/// picker, which must see the frame's real pixels.
+pub fn probe_gray_vpy(
+    source: &Path,
+    index: Option<&Path>,
+    frame: u64,
+    crop: Option<(u32, u32, u32, u32)>,
+) -> String {
+    let mut lines = probe_base(source, index, frame, frame + 1, crop);
+    lines.push("clip.set_output()".to_string());
+    lines.push(String::new());
+    lines.join("\n")
+}
+
+/// `.vpy` for one comparison sample: the window, the optional filter,
+/// no resize - ffmpeg cuts the 1:1 region and writes the PPM. The
+/// 5-frame window matters: it gives the filter its temporal context,
+/// exactly like the measured candidates (the first frame is the sample).
+pub fn probe_sample_vpy(
+    source: &Path,
+    index: Option<&Path>,
+    frame: u64,
+    end: u64,
+    crop: Option<(u32, u32, u32, u32)>,
+    filter_call: &str,
+) -> String {
+    let mut lines = probe_base(source, index, frame, end, crop);
+    if !filter_call.is_empty() {
+        lines.push(filter_call.to_string());
+    }
+    lines.push("clip.set_output()".to_string());
+    lines.push(String::new());
+    lines.join("\n")
+}
+
+/// ffmpeg args for one frame read from a vspipe y4m stdout: the shared
+/// skeleton of every probe render (PNG, gray pipe, sample PPM). HDR
+/// sources carry the flags the un-flagged y4m pipe needs for the tonemap
+/// chain to not mis-tag it (measured in bench2) - the filter chain and
+/// the output are set by each caller.
+fn y4m_frame_args(hdr: bool) -> Vec<String> {
     let mut args = vec![
         "-hide_banner".to_string(),
         "-loglevel".to_string(),
@@ -276,11 +306,76 @@ pub fn probe_png_args(out: &Path, hdr: bool) -> Vec<String> {
             .map(str::to_string),
         );
     }
+    args.extend(["-i".to_string(), "-".to_string()]);
+    args
+}
+
+/// The bench's Hable tonemap chain (so the pictures show the frame as a
+/// person - and the encoder's PQ curve - sees it), extended by `tail`.
+fn hdr_chain(tail: &str) -> String {
+    format!(
+        "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,\
+         tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,{tail}"
+    )
+}
+
+/// ffmpeg args turning the vspipe y4m stdout into one PNG (first frame).
+pub fn probe_png_args(out: &Path, hdr: bool) -> Vec<String> {
+    let vf = if hdr {
+        hdr_chain("format=yuv420p")
+    } else {
+        "format=yuv444p".to_string()
+    };
+    let mut args = y4m_frame_args(hdr);
     args.extend([
-        "-i".to_string(),
-        "-".to_string(),
         "-vf".to_string(),
-        vf.to_string(),
+        vf,
+        "-frames:v".to_string(),
+        "1".to_string(),
+        "-y".to_string(),
+        out.display().to_string(),
+    ]);
+    args
+}
+
+/// ffmpeg args for one 8-bit gray rawvideo frame on stdout (the region
+/// picker reads the frame's real pixels in memory - no temp file). HDR
+/// runs the same tonemap chain the sample pictures use: the picker must
+/// judge BRIGHTNESS AND GRAIN AS THE USER WILL SEE THEM, and raw PQ
+/// values would make every mid-tone look black.
+pub fn probe_gray_args(hdr: bool) -> Vec<String> {
+    let mut args = y4m_frame_args(hdr);
+    let vf = if hdr {
+        hdr_chain("format=gray")
+    } else {
+        "format=gray".to_string()
+    };
+    args.extend([
+        "-vf".to_string(),
+        vf,
+        "-frames:v".to_string(),
+        "1".to_string(),
+        "-f".to_string(),
+        "rawvideo".to_string(),
+        "-".to_string(),
+    ]);
+    args
+}
+
+/// ffmpeg args for one comparison sample: the 1:1 window (`region` =
+/// x, y, w, h inside the user-cropped frame) cut out and written as one
+/// binary PPM - the exact format the crop preview's parser reads.
+pub fn probe_ppm_args(out: &Path, hdr: bool, region: (u32, u32, u32, u32)) -> Vec<String> {
+    let crop = format!("crop={}:{}:{}:{}", region.2, region.3, region.0, region.1);
+    let vf = if hdr {
+        hdr_chain(&format!("{crop},format=rgb24"))
+    } else {
+        format!("{crop},format=rgb24")
+    };
+    let mut args = y4m_frame_args(hdr);
+    args.extend([
+        "-vf".to_string(),
+        vf,
         "-frames:v".to_string(),
         "1".to_string(),
         "-y".to_string(),
@@ -461,12 +556,320 @@ pub fn parse_props_mean(json: &str, key: &str) -> Option<f64> {
     (n > 0).then_some(sum / n as f64)
 }
 
+// ---- Comparison samples (the Denoise page's 1:1 before/after crops) ----
+
+/// Size of the 1:1 comparison crops (user-approved): three windows of
+/// real pixels, side by side, fit the page and still show grain texture.
+pub const SAMPLE_W: u32 = 480;
+pub const SAMPLE_H: u32 = 270;
+
+/// The mid-luma band (8-bit) a sample window should sit in: grain only
+/// reads on the eye's working range - near black crushes it, blown
+/// highlights hide it. Matches the brightness picks' middle quintile.
+pub const GRAIN_LUMA_BAND: (u64, u64) = (40, 200);
+
+/// Which probe frame the samples come from: the MIDDLE brightness pick.
+/// The picks run dark to bright (10/30/50/70/90 % luma); film grain
+/// reads best in mid-tones, so the middle one is the most revealing and
+/// the most representative of the film.
+pub fn representative_frame(picks: &[u64]) -> Option<u64> {
+    picks.get(picks.len() / 2).copied()
+}
+
+/// The "too strong" strength to demonstrate beside the choice: one step
+/// above the decision - sigma 3 for the sigma-2 verdict (that IS the
+/// measured below-bar case), sigma 4 for a sigma-3 verdict (never
+/// selectable, pure demonstration).
+pub fn over_sigma(d: &AutoFitDecision) -> f64 {
+    d.sigma + 1.0
+}
+
+/// The filter calls of the two filtered pictures: recommended and too
+/// strong, luma-only bt 5 exactly like `apply_decision`. `None` for a
+/// clean film - the advice is "no denoiser", there is nothing to show.
+pub fn sample_calls(d: &AutoFitDecision) -> Option<(String, String, f64)> {
+    if !d.denoise {
+        return None;
+    }
+    let best = fft3d_probe_call(d.sigma, AUTO_BT, true);
+    let over_s = over_sigma(d);
+    let over = fft3d_probe_call(over_s, AUTO_BT, true);
+    Some((best, over, over_s))
+}
+
+/// What a finished sample set carries alongside the fit (cached): which
+/// frame, where the crop sits, and how the "too strong" variant scored.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SampleInfo {
+    pub frame: u64,
+    /// `x, y, w, h` of the crop inside the (user-cropped) frame.
+    pub region: [u32; 4],
+    /// Sigma used for the "too strong" picture.
+    pub over_sigma: f64,
+    /// Detail kept at `over_sigma` (None: nothing measured it - sigma 4
+    /// without VShip).
+    pub over_qual: Option<f64>,
+}
+
+/// Pick the window of `out` size that best shows grain and detail in one
+/// native-resolution gray frame: the grid of `out`-sized cells is scored
+/// by the MEDIAN Laplacian energy (the high frequency every pixel
+/// carries - grain, rich texture; flat areas, black bars and even a few
+/// strong edges stay near 0 - the median is what tells a genuinely
+/// grainy window from one holding a single sharp edge, which a mean
+/// would reward), preferring cells inside the mid-luma band
+/// [`GRAIN_LUMA_BAND`]: grain is what the eye can see, and night
+/// windows (or blown highlights) - even a noisy night window, which the
+/// tonemapped energy loves - render the ladder's differences invisible.
+/// A frame with no cell in the band still gets its best-energy window.
+/// The window lands at the centre of the winning cell. Deterministic: a
+/// flat frame lands on the first cell (origin 0, 0); ties keep the
+/// earlier cell; the origin is even-aligned (crop-friendly).
+pub fn pick_grain_region(
+    gray: &[u8],
+    width: u32,
+    height: u32,
+    out: (u32, u32),
+) -> Option<(u32, u32)> {
+    let (w, h) = (out.0 as usize, out.1 as usize);
+    let (width, height) = (width as usize, height as usize);
+    if width < w || height < h || gray.len() < width * height {
+        return None;
+    }
+    // (median energy, in the visible band, cell x, cell y)
+    let mut best: Option<(u64, bool, usize, usize)> = None;
+    let mut vals: Vec<u64> = Vec::with_capacity(w * h);
+    for cy in (0..height).step_by(h) {
+        for cx in (0..width).step_by(w) {
+            let (x1, y1) = ((cx + w).min(width), (cy + h).min(height));
+            vals.clear();
+            let mut luma_sum = 0u64;
+            let mut luma_n = 0u64;
+            if x1 - cx >= 3 && y1 - cy >= 3 {
+                for y in (cy + 1)..(y1 - 1) {
+                    let row = y * width;
+                    for x in (cx + 1)..(x1 - 1) {
+                        let p = gray[row + x] as i64;
+                        luma_sum += gray[row + x] as u64;
+                        luma_n += 1;
+                        let h = 2 * p - gray[row + x - 1] as i64 - gray[row + x + 1] as i64;
+                        let v = 2 * p - gray[row + x - width] as i64 - gray[row + x + width] as i64;
+                        vals.push(h.unsigned_abs() + v.unsigned_abs());
+                    }
+                }
+            }
+            if vals.is_empty() {
+                continue; // a sliver row/column: no interior to score
+            }
+            // The median: select_nth_unstable places it, no full sort.
+            let mid = vals.len() / 2;
+            let (_, median, _) = vals.select_nth_unstable(mid);
+            let energy = *median;
+            let luma_mean = luma_sum / luma_n;
+            let visible = luma_mean >= GRAIN_LUMA_BAND.0 && luma_mean <= GRAIN_LUMA_BAND.1;
+            if best.is_none_or(|(b_energy, b_visible, _, _)| {
+                (visible && !b_visible) || (visible == b_visible && energy > b_energy)
+            }) {
+                best = Some((energy, visible, cx, cy));
+            }
+        }
+    }
+    let (_, _, cx, cy) = best?;
+    let ccx = cx + ((cx + w).min(width) - cx) / 2;
+    let ccy = cy + ((cy + h).min(height) - cy) / 2;
+    let x = ccx.saturating_sub(w / 2).min(width - w) as u32;
+    let y = ccy.saturating_sub(h / 2).min(height - h) as u32;
+    Some((x - x % 2, y - y % 2))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn s(frame: u64, luma: f64) -> FrameLuma {
         FrameLuma { frame, luma }
+    }
+
+    #[test]
+    fn the_sample_frame_is_the_middle_brightness_pick() {
+        assert_eq!(
+            representative_frame(&[10, 600, 1200, 1800, 2400]),
+            Some(1200)
+        );
+        assert_eq!(representative_frame(&[10, 600]), Some(600));
+        assert_eq!(representative_frame(&[]), None);
+    }
+
+    #[test]
+    fn the_samples_pair_the_choice_with_one_step_too_strong() {
+        let mut d = AutoFitDecision {
+            denoise: true,
+            sigma: 2.0,
+            shrink_pct: 12.8,
+            qual_y2: Some(80.9),
+            qual_y3: Some(68.3),
+            reason: String::new(),
+        };
+        let (best, over, over_s) = sample_calls(&d).unwrap();
+        assert!(
+            best.contains("planes=[0]") && best.contains("sigma=2.0"),
+            "{best}"
+        );
+        assert!(
+            over.contains("planes=[0]") && over.contains("sigma=3.0"),
+            "{over}"
+        );
+        assert_eq!(over_s, 3.0);
+        // A sigma-3 verdict demonstrates sigma 4 (never selectable).
+        d.sigma = 3.0;
+        let (_, over, over_s) = sample_calls(&d).unwrap();
+        assert!(over.contains("sigma=4.0"), "{over}");
+        assert_eq!(over_s, 4.0);
+        // Clean film: nothing to show.
+        d.denoise = false;
+        assert!(sample_calls(&d).is_none());
+    }
+
+    #[test]
+    fn pick_grain_region_finds_the_highest_energy_window() {
+        let (w, h) = (1920usize, 1080usize);
+        // Flat 128 everywhere except a checkerboard filling cell (2, 2)
+        // (x 960..1439, y 540..809): the window must centre on that cell.
+        let mut gray = vec![128u8; w * h];
+        for y in 540..810 {
+            for x in 960..1440 {
+                gray[y * w + x] = if (x + y) % 2 == 0 { 0 } else { 255 };
+            }
+        }
+        assert_eq!(
+            pick_grain_region(&gray, 1920, 1080, (480, 270)),
+            Some((960, 540))
+        );
+        // A flat frame is deterministic: first cell -> origin (0, 0).
+        let flat = vec![128u8; w * h];
+        assert_eq!(
+            pick_grain_region(&flat, 1920, 1080, (480, 270)),
+            Some((0, 0))
+        );
+        // Frame smaller than the window, or a truncated buffer: None.
+        let tiny = vec![0u8; 100 * 100];
+        assert_eq!(pick_grain_region(&tiny, 100, 100, (480, 270)), None);
+        assert_eq!(
+            pick_grain_region(&gray[..gray.len() - 1], 1920, 1080, (480, 270)),
+            None
+        );
+    }
+
+    #[test]
+    fn pick_grain_region_clamps_at_the_bottom_right_corner() {
+        // Grain only in the last (partial) corner cell: the window must
+        // be clamped flush to the frame edge, not run past it.
+        let (w, h) = (1000usize, 600usize);
+        let mut gray = vec![0u8; w * h];
+        for y in 540..600 {
+            for x in 960..1000 {
+                gray[y * w + x] = if (x + y) % 2 == 0 { 255 } else { 0 };
+            }
+        }
+        let (x, y) = pick_grain_region(&gray, 1000, 600, (480, 270)).unwrap();
+        assert_eq!((x, y), (520, 330)); // centred on cell (750, 450), clamped
+        assert!(x + 480 <= 1000 && y + 270 <= 600);
+    }
+
+    #[test]
+    fn a_grainy_window_beats_one_holding_a_single_strong_edge() {
+        let (w, h) = (1920usize, 1080usize);
+        let mut gray = vec![0u8; w * h];
+        // Cell (0, 0): fine low-amplitude checkerboard EVERYWHERE =
+        // grain (median energy > 0, modest mean).
+        for y in 0..270 {
+            for x in 0..480 {
+                gray[y * w + x] = if (x + y) % 2 == 0 { 3 } else { 0 };
+            }
+        }
+        // Cell (1, 0): a big high-amplitude checkerboard BLOCK covering
+        // only its middle - a sparse, strong edge pattern. Its MEAN
+        // beats the grain cell, its MEDIAN is 0 (most pixels are flat).
+        for y in 60..180 {
+            for x in 540..660 {
+                gray[y * w + x] = if (x + y) % 2 == 0 { 255 } else { 0 };
+            }
+        }
+        // Median scoring -> the grain cell wins; a mean would pick the
+        // block cell (origin 720-ish) instead.
+        assert_eq!(
+            pick_grain_region(&gray, 1920, 1080, (480, 270)),
+            Some((0, 0))
+        );
+    }
+
+    #[test]
+    fn a_visible_grainy_window_beats_a_noisier_night_window() {
+        let (w, h) = (1920usize, 1080usize);
+        let mut gray = vec![4u8; w * h]; // near-black base: out of the band
+                                         // Cell (0, 1): night grain (amplitude 8) - HIGH energy but
+                                         // invisible in the dark: the band rule must reject it.
+        for y in 270..540 {
+            for x in 0..480 {
+                gray[y * w + x] = if (x + y) % 2 == 0 { 12 } else { 4 };
+            }
+        }
+        // Cell (2, 0): mid-tone grain (amplitude 4, luma ~127) - LOWER
+        // energy but inside GRAIN_LUMA_BAND, so the eye can see it.
+        for y in 0..270 {
+            for x in 960..1440 {
+                gray[y * w + x] = if (x + y) % 2 == 0 { 129 } else { 125 };
+            }
+        }
+        assert_eq!(
+            pick_grain_region(&gray, 1920, 1080, (480, 270)),
+            Some((960, 0))
+        );
+    }
+
+    #[test]
+    fn the_sample_scripts_and_args_pin_the_window_the_region_and_the_format() {
+        let gray = probe_gray_vpy(Path::new("c:/v/movie.mkv"), None, 1200, Some((8, 0, 8, 0)));
+        assert!(gray.contains("clip = clip[1200:1201]"), "{gray}");
+        assert!(gray.contains("core.std.Crop(clip, left=8, top=0, right=8, bottom=0)"));
+        assert!(!gray.contains("FFT3D") && !gray.contains("Spline36"));
+        let sample = probe_sample_vpy(
+            Path::new("movie.mkv"),
+            None,
+            1200,
+            1205,
+            None,
+            &fft3d_probe_call(3.0, 5, true),
+        );
+        assert!(sample.contains("clip = clip[1200:1205]"));
+        assert!(sample.contains("FFT3D(clip, planes=[0], bt=5, sigma=3.0)"));
+        assert!(!sample.contains("Spline36")); // native resolution - ffmpeg crops
+        let ppm = probe_ppm_args(Path::new("c:/t/off.ppm"), false, (960, 540, 480, 270));
+        assert!(ppm
+            .windows(2)
+            .any(|w| { w[0] == "-vf" && w[1] == "crop=480:270:960:540,format=rgb24" }));
+        let hdr = probe_ppm_args(Path::new("o.ppm"), true, (0, 0, 2, 2));
+        assert!(hdr
+            .iter()
+            .any(|a| a.contains("tonemap=hable") && a.contains("crop=2:2:0:0,format=rgb24")));
+        let gray_args = probe_gray_args(false);
+        assert!(
+            gray_args.iter().any(|a| a == "rawvideo")
+                && gray_args.iter().any(|a| a == "format=gray")
+        );
+        let gray_hdr = probe_gray_args(true);
+        assert!(
+            gray_hdr.iter().any(|a| a == "-color_trc")
+                && gray_hdr
+                    .iter()
+                    .any(|a| a.contains("tonemap=hable") && a.ends_with("format=gray"))
+        );
+        // The refactor kept the PNG chain byte-identical (HDR yuv420p).
+        let png = probe_png_args(Path::new("c:/t/x.png"), true);
+        assert!(
+            png.iter().any(|a| a.ends_with("r=tv,format=yuv420p")),
+            "{png:?}"
+        );
     }
 
     #[test]

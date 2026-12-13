@@ -60,15 +60,6 @@ pub(crate) struct AutofitReq {
     pub pids: Arc<Mutex<Vec<u32>>>,
 }
 
-/// The finished probe: what was decided, from where, and on which frames.
-#[derive(Debug, Clone)]
-pub(crate) struct AutofitReport {
-    pub decision: af::AutoFitDecision,
-    /// True when the numbers came from `data/autofitcache` (instant).
-    pub cached: bool,
-    pub frames: Vec<u64>,
-}
-
 /// Cache-feed signature: the crop geometry and the HDR path change the
 /// measured PNGs; nothing else does (the candidates are fixed).
 fn fit_signature(crop: Option<(u32, u32, u32, u32)>, hdr: bool) -> String {
@@ -198,15 +189,18 @@ fn drain<R: std::io::Read + Send + 'static>(pipe: Option<R>) -> std::thread::Joi
     })
 }
 
-/// One PNG step: `vspipe -c y4m -e 0 <vpy> - | ffmpeg ... <png>`, both
-/// children registered and CREATE_NO_WINDOW'd (StreamedChild). Returns the
-/// PNG's byte size. Errors starting with "timed out" are worth a retry.
-fn run_png_step(
+/// One file-writing step: `vspipe -c y4m -e 0 <vpy> - | ffmpeg <args>`,
+/// both children registered and CREATE_NO_WINDOW'd (StreamedChild);
+/// `ffmpeg_args` must consume stdin and write `out` (PNG or PPM).
+/// Returns the output file's byte size. Errors starting with
+/// "timed out" are worth a retry.
+fn run_frame_step(
     req: &AutofitReq,
     slot: &PidSlot<'_>,
     vpy: &Path,
-    png: &Path,
+    out: &Path,
     budget: std::time::Duration,
+    ffmpeg_args: &[String],
 ) -> Result<u64, String> {
     let mut vs = vspipe_command(&req.vspipe, &req.vs_root);
     // `-e 0`: ffmpeg keeps only the window's first frame (-frames:v 1), so
@@ -228,7 +222,7 @@ fn run_png_step(
         .take_stdout()
         .ok_or_else(|| "vspipe has no stdout pipe".to_string())?;
     let mut ff = Command::new(&req.ffmpeg);
-    ff.args(af::probe_png_args(png, req.hdr));
+    ff.args(ffmpeg_args);
     let mut ff = essencoder_runner::StreamedChild::spawn_with_stdin(&mut ff, Some(stdout))
         .map_err(|e| format!("starting ffmpeg: {e}"))?;
     let ff_pid = ff.pid();
@@ -251,7 +245,7 @@ fn run_png_step(
             let _ = ff_err.join();
             let _ = vs_err.join();
             return Err(format!(
-                "timed out: the probe frame {png:?} made vspipe or ffmpeg freeze \
+                "timed out: the probe frame {out:?} made vspipe or ffmpeg freeze \
                  (the FFT3D GPU plugin stalls - retry the analysis later if this repeats)"
             ));
         }
@@ -272,12 +266,83 @@ fn run_png_step(
             pipe_failure(&ff_err, &vs_err)
         ));
     }
-    std::fs::metadata(png).map(|m| m.len()).map_err(|_| {
+    std::fs::metadata(out).map(|m| m.len()).map_err(|_| {
         format!(
-            "the probe PNG was not written ({})",
+            "the probe picture was not written ({})",
             pipe_failure(&ff_err, &vs_err)
         )
     })
+}
+
+/// One gray step: `vspipe -c y4m -e 0 <vpy> - | ffmpeg -f rawvideo -`,
+/// the frame's 8-bit pixels returned in memory (the sample region
+/// picker's input - ffmpeg's stdout IS the picture, drained on a helper
+/// thread like every other pipe). Plain decode, no FFT3D.
+fn run_gray_step(
+    req: &AutofitReq,
+    slot: &PidSlot<'_>,
+    vpy: &Path,
+    budget: std::time::Duration,
+) -> Result<Vec<u8>, String> {
+    let mut vs = vspipe_command(&req.vspipe, &req.vs_root);
+    vs.args(["-c", "y4m", "-e", "0"]).arg(vpy).arg("-");
+    let mut vs = essencoder_runner::StreamedChild::spawn(&mut vs)
+        .map_err(|e| format!("starting vspipe: {e}"))?;
+    let vs_pid = vs.pid();
+    if slot.register(vs_pid) {
+        let _ = vs.kill();
+        slot.forget(vs_pid);
+        return Err("cancelled".to_string());
+    }
+    let stdout = vs
+        .take_stdout()
+        .ok_or_else(|| "vspipe has no stdout pipe".to_string())?;
+    let mut ff = Command::new(&req.ffmpeg);
+    ff.args(af::probe_gray_args(req.hdr));
+    let mut ff = essencoder_runner::StreamedChild::spawn_with_stdin(&mut ff, Some(stdout))
+        .map_err(|e| format!("starting ffmpeg: {e}"))?;
+    let ff_pid = ff.pid();
+    if slot.register(ff_pid) {
+        let _ = ff.kill();
+        let _ = vs.kill();
+        slot.forget(vs_pid);
+        slot.forget(ff_pid);
+        return Err("cancelled".to_string());
+    }
+    let ff_bytes = drain(ff.take_stdout());
+    let ff_err = drain(ff.take_stderr());
+    let vs_err = drain(vs.take_stderr());
+    let ff_status = match wait_step(&mut ff, budget).map_err(|e| format!("waiting ffmpeg: {e}"))? {
+        Some(status) => status,
+        None => {
+            let _ = ff.kill();
+            let _ = vs.kill();
+            slot.forget(vs_pid);
+            slot.forget(ff_pid);
+            let _ = ff_err.join();
+            let _ = ff_bytes.join();
+            let _ = vs_err.join();
+            return Err(format!(
+                "timed out: the gray frame {vpy:?} froze (vspipe or ffmpeg)"
+            ));
+        }
+    };
+    if wait_step(&mut vs, STEP_TIMEOUT)?.is_none() {
+        let _ = vs.kill();
+    }
+    let _ = vs.wait();
+    slot.forget(vs_pid);
+    slot.forget(ff_pid);
+    let ff_err = ff_err.join().unwrap_or_default();
+    let bytes = ff_bytes.join().unwrap_or_default();
+    let vs_err = vs_err.join().unwrap_or_default();
+    if !ff_status.success() {
+        return Err(format!(
+            "ffmpeg failed on the gray frame ({})",
+            pipe_failure(&ff_err, &vs_err)
+        ));
+    }
+    Ok(bytes)
 }
 
 /// One detail step: `vspipe -j <json> <vpy>` (SSIMULACRA2 props). `None`
@@ -325,6 +390,205 @@ fn run_qual_step(
     Ok(af::parse_props_mean(&text, "_SSIMULACRA2"))
 }
 
+/// The finished probe: what was decided, from where, on which frames,
+/// and (when rendered) the 1:1 comparison pictures.
+#[derive(Debug, Clone)]
+pub(crate) struct AutofitReport {
+    pub decision: af::AutoFitDecision,
+    /// True when the numbers came from `data/autofitcache` (instant).
+    pub cached: bool,
+    pub frames: Vec<u64>,
+    pub samples: Option<AutofitSamples>,
+}
+
+/// The three 1:1 comparison pictures (order: reference, recommended,
+/// too strong) as PPM files in the cache folder, present on disk.
+#[derive(Debug, Clone)]
+pub(crate) struct AutofitSamples {
+    pub info: af::SampleInfo,
+    pub paths: [PathBuf; 3],
+}
+
+/// The 1:1 comparison pictures for the Denoise page (the user asked to
+/// SEE what the strengths do): one 480x270 window of one representative
+/// frame, three times - unfiltered reference, the recommended settings,
+/// and one sigma too strong (the below-bar case the verdict mentions).
+/// Everything renders into the temp folder first and lands in the cache
+/// dir only as a complete set (a fit's pictures never half-exist). Any
+/// oddity ends without pictures: decoration must never fail or poison a
+/// finished analysis.
+#[allow(clippy::too_many_arguments)]
+fn render_samples(
+    req: &AutofitReq,
+    slot: &PidSlot<'_>,
+    send: &(dyn Fn(WorkerEvent) + Send + Sync),
+    tmp: &Path,
+    source: &Path,
+    signature: &str,
+    picks: &[u64],
+    frames_cap: u64,
+    total: usize,
+    decision: &af::AutoFitDecision,
+) -> Option<(af::SampleInfo, [PathBuf; 3])> {
+    // The bar is at 100 % by now: the label keeps moving, the fraction
+    // stays pinned (done == total clamps).
+    let step = |label: String| {
+        send(WorkerEvent::AutofitProgress {
+            done: total,
+            total,
+            label,
+        })
+    };
+    let got = render_samples_work(
+        req, slot, send, tmp, source, signature, picks, frames_cap, total, decision,
+    );
+    if got.is_none() {
+        step(
+            "comparison pictures skipped (the render failed - the verdict is unaffected)"
+                .to_string(),
+        );
+    }
+    got
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_samples_work(
+    req: &AutofitReq,
+    slot: &PidSlot<'_>,
+    send: &(dyn Fn(WorkerEvent) + Send + Sync),
+    tmp: &Path,
+    source: &Path,
+    signature: &str,
+    picks: &[u64],
+    frames_cap: u64,
+    total: usize,
+    decision: &af::AutoFitDecision,
+) -> Option<(af::SampleInfo, [PathBuf; 3])> {
+    let (best_call, over_call, over_sigma) = af::sample_calls(decision)?;
+    let frame = af::representative_frame(picks)?;
+    let step = |label: String| {
+        send(WorkerEvent::AutofitProgress {
+            done: total,
+            total,
+            label,
+        })
+    };
+    // The window coordinates refer to the USER-CROPPED frame (the probe
+    // scripts crop before filtering, so that's what ffmpeg's crop sees).
+    let (cl, ct, cr, cb) = req.crop.unwrap_or((0, 0, 0, 0));
+    let (cw, ch) = (
+        req.width.saturating_sub(cl + cr),
+        req.height.saturating_sub(ct + cb),
+    );
+    if cw < af::SAMPLE_W || ch < af::SAMPLE_H {
+        step(format!(
+            "comparison pictures skipped (cropped frame {cw}x{ch} smaller than the window)"
+        ));
+        return None;
+    }
+    // a) Where to cut: one gray frame, the energy-maximising window.
+    let vpy = tmp.join("af-samples-gray.vpy");
+    std::fs::write(
+        &vpy,
+        af::probe_gray_vpy(source, req.index.as_deref(), frame, req.crop),
+    )
+    .ok()?;
+    step(format!("comparison pictures: locating frame {frame}"));
+    let mut gray = run_gray_step(req, slot, &vpy, STEP_TIMEOUT).ok()?;
+    for _ in 1..=2 {
+        if gray.len() as u64 != cw as u64 * ch as u64 {
+            gray = run_gray_step(req, slot, &vpy, STEP_TIMEOUT).ok()?;
+        } else {
+            break;
+        }
+    }
+    if gray.len() as u64 != cw as u64 * ch as u64 {
+        return None; // a truncated frame is not a basis for choosing
+    }
+    let (x, y) = af::pick_grain_region(&gray, cw, ch, (af::SAMPLE_W, af::SAMPLE_H))?;
+    let region = (x, y, af::SAMPLE_W, af::SAMPLE_H);
+    // b) The "too strong" caption's number: sigma 3 was measured by the
+    //    real probe; sigma 4 (a sigma-3 verdict) gets the same detail
+    //    check run for it, so the page can quote a real score.
+    let over_qual = if over_sigma <= 3.0 {
+        decision.qual_y3
+    } else if req.vship_dll.is_file() {
+        let mut scores = Vec::new();
+        for &f in picks {
+            if req.cancel.is_cancelled() {
+                return None;
+            }
+            step(format!("detail check on frame {f} (sigma {over_sigma:.0})"));
+            let vpy = tmp.join(format!("af-{f}-over-q.vpy"));
+            let end = (f + 5).min(frames_cap);
+            std::fs::write(
+                &vpy,
+                af::probe_qual_vpy(source, req.index.as_deref(), f, end, req.crop, &over_call),
+            )
+            .ok()?;
+            let json = tmp.join(format!("af-{f}-over-q.json"));
+            let _ = std::fs::remove_file(&json);
+            let mut got = run_qual_step(req, slot, &vpy, &json);
+            for _ in 1..=2 {
+                if !matches!(&got, Err(why) if why.starts_with("timed out")) {
+                    break;
+                }
+                got = run_qual_step(req, slot, &vpy, &json);
+            }
+            if let Ok(Some(v)) = got {
+                scores.push(v);
+            }
+        }
+        if scores.is_empty() {
+            None
+        } else {
+            Some(scores.iter().sum::<f64>() / scores.len() as f64)
+        }
+    } else {
+        None
+    };
+    // c) The three pictures: same window, three strengths.
+    let kinds: [(&str, &str); 3] = [("off", ""), ("best", &best_call), ("over", &over_call)];
+    let mut paths = [PathBuf::new(), PathBuf::new(), PathBuf::new()];
+    for (i, (kind, call)) in kinds.into_iter().enumerate() {
+        if req.cancel.is_cancelled() {
+            return None;
+        }
+        step(format!("comparison picture {kind} ({} of 3)", i + 1));
+        let vpy = tmp.join(format!("af-samples-{kind}.vpy"));
+        let end = (frame + 5).min(frames_cap);
+        std::fs::write(
+            &vpy,
+            af::probe_sample_vpy(source, req.index.as_deref(), frame, end, req.crop, call),
+        )
+        .ok()?;
+        let ppm = tmp.join(format!("af-samples-{kind}.ppm"));
+        let args = af::probe_ppm_args(&ppm, req.hdr, region);
+        let mut got = run_frame_step(req, slot, &vpy, &ppm, STEP_TIMEOUT, &args);
+        for _ in 1..=2 {
+            if !matches!(&got, Err(why) if why.starts_with("timed out")) {
+                break;
+            }
+            got = run_frame_step(req, slot, &vpy, &ppm, STEP_TIMEOUT, &args);
+        }
+        got.ok()?;
+        paths[i] = autofitcache::sample_path(&req.cache_dir, source, signature, kind);
+    }
+    std::fs::create_dir_all(&req.cache_dir).ok()?;
+    for (kind, dest) in kinds.iter().zip(paths.iter()) {
+        std::fs::copy(tmp.join(format!("af-samples-{}.ppm", kind.0)), dest).ok()?;
+    }
+    Some((
+        af::SampleInfo {
+            frame,
+            region: [x, y, af::SAMPLE_W, af::SAMPLE_H],
+            over_sigma,
+            over_qual,
+        },
+        paths,
+    ))
+}
+
 /// Runs the whole probe synchronously; progress and the final verdict go
 /// through `send` (`AutofitProgress` / `AutofitDone`). Returns the report
 /// too so the headless CLI needs no channel.
@@ -363,10 +627,21 @@ pub(crate) fn run(
     // 0. The cache answers instantly - and a "clean film, skip the
     //    filter" verdict IS the analysis result, so it is cached too.
     if let Some(fit) = autofitcache::lookup(&req.cache_dir, &source, &tools, &sig) {
+        // The pictures belong to the entry: serve them while the files
+        // are there (a hand-cleaned folder simply means no pictures).
+        let samples = fit.samples.as_ref().and_then(|info| {
+            let paths: [PathBuf; 3] = ["off", "best", "over"]
+                .map(|kind| autofitcache::sample_path(&req.cache_dir, &source, &sig, kind));
+            paths.iter().all(|p| p.is_file()).then(|| AutofitSamples {
+                info: info.clone(),
+                paths,
+            })
+        });
         let report = AutofitReport {
             decision: fit.decision,
             cached: true,
             frames: fit.measurements.frames,
+            samples,
         };
         send(WorkerEvent::AutofitDone(Ok(report.clone())));
         return Ok(report);
@@ -510,7 +785,8 @@ pub(crate) fn run(
             // a fresh vspipe gets through (measured: 3-minute freeze, then
             // the identical step in 2 s). Retry twice before failing the
             // analysis - no frame is skipped, a frozen step is redone.
-            let mut size = run_png_step(req, &slot, &vpy, &png_path, budget);
+            let ff_args = af::probe_png_args(&png_path, req.hdr);
+            let mut size = run_frame_step(req, &slot, &vpy, &png_path, budget, &ff_args);
             for attempt in 1..=2 {
                 if !matches!(&size, Err(why) if why.starts_with("timed out")) {
                     break;
@@ -522,7 +798,7 @@ pub(crate) fn run(
                         "frame {frame} ({name}): the GPU plugin froze - fresh attempt {attempt}/2"
                     ),
                 });
-                size = run_png_step(req, &slot, &vpy, &png_path, STEP_TIMEOUT);
+                size = run_frame_step(req, &slot, &vpy, &png_path, STEP_TIMEOUT, &ff_args);
             }
             let size = size.map_err(|why| {
                 if why.starts_with("timed out") {
@@ -601,6 +877,16 @@ pub(crate) fn run(
         qual_y3,
     };
     let decision = af::decide(&m);
+    // 4b. The 1:1 comparison pictures (cached with the fit): reference /
+    //     recommended / one step too strong. Optional by design - every
+    //     failure path just ends without them, clean films have nothing
+    //     to compare ("no denoiser" IS the advice).
+    let samples = render_samples(
+        req, &slot, send, &tmp, &source, &sig, &picks, frames_cap, total, &decision,
+    );
+    if req.cancel.is_cancelled() {
+        return Err("cancelled".to_string());
+    }
     if autofitcache::store(
         &req.cache_dir,
         &source,
@@ -609,6 +895,7 @@ pub(crate) fn run(
         &autofitcache::Fit {
             measurements: m,
             decision: decision.clone(),
+            samples: samples.as_ref().map(|(info, _)| info.clone()),
         },
     )
     .is_err()
@@ -620,6 +907,7 @@ pub(crate) fn run(
         decision,
         cached: false,
         frames: picks,
+        samples: samples.map(|(info, paths)| AutofitSamples { info, paths }),
     };
     send(WorkerEvent::AutofitDone(Ok(report.clone())));
     Ok(report)
@@ -637,6 +925,19 @@ pub(crate) struct AutofitState {
     pub error: Option<String>,
     pub cancel: Arc<essencoder_runner::Cancel>,
     pub pids: Arc<Mutex<Vec<u32>>>,
+    /// The report's comparison pictures, loaded as textures (keyed by
+    /// the entry's reference picture, see `load_autofit_sample_tex`).
+    pub sample_tex: Option<AutofitSampleTex>,
+    pub sample_key: Option<std::path::PathBuf>,
+}
+
+/// The three comparison textures, one per picture - any may be missing
+/// (e.g. an entry whose pictures were deleted by hand).
+#[derive(Default)]
+pub(crate) struct AutofitSampleTex {
+    pub off: Option<egui::TextureHandle>,
+    pub best: Option<egui::TextureHandle>,
+    pub over: Option<egui::TextureHandle>,
 }
 
 impl AutofitState {
@@ -651,6 +952,37 @@ impl AutofitState {
 }
 
 impl EssenCoderApp {
+    /// Load a report's comparison PPMs into textures (Denoise page).
+    /// Missing or broken files simply leave that picture out; the key is
+    /// recorded even on a full failure so a vanished folder does not get
+    /// re-read every frame.
+    pub(super) fn load_autofit_sample_tex(
+        &mut self,
+        ctx: &egui::Context,
+        samples: &AutofitSamples,
+    ) {
+        let mut tex = AutofitSampleTex::default();
+        for (slot, path) in [&mut tex.off, &mut tex.best, &mut tex.over]
+            .into_iter()
+            .zip(&samples.paths)
+        {
+            *slot = std::fs::read(path)
+                .ok()
+                .and_then(|bytes| essencoder_core::crop::parse_ppm(&bytes))
+                .map(|f| {
+                    let image =
+                        egui::ColorImage::from_rgb([f.width as usize, f.height as usize], &f.rgb);
+                    ctx.load_texture(
+                        "essencoder-autofit-sample",
+                        image,
+                        egui::TextureOptions::NEAREST,
+                    )
+                });
+        }
+        self.encode.autofit.sample_tex = Some(tex);
+        self.encode.autofit.sample_key = Some(samples.paths[0].clone());
+    }
+
     /// Launch the auto FFT3D probe on a worker thread (Denoise page
     /// button). Every tool path is captured now, so the thread touches
     /// no GUI state; the verdict arrives as `WorkerEvent::AutofitDone`.
@@ -703,6 +1035,8 @@ impl EssenCoderApp {
         st.label = "starting...".to_string();
         st.error = None;
         st.report = None;
+        st.sample_tex = None;
+        st.sample_key = None;
         st.cancel = Arc::new(essencoder_runner::Cancel::new());
         let req = AutofitReq {
             ffmpeg,

@@ -229,6 +229,28 @@ pub(crate) fn run_autofit(source: &Path, crop: Option<(u32, u32, u32, u32)>) -> 
                     .join("+")
             );
             println!("AUTOFIT reason: {}", d.reason);
+            if let Some(s) = &report.samples {
+                // Machine line for test-autofit.ps1: the 1:1 comparison
+                // pictures on disk (off, best, over - in that order).
+                println!(
+                    "AUTOFIT samples frame={} region={},{},{}x{} over_sigma={} over_qual={} files={}",
+                    s.info.frame,
+                    s.info.region[0],
+                    s.info.region[1],
+                    s.info.region[2],
+                    s.info.region[3],
+                    s.info.over_sigma,
+                    s.info.over_qual.map_or_else(
+                        || "n/a".to_string(),
+                        |v| format!("{v:.1}")
+                    ),
+                    s.paths
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                );
+            }
             0
         }
         Err(why) => {
