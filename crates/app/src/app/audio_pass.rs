@@ -209,7 +209,19 @@ pub(crate) fn run(
         }
     }
     if missing.is_empty() {
+        if !ready.is_empty() {
+            send(WorkerEvent::EncodeLine(format!(
+                "audio: {} track(s) reused from the Opus cache",
+                ready.len()
+            )));
+        }
         return Ok(ready); // the cache answered for everything: no child runs at all
+    }
+    if !ready.is_empty() {
+        send(WorkerEvent::EncodeLine(format!(
+            "audio: {} track(s) reused from the Opus cache",
+            ready.len()
+        )));
     }
     let stages_per_track = 2 + usize::from(req.opus.normalize);
     let total = missing.len() * stages_per_track;

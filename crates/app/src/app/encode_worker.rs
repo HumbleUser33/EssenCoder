@@ -1246,15 +1246,17 @@ pub(crate) fn spawn_worker(
                     match result {
                         Some(Ok(tracks)) => {
                             if !tracks.is_empty() {
-                                log.line(&format!(
-                                    "audio: {} track(s) ready for the mux",
-                                    tracks.len()
-                                ));
+                                let msg =
+                                    format!("audio: {} track(s) ready for the mux", tracks.len());
+                                log.line(&msg);
+                                send(WorkerEvent::EncodeLine(msg));
                             }
                             tracks
                         }
                         Some(Err(why)) => {
-                            log.line(&format!("audio fell back to copies: {why}"));
+                            let msg = format!("audio fell back to copies: {why}");
+                            log.line(&msg);
+                            send(WorkerEvent::EncodeLine(msg));
                             audio_why =
                                 Some(format!("{why} - the source tracks are muxed as copies"));
                             Vec::new()

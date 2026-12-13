@@ -1587,6 +1587,9 @@ pub fn opus_encode_args(
     if !s.phase_inversion {
         args.extend(["-apply_phase_inv".to_string(), "false".to_string()]);
     }
+    // Explicit muxer: the caller writes into a staged cache name
+    // (`opus-<hash>.opus.tmp-<pid>`) whose extension ffmpeg cannot guess.
+    args.extend(["-f".to_string(), "opus".to_string()]);
     args.push(out_opus.display().to_string());
     args
 }
@@ -1954,6 +1957,7 @@ Output Integrated:   -24.0 LUFS
         assert!(base.contains("-vbr on"), "{base}");
         assert!(base.contains("-application audio"), "{base}");
         assert!(base.contains("-frame_duration 20"), "{base}");
+        assert!(base.contains("-f opus"), "{base}"); // the staged cache name has no guessable extension
         assert!(!base.contains("-packet_loss"), "{base}");
         assert!(!base.contains("apply_phase_inv"), "{base}"); // on is the codec default
         let s = crate::encode::OpusSettings {
