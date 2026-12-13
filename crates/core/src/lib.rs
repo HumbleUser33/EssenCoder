@@ -18,6 +18,7 @@ pub mod ivf;
 pub mod job;
 pub mod lineio;
 pub mod manifest;
+pub mod opuscache;
 pub mod probe;
 pub mod profiles;
 pub mod progress;

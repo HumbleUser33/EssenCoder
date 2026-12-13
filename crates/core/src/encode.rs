@@ -325,6 +325,10 @@ pub struct AudioSettings {
     pub mode: AudioMode,
     /// Only meaningful in `Select` mode.
     pub tracks: Vec<AudioTrack>,
+    /// The optional Opus re-encode of the chosen tracks (also only
+    /// meaningful in `Select` mode; files written before it existed load
+    /// as "copy", exactly like the old app behaved).
+    pub opus: OpusSettings,
 }
 
 impl AudioSettings {
@@ -334,6 +338,121 @@ impl AudioSettings {
     pub fn prune_to(&mut self, stream_indexes: impl Fn(u32) -> bool) {
         self.tracks.retain(|t| stream_indexes(t.stream_index));
     }
+}
+
+/// Rate mode of the Opus encoder (StaxRip: Mode). VBR is the codec's
+/// default and StaxRip's; CBR exists for strict streaming setups.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OpusRateMode {
+    #[default]
+    Vbr,
+    /// Constrained VBR (opusenc `--cvbr`): VBR capped at the bitrate.
+    Cvbr,
+    /// Constant bitrate (opusenc `--hard-cbr`).
+    Cbr,
+}
+
+/// Tuning preset of the Opus encoder (StaxRip: Tune). ffmpeg's libopus
+/// exposes an application type: audio is the faithful default (what both
+/// Auto and Music mean), voip the speech-optimized mode.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OpusTune {
+    #[default]
+    Auto,
+    Music,
+    Speech,
+}
+
+/// Channel layout fed to the encoder (StaxRip: Downmix). The downmix
+/// itself happens in the FLAC step with `-ac`, exactly like StaxRip's
+/// `ConvertFF` does it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OpusDownmix {
+    #[default]
+    Original,
+    Mono,
+    Stereo,
+}
+
+/// Loudnorm target of the normalize step: StaxRip's own defaults, read
+/// from its `AudioProfile.vb` (`ffmpegLoudnormIntegrated = -24`,
+/// `ffmpegLoudnormTruePeak = -2`, `ffmpegLoudnormLRA = 7`).
+pub const LOUDNORM_I: f64 = -24.0;
+/// See [`LOUDNORM_I`].
+pub const LOUDNORM_TP: f64 = -2.0;
+/// See [`LOUDNORM_I`].
+pub const LOUDNORM_LRA: f64 = 7.0;
+
+fn default_true() -> bool {
+    true
+}
+
+/// The "Encode to Opus" choice (StaxRip method: measure loudness on the
+/// source, convert to FLAC with the measured loudnorm applied, then FLAC
+/// to Opus). Only the `Select` mode uses it, and only when `reencode`
+/// is on - the old copy-everything behavior stays the default.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OpusSettings {
+    /// Re-encode the chosen tracks to Opus instead of copying them.
+    /// Default off: profiles and queue files written before this feature
+    /// keep copying their tracks.
+    #[serde(default)]
+    pub reencode: bool,
+    /// Opus bitrate in kbit/s; 0 = auto by channel count
+    /// (mono 96, stereo 160, 5.1 and above 250 - the 250 the user
+    /// standardizes on for 5.1, scaled down where it would be wasted).
+    #[serde(default)]
+    pub bitrate_kbps: u32,
+    pub mode: OpusRateMode,
+    pub tune: OpusTune,
+    /// Frame duration in ms (2.5..60, the codec's own values; 20 = the
+    /// default everywhere, StaxRip included).
+    #[serde(default = "default_opus_frame_ms")]
+    pub frame_ms: f64,
+    /// Expected packet loss in % (opusenc `--expect-loss`); 0 = off.
+    #[serde(default)]
+    pub packet_loss: u32,
+    pub downmix: OpusDownmix,
+    /// Loudness-normalize to [`LOUDNORM_I`] LUFS (StaxRip ships this on
+    /// by default; off keeps the source volume).
+    #[serde(default = "default_true")]
+    pub normalize: bool,
+    /// Intensity-stereo phase inversion (on = the libopus and StaxRip
+    /// default; only turning it off changes the command).
+    #[serde(default = "default_true")]
+    pub phase_inversion: bool,
+}
+
+fn default_opus_frame_ms() -> f64 {
+    20.0
+}
+
+impl Default for OpusSettings {
+    fn default() -> Self {
+        Self {
+            reencode: false,
+            bitrate_kbps: 0,
+            mode: OpusRateMode::default(),
+            tune: OpusTune::default(),
+            frame_ms: default_opus_frame_ms(),
+            packet_loss: 0,
+            downmix: OpusDownmix::default(),
+            normalize: true,
+            phase_inversion: true,
+        }
+    }
+}
+
+/// The four numbers the loudnorm summary pass prints (StaxRip reads the
+/// same four lines): applying them in the conversion pass is what makes
+/// two-pass loudnorm deterministic instead of re-analysing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LoudnormMeasured {
+    pub input_i: f64,
+    pub input_tp: f64,
+    pub input_lra: f64,
+    pub input_thresh: f64,
 }
 
 /// Everything the settings pages expose (AV1, Grain, Auto-Boost, filters,
@@ -1229,6 +1348,220 @@ fn itsoffset_secs(ms: i32) -> String {
     format!("{sign}{}.{:03}", ms / 1000, ms % 1000)
 }
 
+/// Opus bitrate for one track (kbit/s): the manual value when > 0, else
+/// auto by channel count - mono 96, stereo 160, 5.1 and above 250 (the
+/// 250 the user standardizes on for 5.1, scaled down where it would only
+/// bloat the file). An unknown channel count assumes stereo: a smaller
+/// file beats an over-sized guess.
+pub fn opus_bitrate_kbps(s: &OpusSettings, channels: Option<u32>) -> u32 {
+    if s.bitrate_kbps > 0 {
+        return s.bitrate_kbps;
+    }
+    match channels.unwrap_or(2) {
+        0 | 1 => 96,
+        2 => 160,
+        _ => 250,
+    }
+}
+
+/// Loudness number without a trailing ".0" (ffmpeg parses "-24" like
+/// "-24.0"; the log reads better and the command stays short).
+fn fmt_lufs(v: f64) -> String {
+    if v.fract() == 0.0 {
+        format!("{}", v as i64)
+    } else {
+        format!("{v}")
+    }
+}
+
+/// The `loudnorm` filter string: without measured values this is the
+/// step-1 summary pass (StaxRip's `NormalizeFF`); with them it is the
+/// deterministic conversion pass that applies exactly what was measured
+/// (StaxRip's `GetLoudNormArgs`, same argument order).
+fn loudnorm_af(measured: Option<LoudnormMeasured>) -> String {
+    let mut af = format!(
+        "loudnorm=I={}:TP={}:LRA={}",
+        fmt_lufs(LOUDNORM_I),
+        fmt_lufs(LOUDNORM_TP),
+        fmt_lufs(LOUDNORM_LRA)
+    );
+    if let Some(m) = measured {
+        af.push_str(&format!(
+            ":measured_I={}:measured_TP={}:measured_LRA={}:measured_thresh={}",
+            fmt_lufs(m.input_i),
+            fmt_lufs(m.input_tp),
+            fmt_lufs(m.input_lra),
+            fmt_lufs(m.input_thresh)
+        ));
+    }
+    af.push_str(":print_format=summary");
+    af
+}
+
+/// Step 1 of the StaxRip method ("Find Gain"): read the whole chosen
+/// track through `loudnorm` and discard it (`-f null NUL`) - its summary
+/// lands on stderr for [`parse_loudnorm_summary`]. Track selection uses
+/// the absolute ffprobe stream index, exactly like the mux maps it.
+pub fn loudnorm_measure_args(source: &std::path::Path, stream_index: u32) -> Vec<String> {
+    vec![
+        "-hide_banner".to_string(),
+        "-i".to_string(),
+        source.display().to_string(),
+        "-map".to_string(),
+        format!("0:{stream_index}"),
+        "-sn".to_string(),
+        "-vn".to_string(),
+        "-af".to_string(),
+        loudnorm_af(None),
+        "-f".to_string(),
+        "null".to_string(),
+        "NUL".to_string(),
+    ]
+}
+
+/// One `key: value` grabber from ffmpeg's loudnorm summary text.
+fn grab_f64(text: &str, key: &str) -> Option<f64> {
+    let rest = &text[text.find(key)? + key.len()..];
+    rest.split_whitespace().next()?.parse().ok()
+}
+
+/// The four "Input ..." numbers of a loudnorm summary (the same values
+/// StaxRip's `NormalizeFF` regexes grab). All four or nothing: half a
+/// measurement applied would shift the volume on a guess.
+pub fn parse_loudnorm_summary(text: &str) -> Option<LoudnormMeasured> {
+    Some(LoudnormMeasured {
+        input_i: grab_f64(text, "Input Integrated:")?,
+        input_tp: grab_f64(text, "Input True Peak:")?,
+        input_lra: grab_f64(text, "Input LRA:")?,
+        input_thresh: grab_f64(text, "Input Threshold:")?,
+    })
+}
+
+/// Step 2 of the StaxRip method ("Convert to FLAC"): decode the chosen
+/// track to FLAC, applying the measured loudnorm when normalize ran and
+/// the `-ac` downmix when one was chosen - the sample rate is left
+/// untouched here (FLAC stores anything; libopus resamples in step 3
+/// only if it must, e.g. a 44.1 kHz source to its 48 kHz).
+pub fn opus_flac_args(
+    source: &std::path::Path,
+    stream_index: u32,
+    measured: Option<LoudnormMeasured>,
+    downmix: OpusDownmix,
+    out_flac: &std::path::Path,
+) -> Vec<String> {
+    let mut args = vec![
+        "-y".to_string(),
+        "-hide_banner".to_string(),
+        "-i".to_string(),
+        source.display().to_string(),
+        "-map".to_string(),
+        format!("0:{stream_index}"),
+    ];
+    if let Some(m) = measured {
+        args.extend(["-af".to_string(), loudnorm_af(Some(m))]);
+    }
+    match downmix {
+        OpusDownmix::Original => {}
+        OpusDownmix::Mono => args.extend(["-ac".to_string(), "1".to_string()]),
+        OpusDownmix::Stereo => args.extend(["-ac".to_string(), "2".to_string()]),
+    }
+    args.extend([
+        "-c:a".to_string(),
+        "flac".to_string(),
+        out_flac.display().to_string(),
+    ]);
+    args
+}
+
+/// Step 3 of the StaxRip method ("FLAC to Opus") with ffmpeg's libopus -
+/// the encoder StaxRip itself migrated its new Opus profiles to. Option
+/// mapping verified against the bundled `ffmpeg -h encoder=libopus`;
+/// the codec fixes complexity at 10 ("best", StaxRip's default too), so
+/// StaxRip's Quality/Complexity fields have no counterpart and none is
+/// needed. Frame duration and application are always explicit: the
+/// Encode-page command preview then mirrors the UI one-for-one.
+pub fn opus_encode_args(
+    flac: &std::path::Path,
+    out_opus: &std::path::Path,
+    s: &OpusSettings,
+    channels: Option<u32>,
+) -> Vec<String> {
+    let mut args = vec![
+        "-y".to_string(),
+        "-hide_banner".to_string(),
+        "-i".to_string(),
+        flac.display().to_string(),
+        "-c:a".to_string(),
+        "libopus".to_string(),
+        "-b:a".to_string(),
+        format!("{}k", opus_bitrate_kbps(s, channels)),
+        "-vbr".to_string(),
+        match s.mode {
+            OpusRateMode::Vbr => "on",
+            OpusRateMode::Cvbr => "constrained",
+            OpusRateMode::Cbr => "off",
+        }
+        .to_string(),
+        "-application".to_string(),
+        match s.tune {
+            OpusTune::Speech => "voip",
+            OpusTune::Auto | OpusTune::Music => "audio",
+        }
+        .to_string(),
+        "-frame_duration".to_string(),
+        fmt_lufs(s.frame_ms),
+    ];
+    if s.packet_loss > 0 {
+        args.extend([
+            "-packet_loss".to_string(),
+            s.packet_loss.clamp(0, 100).to_string(),
+        ]);
+    }
+    if !s.phase_inversion {
+        args.extend(["-apply_phase_inv".to_string(), "false".to_string()]);
+    }
+    args.push(out_opus.display().to_string());
+    args
+}
+
+/// The delay in ms a track name carries - releases label tracks like
+/// `"EAC3 6ch 48kHz 768Kbps 17ms English (...) {BTM DDP5.1 Atmos}.eac3"`.
+/// Finds a digit run (with an optional sign) followed by `ms`, bounded
+/// so ordinary words never match: `Atmos` (letter before `ms`, no
+/// digits), `48kHz`, `768Kbps` (no `ms`) stay invisible, and a letter or
+/// digit glued after `ms` (`17msx`) rejects the candidate. The first
+/// match wins; a sign only counts after a non-alphanumeric (`-24 ms`
+/// yes, `1-24ms` no). Values are not clamped - the mux accepts any.
+pub fn delay_from_name(text: &str) -> Option<i32> {
+    let b = text.as_bytes();
+    let mut i = 0;
+    while i + 1 < b.len() {
+        if (b[i] | 0x20) == b'm' && (b[i + 1] | 0x20) == b's' {
+            // The "ms" must end a word.
+            if i + 2 == b.len() || !b[i + 2].is_ascii_alphanumeric() {
+                // Optional spaces, then digits, then a word boundary.
+                let mut j = i;
+                while j > 0 && b[j - 1] == b' ' {
+                    j -= 1;
+                }
+                let d_end = j;
+                while j > 0 && b[j - 1].is_ascii_digit() {
+                    j -= 1;
+                }
+                let has_sign = j > 0 && b[j - 1] == b'-';
+                let word_start = j - usize::from(has_sign);
+                if j < d_end && (word_start == 0 || !b[word_start - 1].is_ascii_alphanumeric()) {
+                    let digits = &text[j..d_end];
+                    let value: i32 = digits.parse().ok()?;
+                    return Some(if has_sign { -value } else { value });
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1271,6 +1604,7 @@ mod tests {
         let none = AudioSettings {
             mode: AudioMode::None,
             tracks: Vec::new(),
+            opus: Default::default(),
         };
         let args = build_mux_args(v, s, o, &none, &[]).join(" ");
         assert!(!args.contains("1:a?"), "{args}");
@@ -1294,6 +1628,7 @@ mod tests {
                     delay_ms: -100,
                 },
             ],
+            opus: Default::default(),
         };
         let args = build_mux_args(v, s, o, &sel, &[]).join(" ");
         assert_eq!(
@@ -1315,6 +1650,7 @@ mod tests {
         let empty = AudioSettings {
             mode: AudioMode::Select,
             tracks: Vec::new(),
+            opus: Default::default(),
         };
         let args = build_mux_args(v, s, o, &empty, &[]).join(" ");
         // No audio map at all; only the video and the blanket subtitle map.
@@ -1384,6 +1720,180 @@ mod tests {
     }
 
     #[test]
+    fn opus_bitrate_is_auto_by_channel_count_or_manual() {
+        let auto = crate::encode::OpusSettings::default();
+        assert_eq!(opus_bitrate_kbps(&auto, Some(1)), 96);
+        assert_eq!(opus_bitrate_kbps(&auto, Some(2)), 160);
+        assert_eq!(opus_bitrate_kbps(&auto, Some(6)), 250); // 5.1
+        assert_eq!(opus_bitrate_kbps(&auto, Some(8)), 250); // 7.1
+                                                            // A probe that did not report channels assumes stereo.
+        assert_eq!(opus_bitrate_kbps(&auto, None), 160);
+        let manual = crate::encode::OpusSettings {
+            bitrate_kbps: 192,
+            ..Default::default()
+        };
+        assert_eq!(opus_bitrate_kbps(&manual, Some(6)), 192);
+    }
+
+    #[test]
+    fn loudnorm_measure_runs_the_summary_pass_over_one_track() {
+        let a = loudnorm_measure_args(std::path::Path::new(r"C:\v\movie.mkv"), 1).join(" ");
+        assert!(a.contains(r#"-i C:\v\movie.mkv"#), "{a}");
+        assert!(a.contains("-map 0:1"), "{a}");
+        assert!(a.contains("-sn -vn"), "{a}");
+        // The measurement pass: targets but no measured_* yet.
+        assert!(
+            a.contains("loudnorm=I=-24:TP=-2:LRA=7:print_format=summary"),
+            "{a}"
+        );
+        assert!(!a.contains("measured_I"), "{a}");
+        assert!(a.ends_with("-f null NUL"), "{a}");
+    }
+
+    #[test]
+    fn the_loudnorm_summary_parses_like_staxrip_reads_it() {
+        // Real summary shape (the lines ffmpeg prints with print_format=summary).
+        let text = "
+[Parsed_loudnorm_0 @ 000001d5034d1340]
+Input Integrated:    -23.1 LUFS
+Input True Peak:      -3.4 dBTP
+Input LRA:             5.2 LU
+Input Threshold:     -33.9 LUFS
+Output Integrated:   -24.0 LUFS
+";
+        let m = parse_loudnorm_summary(text).unwrap();
+        assert_eq!(m.input_i, -23.1);
+        assert_eq!(m.input_tp, -3.4);
+        assert_eq!(m.input_lra, 5.2);
+        assert_eq!(m.input_thresh, -33.9);
+        // Half a measurement is no measurement: nothing is applied on a guess.
+        assert!(parse_loudnorm_summary("Input Integrated: -23.1 LUFS").is_none());
+        assert!(parse_loudnorm_summary("").is_none());
+    }
+
+    #[test]
+    fn flac_step_applies_the_measured_loudnorm_and_the_downmix() {
+        let p = std::path::Path::new;
+        let m = LoudnormMeasured {
+            input_i: -23.1,
+            input_tp: -3.4,
+            input_lra: 5.2,
+            input_thresh: -33.9,
+        };
+        let a = opus_flac_args(
+            p(r"C:\v\m.mkv"),
+            2,
+            Some(m),
+            OpusDownmix::Original,
+            p("a.flac"),
+        )
+        .join(" ");
+        assert!(a.contains("-map 0:2"), "{a}");
+        assert!(
+            a.contains("loudnorm=I=-24:TP=-2:LRA=7:measured_I=-23.1:measured_TP=-3.4:measured_LRA=5.2:measured_thresh=-33.9"),
+            "{a}"
+        );
+        assert!(!a.contains("-ac "), "{a}");
+        assert!(a.ends_with("-c:a flac a.flac"), "{a}");
+        let s =
+            opus_flac_args(p(r"C:\v\m.mkv"), 2, None, OpusDownmix::Stereo, p("a.flac")).join(" ");
+        assert!(!s.contains("loudnorm"), "{s}"); // no measurement -> no normalize applied
+        assert!(s.contains("-ac 2"), "{s}");
+        let m1 =
+            opus_flac_args(p(r"C:\v\m.mkv"), 2, None, OpusDownmix::Mono, p("a.flac")).join(" ");
+        assert!(m1.contains("-ac 1"), "{m1}");
+    }
+
+    #[test]
+    fn opus_step_maps_every_ui_option_to_the_verified_libopus_flag() {
+        let p = std::path::Path::new;
+        let base =
+            opus_encode_args(p("a.flac"), p("a.opus"), &Default::default(), Some(6)).join(" ");
+        assert!(base.contains("-c:a libopus"), "{base}");
+        assert!(base.contains("-b:a 250k"), "{base}"); // auto for 5.1
+        assert!(base.contains("-vbr on"), "{base}");
+        assert!(base.contains("-application audio"), "{base}");
+        assert!(base.contains("-frame_duration 20"), "{base}");
+        assert!(!base.contains("-packet_loss"), "{base}");
+        assert!(!base.contains("apply_phase_inv"), "{base}"); // on is the codec default
+        let s = crate::encode::OpusSettings {
+            mode: OpusRateMode::Cvbr,
+            tune: OpusTune::Speech,
+            frame_ms: 10.0,
+            packet_loss: 5,
+            phase_inversion: false,
+            ..Default::default()
+        };
+        let a = opus_encode_args(p("a.flac"), p("a.opus"), &s, Some(2)).join(" ");
+        assert!(a.contains("-b:a 160k"), "{a}");
+        assert!(a.contains("-vbr constrained"), "{a}");
+        assert!(a.contains("-application voip"), "{a}");
+        assert!(a.contains("-frame_duration 10"), "{a}");
+        assert!(a.contains("-packet_loss 5"), "{a}");
+        assert!(a.contains("-apply_phase_inv false"), "{a}");
+        let cbr = opus_encode_args(
+            p("a.flac"),
+            p("a.opus"),
+            &crate::encode::OpusSettings {
+                mode: OpusRateMode::Cbr,
+                frame_ms: 2.5,
+                ..Default::default()
+            },
+            Some(1),
+        )
+        .join(" ");
+        assert!(cbr.contains("-vbr off"), "{cbr}");
+        assert!(cbr.contains("-b:a 96k"), "{cbr}");
+        assert!(cbr.contains("-frame_duration 2.5"), "{cbr}");
+    }
+
+    #[test]
+    fn the_delay_written_in_a_track_name_is_found_and_words_are_not() {
+        // The user's exact release label.
+        assert_eq!(
+            delay_from_name(
+                "EAC3 6ch 48kHz 768Kbps 17ms English (ID1_[en] (English) 17ms {BTM DDP5.1 Atmos}.eac3)"
+            ),
+            Some(17)
+        );
+        assert_eq!(delay_from_name("768Kbps 17 ms stereo"), Some(17)); // space form
+        assert_eq!(delay_from_name("German -24 ms"), Some(-24)); // signed
+        assert_eq!(delay_from_name("delay=+30ms"), Some(30)); // '+' is no sign, just 30
+        assert_eq!(delay_from_name("commentary 250ms track"), Some(250));
+        // Never a plain word or a rate:
+        assert_eq!(delay_from_name("BTM DDP5.1 Atmos"), None);
+        assert_eq!(delay_from_name("6ch 48kHz 768Kbps"), None);
+        assert_eq!(delay_from_name("1080msx"), None); // glued letter after ms
+        assert_eq!(delay_from_name("abc17ms"), None); // glued letter before digits
+        assert_eq!(delay_from_name(""), None);
+        assert_eq!(delay_from_name("17ms"), Some(17)); // whole string
+    }
+
+    #[test]
+    fn opus_settings_defaults_survive_old_files() {
+        // An AudioSettings JSON written before the feature (no "opus" key).
+        let old: crate::encode::AudioSettings =
+            serde_json::from_str(r#"{"mode":"Select","tracks":[{"stream_index":1,"delay_ms":0}]}"#)
+                .unwrap();
+        assert!(!old.opus.reencode); // copies, like the old app did
+        assert!(old.opus.normalize); // StaxRip's default for when it IS used
+        assert!(old.opus.phase_inversion);
+        assert_eq!(old.opus.frame_ms, 20.0);
+        // And an explicit partial opus block keeps its values + defaults.
+        let part: crate::encode::AudioSettings = serde_json::from_str(
+            r#"{"mode":"Select","tracks":[],"opus":{"reencode":true,"bitrate_kbps":256}}"#,
+        )
+        .unwrap();
+        assert!(part.opus.reencode);
+        assert_eq!(part.opus.bitrate_kbps, 256);
+        assert!(part.opus.normalize);
+        // Round trip keeps everything.
+        let json = serde_json::to_string(&part).unwrap();
+        let back: crate::encode::AudioSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, part);
+    }
+
+    #[test]
     fn audio_settings_survive_json_and_legacy_files() {
         let sel = AudioSettings {
             mode: AudioMode::Select,
@@ -1391,6 +1901,7 @@ mod tests {
                 stream_index: 3,
                 delay_ms: -250,
             }],
+            opus: Default::default(),
         };
         let json = serde_json::to_string(&sel).unwrap();
         assert_eq!(serde_json::from_str::<AudioSettings>(&json).unwrap(), sel);
@@ -1415,6 +1926,7 @@ mod tests {
                     delay_ms: 0,
                 },
             ],
+            opus: Default::default(),
         };
         a.prune_to(|i| i < 5);
         assert_eq!(a.tracks.len(), 1);

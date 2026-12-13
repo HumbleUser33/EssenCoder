@@ -328,6 +328,11 @@ impl EssenCoderApp {
                                 essencoder_core::autofitcache::clear(&dir)
                                     .map(|n| format!("{n} probe(s) removed"))
                             }
+                            // Re-encoded Opus tracks (the Audio page encode).
+                            essencoder_core::caches::CacheKind::Opus => {
+                                essencoder_core::opuscache::clear(&dir)
+                                    .map(|n| format!("{n} track(s) removed"))
+                            }
                             essencoder_core::caches::CacheKind::Index => {
                                 essencoder_core::filters::clear_index_cache(&dir)
                                     .map(|n| format!("{n} index(es) removed"))

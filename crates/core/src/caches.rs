@@ -29,6 +29,8 @@ pub enum CacheKind {
     Boost,
     /// `data/autofitcache`: auto FFT3D fitting probes (the 5-frame bench).
     AutoFit,
+    /// `data/opuscache`: re-encoded Opus audio tracks.
+    Opus,
     /// `data/lsmasindex`: the LSMAS (VapourSynth) source indexes.
     Index,
 }
@@ -40,6 +42,7 @@ impl CacheKind {
         CacheKind::Grain,
         CacheKind::Boost,
         CacheKind::AutoFit,
+        CacheKind::Opus,
         CacheKind::Index,
     ];
 
@@ -50,6 +53,7 @@ impl CacheKind {
             CacheKind::Grain => "graincache",
             CacheKind::Boost => "boostcache",
             CacheKind::AutoFit => "autofitcache",
+            CacheKind::Opus => "opuscache",
             CacheKind::Index => "lsmasindex",
         }
     }
@@ -66,6 +70,7 @@ impl CacheKind {
             CacheKind::Grain => "Grain analysis cache",
             CacheKind::Boost => "Auto-Boost analysis cache",
             CacheKind::AutoFit => "Auto denoise probe cache",
+            CacheKind::Opus => "Opus audio cache",
             CacheKind::Index => "Source index cache",
         }
     }
@@ -86,6 +91,10 @@ impl CacheKind {
             CacheKind::AutoFit => {
                 "auto FFT3D fittings (brightness probe over a few frames), kept so re-encodes \
                  of the same film answer the Auto denoise button instantly"
+            }
+            CacheKind::Opus => {
+                "re-encoded Opus audio tracks (the loudnorm + FLAC + Opus pipeline), kept so a \
+                 new video encode of the same movie with the same audio settings reuses them"
             }
             CacheKind::Index => {
                 "VapourSynth source indexes (.lwi) kept out of the video folders and reused \
@@ -112,6 +121,10 @@ impl CacheKind {
             CacheKind::AutoFit => {
                 "delete every cached auto-denoise probe (the next Auto analysis of that \
                  source re-runs the brightness probe and the test frames)"
+            }
+            CacheKind::Opus => {
+                "delete every cached Opus track (the next encode with those audio settings \
+                 re-encodes it - minutes per track)"
             }
             CacheKind::Index => {
                 "delete every cached source index (the next encode of a source rebuilds \

@@ -980,6 +980,7 @@ mod tests {
                 stream_index: 1,
                 delay_ms: 250,
             }],
+            opus: Default::default(),
         };
         // Crop page: a full-frame preview so the interactive 1:1 view,
         // the pan sliders and the crop-line overlay all draw.
