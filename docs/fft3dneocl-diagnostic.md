@@ -45,6 +45,53 @@ reset**, and vspipe's **stdout must go to NUL** (piping through
 PowerShell caps results ~59 fps and already skewed one curve - see row 12
 of "What is NOT the cause").
 
+## Follow-up 2026-12-13: v1.1 is installed - the chronic slow state is gone, an sporadic infinite stall remains
+
+The bundled plugin was updated to **v1.1** (map-mode default, `FFT3DNEOCL_XFER`,
+`FFT3D_DEBUG_TIMING`) on 2026-12-08. Effect measured: the chronic two-speed
+state of the sections below did not reappear - a 2026-12-12 probe ran the
+chain at 93-99 fps single-process (docs/gpu-boost-findings.md), faster than
+the best pre-v1.1 reading. What remains is **sporadic, apparently infinite
+waits inside the OpenCL calls**, caught here with 2 s-granularity telemetry
+(app-level reproduction of the EssenCoder auto-probe on `Sample-ORIG.mkv`,
+4K HDR, first FFT3D use of the session):
+
+| t | what happened |
+|---|---------------|
+| 08:36:12 | fresh `vspipe` (plugin v1.1) starts the 5-frame candidate step |
+| ~08:36:2x | frame 1 completes (ffmpeg writes its PNG and exits, `-frames:v 1`) |
+| 08:36:25 → 08:39:12 | vspipe **frozen**: CPU time pinned at 4.234 s, process alive; GPU 0 % utilization, P2, 41 W, no throttle-reason bits, device context still mapped; ffmpeg gone (so not a stdout-pipe wait) |
+| 08:39:12 | app timeout kills it; **a fresh vspipe does the identical step in ~2 s**; every further step of the analysis runs at fast-state speed and the probe completes |
+| 08:41 (same session, standalone) | the hung `.vpy` byte-for-byte plus variants, 6/6 pass in 0.6-2.1 s: full planes bt=3 at 20.6 fps, luma-only, single frame, and a 115-frame run at **69.3 fps** with `FFT3D_DEBUG_TIMING=1` healthy (chroma wall 1.57 ms/frame = h2d 0.27 + kern 0.61 + d2h 0.56 + other 0.12) |
+
+So: content-independent, script-independent, transfer-mode-independent -
+**session state**, the same family as the chronic state studied below, this
+time with the wait never returning. The 2026-12-08 "frozen at ~5 s CPU for
+20+ minutes" observation is the same phenomenon (that one was killed by
+hand, which is also what clears it here). This machine's environment rules
+out the usual suspects: `nvidia-smi -q` reports **GSP Firmware Version:
+N/A** (so GSP is not involved here), TDR registry values are all default,
+`HwSchMode` (HAGS) is not set.
+
+Why one stuck wait freezes everything in-process, by the plugin's own
+construction: the filter body is serialized by a `std::mutex`
+(`plugin.cpp` 42-44), every instance shares **one command queue**
+(`context.hpp` 53-72), and the per-frame path is a fully-blocking sequence
+map→memcpy→unmap→kernels→…→map→memcpy→unmap→`clFinish`
+(`pipeline.cpp` 548-569, 659-840). At most one OpenCL wait is ever
+outstanding per process, so a lost completion equals a dead pipeline - the
+pre-v1.1 chronic 29-34 fps was the mild version of the same waits, an
+infinite wait is the severe version. EssenCoder's app-side response:
+probe steps trimmed to one output frame, 45 s step budgets with two
+fresh-process retries, and the multi-process fast pass (separate contexts
+overlap the waits, "The 4-process result is the key one" below). No
+in-plugin fix can *recover* an indefinite wait (OpenCL waits have no
+timeout, and TDR cannot fire since the GPU hangs on nothing) - but the
+Suggestions 1-3 (pinned rings, batched/overlapped syncs, real
+`num_streams`) reduce how often a single submit sits unprotected and
+should stay on the list. A `procdump -mm` of the next stuck vspipe will
+be appended here (the capture loop is part of EssenCoder's follow-up).
+
 ## Refined model, same day: the fast state is "first FFT3D use after the device was left alone"
 
 The original model ("aging by itself after 25-40 min of session") was

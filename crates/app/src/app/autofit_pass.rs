@@ -147,13 +147,17 @@ fn pipe_failure(ffmpeg_stderr: &[u8], vspipe_stderr: &[u8]) -> String {
     }
 }
 
-/// One probe step (5 frames through vspipe) normally takes 1-3 s; the
-/// first PNG run may additionally build the shared LSMAS index (minutes
-/// on a 4K film). Over a step's budget the FFT3D plugin's OpenCL path has
-/// hung (the documented per-frame stall of `docs/fft3dneocl-diagnostic.md`;
-/// measured here: a vspipe frozen at ~5 s CPU for 20+ minutes), so the
-/// step is killed and the caller retries once.
-const STEP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+/// One probe step (one frame for the PNG candidates, five for the detail
+/// check) normally takes 1-3 s; the first PNG run may additionally build
+/// the shared LSMAS index (minutes on a 4K film). Over a step's budget the
+/// FFT3D plugin's OpenCL path has hung (the documented per-frame stall of
+/// `docs/fft3dneocl-diagnostic.md`; measured 2026-12-13: vspipe frozen at
+/// ~4 s CPU with the GPU at 0% - a dead wait inside the driver, not work).
+/// A healthy step never comes near 45 s, so the budget trades a little
+/// caution on slow machines for a stall blocking the UI for seconds, not
+/// minutes; the caller retries twice on timeout (measured: the same step
+/// takes ~2 s in a fresh process right after a 3-minute freeze).
+const STEP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
 const FIRST_STEP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(900);
 
 /// Poll a streamed child until it exits or `budget` runs out
@@ -194,9 +198,9 @@ fn drain<R: std::io::Read + Send + 'static>(pipe: Option<R>) -> std::thread::Joi
     })
 }
 
-/// One PNG step: `vspipe -c y4m <vpy> - | ffmpeg ... <png>`, both children
-/// registered and CREATE_NO_WINDOW'd (StreamedChild). Returns the PNG's
-/// byte size. Errors starting with "timed out" are worth a retry.
+/// One PNG step: `vspipe -c y4m -e 0 <vpy> - | ffmpeg ... <png>`, both
+/// children registered and CREATE_NO_WINDOW'd (StreamedChild). Returns the
+/// PNG's byte size. Errors starting with "timed out" are worth a retry.
 fn run_png_step(
     req: &AutofitReq,
     slot: &PidSlot<'_>,
@@ -205,7 +209,13 @@ fn run_png_step(
     budget: std::time::Duration,
 ) -> Result<u64, String> {
     let mut vs = vspipe_command(&req.vspipe, &req.vs_root);
-    vs.args(["-c", "y4m"]).arg(vpy).arg("-");
+    // `-e 0`: ffmpeg keeps only the window's first frame (-frames:v 1), so
+    // vspipe must not render the rest of the slice. It used to stream all
+    // five frames after ffmpeg was gone - four wasted FFT3D calls per step,
+    // each a fresh roll of the dice against the plugin's sporadic driver
+    // stall (measured 2026-12-13: a vspipe froze on exactly such an
+    // unneeded frame and blocked the whole probe for 3 minutes).
+    vs.args(["-c", "y4m", "-e", "0"]).arg(vpy).arg("-");
     let mut vs = essencoder_runner::StreamedChild::spawn(&mut vs)
         .map_err(|e| format!("starting vspipe: {e}"))?;
     let vs_pid = vs.pid();
@@ -496,20 +506,35 @@ pub(crate) fn run(
             } else {
                 STEP_TIMEOUT
             };
-            let size = match run_png_step(req, &slot, &vpy, &png_path, budget) {
-                Ok(size) => size,
-                Err(why) if why.starts_with("timed out") => {
-                    // One retry: the documented OpenCL stall is
-                    // per-process, a fresh vspipe usually gets through.
-                    send(WorkerEvent::AutofitProgress {
-                        done,
-                        total,
-                        label: format!("frame {frame} ({name}): the GPU plugin froze, retrying"),
-                    });
-                    run_png_step(req, &slot, &vpy, &png_path, STEP_TIMEOUT)?
+            // The documented OpenCL stall is per-process and per-moment:
+            // a fresh vspipe gets through (measured: 3-minute freeze, then
+            // the identical step in 2 s). Retry twice before failing the
+            // analysis - no frame is skipped, a frozen step is redone.
+            let mut size = run_png_step(req, &slot, &vpy, &png_path, budget);
+            for attempt in 1..=2 {
+                if !matches!(&size, Err(why) if why.starts_with("timed out")) {
+                    break;
                 }
-                Err(why) => return Err(why),
-            };
+                send(WorkerEvent::AutofitProgress {
+                    done,
+                    total,
+                    label: format!(
+                        "frame {frame} ({name}): the GPU plugin froze - fresh attempt {attempt}/2"
+                    ),
+                });
+                size = run_png_step(req, &slot, &vpy, &png_path, STEP_TIMEOUT);
+            }
+            let size = size.map_err(|why| {
+                if why.starts_with("timed out") {
+                    format!(
+                        "{why} - the NVIDIA driver is stuck in the state described by \
+                         docs/fft3dneocl-diagnostic.md: try again after the PC has idled \
+                         a while, or reboot"
+                    )
+                } else {
+                    why
+                }
+            })?;
             sizes.push(size);
             done += 1;
         }
@@ -544,8 +569,12 @@ pub(crate) fn run(
                 .map_err(|e| format!("writing the probe script: {e}"))?;
                 let json = tmp.join(format!("af-{frame}-{name}-q.json"));
                 let _ = std::fs::remove_file(&json);
+                // Same stall/retry logic as the PNG candidates (twice).
                 let mut got = run_qual_step(req, &slot, &vpy, &json);
-                if matches!(&got, Err(why) if why.starts_with("timed out")) {
+                for _ in 1..=2 {
+                    if !matches!(&got, Err(why) if why.starts_with("timed out")) {
+                        break;
+                    }
                     got = run_qual_step(req, &slot, &vpy, &json);
                 }
                 match got {

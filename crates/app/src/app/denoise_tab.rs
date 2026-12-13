@@ -75,14 +75,19 @@ impl EssenCoderApp {
                                 want_cancel = true;
                             }
                             ui.spinner();
-                            let frac = st.fraction();
-                            ui.add(
-                                egui::ProgressBar::new(frac)
-                                    .desired_width(180.0)
-                                    .text(&st.label),
-                            );
                         }
                     });
+                    if st.running {
+                        // Full-width bar: the step labels ("test frame 834 -
+                        // candidate probe", the GPU-freeze notice) must read
+                        // completely inside it, not truncate at "candidate pr".
+                        let frac = st.fraction();
+                        ui.add(
+                            egui::ProgressBar::new(frac)
+                                .desired_width(ui.available_width())
+                                .text(&st.label),
+                        );
+                    }
                     if !ready {
                         ui.weak("open a video first (the probe reads its frames)");
                     }

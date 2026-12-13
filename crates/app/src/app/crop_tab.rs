@@ -27,6 +27,11 @@ pub(super) struct CropState {
     pub msg: Option<(String, bool)>,
     /// Counter giving each preview temp file a fresh name.
     pub preview_seq: u64,
+    /// Source the running/last cropdetect was for: a result that arrives
+    /// after a source switch is stale and gets dropped, not applied.
+    pub detect_for: Option<std::path::PathBuf>,
+    /// Same for the preview child process.
+    pub preview_for: Option<std::path::PathBuf>,
     /// Normalized pan of the 1:1 window (0..=1, only used when the frame
     /// is larger than the on-screen window).
     pub pan_x: f32,
@@ -42,6 +47,8 @@ impl Default for CropState {
             preview_error: None,
             msg: None,
             preview_seq: 0,
+            detect_for: None,
+            preview_for: None,
             // Start centered: the middle is where the action is.
             pan_x: 0.5,
             pan_y: 0.5,
@@ -516,6 +523,9 @@ impl EssenCoderApp {
         self.encode.crop.msg = Some(("detecting black bars (ffmpeg)...".to_string(), false));
         self.encode.crop.preview = None;
         self.encode.crop.preview_error = None;
+        // Remember which movie this run belongs to (the thread moves the
+        // path): a result arriving after a source switch is dropped.
+        self.encode.crop.detect_for = Some(source.clone());
         // Five 1-second samples for a normal movie, three for a short clip.
         let times = essencoder_core::crop::sample_times(duration);
         let count = times.len();
@@ -572,6 +582,13 @@ impl EssenCoderApp {
 
     pub(super) fn handle_crop_detect(&mut self, result: Result<Option<CropSettings>, String>) {
         self.encode.crop.busy = false;
+        // A detection that finished after a source switch measured the
+        // previous movie: applying it would silently set wrong borders.
+        if self.encode.crop.detect_for.as_deref() != self.encode.source.as_deref() {
+            self.encode.crop.detect_for = None;
+            self.push_log("cropdetect result dropped - a different source is open now");
+            return;
+        }
         match result {
             Ok(Some(crop)) => {
                 self.push_log(format!(
@@ -618,6 +635,8 @@ impl EssenCoderApp {
         let t = (info.duration_secs / 2.0).max(0.0);
         self.encode.crop.busy = true;
         self.encode.crop.preview_error = None;
+        // Source ownership marker for handle_crop_preview (stale-drop).
+        self.encode.crop.preview_for = Some(source.clone());
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let mut cmd = Command::new(&ffmpeg);
@@ -652,6 +671,12 @@ impl EssenCoderApp {
         frame: Result<essencoder_core::crop::CroppedFrame, String>,
     ) {
         self.encode.crop.busy = false;
+        // Same stale-drop as cropdetect: a frame of the previous movie must
+        // not replace the preview under the new one.
+        if self.encode.crop.preview_for.as_deref() != self.encode.source.as_deref() {
+            self.encode.crop.preview_for = None;
+            return;
+        }
         match frame {
             Ok(frame) => {
                 self.encode.crop.preview_frame = Some(frame);

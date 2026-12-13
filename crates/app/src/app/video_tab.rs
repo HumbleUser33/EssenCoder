@@ -112,6 +112,20 @@ impl EssenCoderApp {
             .add_filter("Video", &["mkv", "mp4", "webm", "m2ts", "ts", "avi", "mov"])
             .pick_file();
         let Some(path) = picked else { return };
+        // Black-bar geometry belongs to the file: a crop tuned for the
+        // previous movie must not silently follow the new one (it would
+        // cut real picture). The preview and the pan go with it. Values
+        // typed for THIS file before pressing Detect are not touched.
+        if self.encode.settings.filters.crop.is_active() {
+            self.push_log("crop page: crop values reset for the new source");
+        }
+        self.encode.settings.filters.crop = Default::default();
+        self.encode.crop.preview = None;
+        self.encode.crop.preview_frame = None;
+        self.encode.crop.preview_error = None;
+        self.encode.crop.msg = None;
+        self.encode.crop.pan_x = 0.5;
+        self.encode.crop.pan_y = 0.5;
         self.encode.source = Some(path.clone());
         self.encode.info = None;
         self.encode.probe_error = None;
