@@ -67,7 +67,7 @@ fn fit_signature(crop: Option<(u32, u32, u32, u32)>, hdr: bool) -> String {
         Some((l, t, r, b)) => format!("{l}-{t}-{r}-{b}"),
         None => "none".to_string(),
     };
-    format!("autofit-v1;crop={crop};hdr={}", hdr as u8)
+    format!("autofit-v2;crop={crop};hdr={}", hdr as u8)
 }
 
 fn vspipe_command(exe: &Path, vs_root: &Path) -> Command {
@@ -507,45 +507,58 @@ fn render_samples_work(
     }
     let (x, y) = af::pick_grain_region(&gray, cw, ch, (af::SAMPLE_W, af::SAMPLE_H))?;
     let region = (x, y, af::SAMPLE_W, af::SAMPLE_H);
-    // b) The "too strong" caption's number: sigma 3 was measured by the
-    //    real probe; sigma 4 (a sigma-3 verdict) gets the same detail
-    //    check run for it, so the page can quote a real score.
-    let over_qual = if over_sigma <= 3.0 {
+    // b) The "too strong" caption's number. When the ladder measured that
+    //    rung (over=3 always; over=4/5 for a traded sigma-3/4 verdict on a
+    //    very noisy film) take its real score. Otherwise (a sigma-3 verdict
+    //    without the extension, or sigma 6 -> 7) run a dedicated detail
+    //    check for it, VShip permitting, so the page quotes a real number.
+    let fallback = if over_sigma <= 3.0 {
         decision.qual_y3
-    } else if req.vship_dll.is_file() {
-        let mut scores = Vec::new();
-        for &f in picks {
-            if req.cancel.is_cancelled() {
-                return None;
-            }
-            step(format!("detail check on frame {f} (sigma {over_sigma:.0})"));
-            let vpy = tmp.join(format!("af-{f}-over-q.vpy"));
-            let end = (f + 5).min(frames_cap);
-            std::fs::write(
-                &vpy,
-                af::probe_qual_vpy(source, req.index.as_deref(), f, end, req.crop, &over_call),
-            )
-            .ok()?;
-            let json = tmp.join(format!("af-{f}-over-q.json"));
-            let _ = std::fs::remove_file(&json);
-            let mut got = run_qual_step(req, slot, &vpy, &json);
-            for _ in 1..=2 {
-                if !matches!(&got, Err(why) if why.starts_with("timed out")) {
-                    break;
-                }
-                got = run_qual_step(req, slot, &vpy, &json);
-            }
-            if let Ok(Some(v)) = got {
-                scores.push(v);
-            }
-        }
-        if scores.is_empty() {
-            None
-        } else {
-            Some(scores.iter().sum::<f64>() / scores.len() as f64)
-        }
     } else {
         None
+    };
+    let measured = decision
+        .ladder
+        .iter()
+        .find(|p| (p.sigma - over_sigma).abs() < 0.05)
+        .and_then(|p| p.qual)
+        .or(fallback);
+    let over_qual = match measured {
+        Some(q) => Some(q),
+        None if req.vship_dll.is_file() => {
+            let mut scores = Vec::new();
+            for &f in picks {
+                if req.cancel.is_cancelled() {
+                    return None;
+                }
+                step(format!("detail check on frame {f} (sigma {over_sigma:.0})"));
+                let vpy = tmp.join(format!("af-{f}-over-q.vpy"));
+                let end = (f + 5).min(frames_cap);
+                std::fs::write(
+                    &vpy,
+                    af::probe_qual_vpy(source, req.index.as_deref(), f, end, req.crop, &over_call),
+                )
+                .ok()?;
+                let json = tmp.join(format!("af-{f}-over-q.json"));
+                let _ = std::fs::remove_file(&json);
+                let mut got = run_qual_step(req, slot, &vpy, &json);
+                for _ in 1..=2 {
+                    if !matches!(&got, Err(why) if why.starts_with("timed out")) {
+                        break;
+                    }
+                    got = run_qual_step(req, slot, &vpy, &json);
+                }
+                if let Ok(Some(v)) = got {
+                    scores.push(v);
+                }
+            }
+            if scores.is_empty() {
+                None
+            } else {
+                Some(scores.iter().sum::<f64>() / scores.len() as f64)
+            }
+        }
+        None => None,
     };
     // c) The three pictures: same window, three strengths.
     let kinds: [(&str, &str); 3] = [("off", ""), ("best", &best_call), ("over", &over_call)];
@@ -587,6 +600,153 @@ fn render_samples_work(
         },
         paths,
     ))
+}
+
+/// One PNG candidate measured over all probe frames (sizes in bytes, one
+/// per frame). The stall/retry policy is documented at STEP_TIMEOUT; the
+/// first round may also build the shared LSMAS index (minutes on a 4K
+/// film), hence the bigger budget while `*done` still sits at
+/// `indexing_done` (the brightness phase's end).
+#[allow(clippy::too_many_arguments)]
+fn png_round(
+    req: &AutofitReq,
+    slot: &PidSlot<'_>,
+    send: &(dyn Fn(WorkerEvent) + Send + Sync),
+    tmp: &Path,
+    source: &Path,
+    picks: &[u64],
+    frames_cap: u64,
+    resize: (u32, u32),
+    name: &str,
+    call: &str,
+    indexing_done: usize,
+    done: &mut usize,
+    total: usize,
+) -> Result<Vec<u64>, String> {
+    let mut sizes = Vec::with_capacity(picks.len());
+    for &frame in picks {
+        if req.cancel.is_cancelled() {
+            return Err("cancelled".to_string());
+        }
+        send(WorkerEvent::AutofitProgress {
+            done: *done,
+            total,
+            label: format!("test frame {frame} - candidate {name}"),
+        });
+        let vpy = tmp.join(format!("af-{frame}-{name}.vpy"));
+        let end = (frame + 5).min(frames_cap);
+        std::fs::write(
+            &vpy,
+            af::probe_png_vpy(
+                source,
+                req.index.as_deref(),
+                frame,
+                end,
+                req.crop,
+                resize,
+                call,
+            ),
+        )
+        .map_err(|e| format!("writing the probe script: {e}"))?;
+        let png_path = tmp.join(format!("af-{frame}-{name}.png"));
+        let budget = if *done == indexing_done {
+            FIRST_STEP_TIMEOUT
+        } else {
+            STEP_TIMEOUT
+        };
+        // The documented OpenCL stall is per-process and per-moment: a
+        // fresh vspipe gets through (measured: 3-minute freeze, then the
+        // identical step in 2 s). Retry twice before failing the
+        // analysis - no frame is skipped, a frozen step is redone.
+        let ff_args = af::probe_png_args(&png_path, req.hdr);
+        let mut size = run_frame_step(req, slot, &vpy, &png_path, budget, &ff_args);
+        for attempt in 1..=2 {
+            if !matches!(&size, Err(why) if why.starts_with("timed out")) {
+                break;
+            }
+            send(WorkerEvent::AutofitProgress {
+                done: *done,
+                total,
+                label: format!(
+                    "frame {frame} ({name}): the GPU plugin froze - fresh attempt {attempt}/2"
+                ),
+            });
+            size = run_frame_step(req, slot, &vpy, &png_path, STEP_TIMEOUT, &ff_args);
+        }
+        let size = size.map_err(|why| {
+            if why.starts_with("timed out") {
+                format!(
+                    "{why} - the NVIDIA driver is stuck in the state described by \
+                     docs/fft3dneocl-diagnostic.md: try again after the PC has idled \
+                     a while, or reboot"
+                )
+            } else {
+                why
+            }
+        })?;
+        sizes.push(size);
+        *done += 1;
+    }
+    Ok(sizes)
+}
+
+/// One detail (SSIMULACRA2 filtered vs unfiltered) round over all probe
+/// frames. A metric hiccup on one frame is not dropped hard: the score
+/// list simply stays shorter and `decide` averages what it got. Only a
+/// cancellation errors out.
+#[allow(clippy::too_many_arguments)]
+fn qual_round(
+    req: &AutofitReq,
+    slot: &PidSlot<'_>,
+    send: &(dyn Fn(WorkerEvent) + Send + Sync),
+    tmp: &Path,
+    source: &Path,
+    picks: &[u64],
+    frames_cap: u64,
+    name: &str,
+    call: &str,
+    sigma: f64,
+    done: &mut usize,
+    total: usize,
+) -> Result<Vec<f64>, String> {
+    let mut out = Vec::new();
+    for &frame in picks {
+        if req.cancel.is_cancelled() {
+            return Err("cancelled".to_string());
+        }
+        send(WorkerEvent::AutofitProgress {
+            done: *done,
+            total,
+            label: format!("detail check on frame {frame} (sigma {sigma:.0})"),
+        });
+        let vpy = tmp.join(format!("af-{frame}-{name}-q.vpy"));
+        let end = (frame + 5).min(frames_cap);
+        std::fs::write(
+            &vpy,
+            af::probe_qual_vpy(source, req.index.as_deref(), frame, end, req.crop, call),
+        )
+        .map_err(|e| format!("writing the probe script: {e}"))?;
+        let json = tmp.join(format!("af-{frame}-{name}-q.json"));
+        let _ = std::fs::remove_file(&json);
+        // Same stall/retry logic as the PNG candidates (twice).
+        let mut got = run_qual_step(req, slot, &vpy, &json);
+        for _ in 1..=2 {
+            if !matches!(&got, Err(why) if why.starts_with("timed out")) {
+                break;
+            }
+            got = run_qual_step(req, slot, &vpy, &json);
+        }
+        match got {
+            Ok(Some(v)) => out.push(v),
+            // A metric hiccup is not fatal: decide() degrades
+            // safely when the detail numbers are missing.
+            Ok(None) => {}
+            Err(why) if why == "cancelled" => return Err(why),
+            Err(_) => {}
+        }
+        *done += 1;
+    }
+    Ok(out)
 }
 
 /// Runs the whole probe synchronously; progress and the final verdict go
@@ -727,144 +887,128 @@ pub(crate) fn run(
     }
 
     // 2. The PNG candidates: unfiltered, the grain-meter filter (full
-    //    plane, plugin defaults), and the two luma-only recommendations.
+    //    plane, plugin defaults), and the luma-only ladder. The strong
+    //    rungs (sigma 4/5/6) are measured too - and paid for - only when
+    //    the grain meter says the film is VERY noisy AND VShip can score
+    //    them (the size trade-off needs both the byte and the detail
+    //    columns; see NOISY_EXTEND_PCT).
     let probe_call = af::fft3d_probe_call(2.0, 3, false);
     let y2_call = af::fft3d_probe_call(2.0, 5, true);
     let y3_call = af::fft3d_probe_call(3.0, 5, true);
-    let candidates: [(&str, &str); 4] = [
+    let y4_call = af::fft3d_probe_call(4.0, 5, true);
+    let y5_call = af::fft3d_probe_call(5.0, 5, true);
+    let y6_call = af::fft3d_probe_call(6.0, 5, true);
+    let base_candidates: [(&str, &str); 4] = [
         ("off", ""),
         ("probe", &probe_call),
         ("y2", &y2_call),
         ("y3", &y3_call),
     ];
+    let strong_candidates: [(&str, &str, f64); 3] = [
+        ("y4", &y4_call, 4.0),
+        ("y5", &y5_call, 5.0),
+        ("y6", &y6_call, 6.0),
+    ];
     let resize = af::probe_resize_target(req.width, req.height);
-    let png_runs = picks.len() * candidates.len();
-    let qual_runs = if req.vship_dll.is_file() {
-        picks.len() * 2
-    } else {
-        0
-    };
+    let can_extend = req.vship_dll.is_file();
+    // Worst case on the bar: the strong rounds count in the total even
+    // when the grain meter later skips them (the skip then advances the
+    // bar in one honest labelled step instead of lying by omission).
+    let png_runs = picks.len() * (base_candidates.len() + usize::from(can_extend) * 3);
+    let qual_runs = if can_extend { picks.len() * 5 } else { 0 };
     let total = windows.len() + png_runs + qual_runs;
     let mut png = std::collections::BTreeMap::<&str, Vec<u64>>::new();
     let mut done = windows.len();
-    for (name, call) in candidates {
-        let mut sizes = Vec::with_capacity(picks.len());
-        for &frame in &picks {
-            if req.cancel.is_cancelled() {
-                return Err("cancelled".to_string());
-            }
-            send(WorkerEvent::AutofitProgress {
-                done,
-                total,
-                label: format!("test frame {frame} - candidate {name}"),
-            });
-            let vpy = tmp.join(format!("af-{frame}-{name}.vpy"));
-            let end = (frame + 5).min(frames_cap);
-            std::fs::write(
-                &vpy,
-                af::probe_png_vpy(
-                    &source,
-                    req.index.as_deref(),
-                    frame,
-                    end,
-                    req.crop,
-                    resize,
-                    call,
-                ),
-            )
-            .map_err(|e| format!("writing the probe script: {e}"))?;
-            let png_path = tmp.join(format!("af-{frame}-{name}.png"));
-            // The very first step may also build the shared LSMAS index
-            // (minutes on a 4K film), hence the bigger first budget.
-            let budget = if done == windows.len() {
-                FIRST_STEP_TIMEOUT
-            } else {
-                STEP_TIMEOUT
-            };
-            // The documented OpenCL stall is per-process and per-moment:
-            // a fresh vspipe gets through (measured: 3-minute freeze, then
-            // the identical step in 2 s). Retry twice before failing the
-            // analysis - no frame is skipped, a frozen step is redone.
-            let ff_args = af::probe_png_args(&png_path, req.hdr);
-            let mut size = run_frame_step(req, &slot, &vpy, &png_path, budget, &ff_args);
-            for attempt in 1..=2 {
-                if !matches!(&size, Err(why) if why.starts_with("timed out")) {
-                    break;
-                }
-                send(WorkerEvent::AutofitProgress {
-                    done,
-                    total,
-                    label: format!(
-                        "frame {frame} ({name}): the GPU plugin froze - fresh attempt {attempt}/2"
-                    ),
-                });
-                size = run_frame_step(req, &slot, &vpy, &png_path, STEP_TIMEOUT, &ff_args);
-            }
-            let size = size.map_err(|why| {
-                if why.starts_with("timed out") {
-                    format!(
-                        "{why} - the NVIDIA driver is stuck in the state described by \
-                         docs/fft3dneocl-diagnostic.md: try again after the PC has idled \
-                         a while, or reboot"
-                    )
-                } else {
-                    why
-                }
-            })?;
-            sizes.push(size);
-            done += 1;
-        }
+    for (name, call) in base_candidates {
+        let sizes = png_round(
+            req,
+            &slot,
+            send,
+            &tmp,
+            &source,
+            &picks,
+            frames_cap,
+            resize,
+            name,
+            call,
+            windows.len(),
+            &mut done,
+            total,
+        )?;
         png.insert(name, sizes);
+    }
+    // The grain meter just became known (off vs probe): very noisy films
+    // climb the size ladder, the others keep the bench's short probe.
+    let grain = af::png_shrink_pct(
+        png.get("off").map(Vec::as_slice).unwrap_or_default(),
+        png.get("probe").map(Vec::as_slice).unwrap_or_default(),
+    );
+    let extend = can_extend && grain.is_some_and(|g| g >= af::NOISY_EXTEND_PCT);
+    if can_extend && !extend {
+        done += picks.len() * 6; // the skipped strong PNG + detail rounds
+        send(WorkerEvent::AutofitProgress {
+            done,
+            total,
+            label: format!(
+                "sigma 4..6 not measured: {:.1}% of grain, under the {:.0}% very-noisy limit",
+                grain.unwrap_or_default(),
+                af::NOISY_EXTEND_PCT
+            ),
+        });
+    }
+    if extend {
+        for (name, call, _) in strong_candidates {
+            let sizes = png_round(
+                req,
+                &slot,
+                send,
+                &tmp,
+                &source,
+                &picks,
+                frames_cap,
+                resize,
+                name,
+                call,
+                windows.len(),
+                &mut done,
+                total,
+            )?;
+            png.insert(name, sizes);
+        }
     }
 
     // 3. The detail probe (SSIMULACRA2 filtered vs unfiltered). Optional:
     //    without VShip the decision still works, at the safe sigma.
-    let mut qual_y2 = Vec::new();
-    let mut qual_y3 = Vec::new();
-    if req.vship_dll.is_file() {
-        for &frame in &picks {
-            if req.cancel.is_cancelled() {
-                return Err("cancelled".to_string());
+    let (qual_y2, qual_y3, qual_y4, qual_y5, qual_y6) = if req.vship_dll.is_file() {
+        let q2 = qual_round(
+            req, &slot, send, &tmp, &source, &picks, frames_cap, "y2", &y2_call, 2.0, &mut done,
+            total,
+        )?;
+        let q3 = qual_round(
+            req, &slot, send, &tmp, &source, &picks, frames_cap, "y3", &y3_call, 3.0, &mut done,
+            total,
+        )?;
+        let (q4, q5, q6) = if extend {
+            let mut strong = Vec::new();
+            for (name, call, sigma) in strong_candidates {
+                strong.push(qual_round(
+                    req, &slot, send, &tmp, &source, &picks, frames_cap, name, call, sigma,
+                    &mut done, total,
+                )?);
             }
-            send(WorkerEvent::AutofitProgress {
-                done,
-                total,
-                label: format!("detail check on frame {frame}"),
-            });
-            let mut runs: [(&str, &str, &mut Vec<f64>); 2] = [
-                ("y2", &y2_call, &mut qual_y2),
-                ("y3", &y3_call, &mut qual_y3),
-            ];
-            for (name, call, out) in runs.iter_mut() {
-                let vpy = tmp.join(format!("af-{frame}-{name}-q.vpy"));
-                let end = (frame + 5).min(frames_cap);
-                std::fs::write(
-                    &vpy,
-                    af::probe_qual_vpy(&source, req.index.as_deref(), frame, end, req.crop, call),
-                )
-                .map_err(|e| format!("writing the probe script: {e}"))?;
-                let json = tmp.join(format!("af-{frame}-{name}-q.json"));
-                let _ = std::fs::remove_file(&json);
-                // Same stall/retry logic as the PNG candidates (twice).
-                let mut got = run_qual_step(req, &slot, &vpy, &json);
-                for _ in 1..=2 {
-                    if !matches!(&got, Err(why) if why.starts_with("timed out")) {
-                        break;
-                    }
-                    got = run_qual_step(req, &slot, &vpy, &json);
-                }
-                match got {
-                    Ok(Some(v)) => out.push(v),
-                    // A metric hiccup is not fatal: decide() degrades
-                    // safely when the detail numbers are missing.
-                    Ok(None) => {}
-                    Err(why) if why == "cancelled" => return Err(why),
-                    Err(_) => {}
-                }
-            }
-            done += 2;
-        }
-    }
+            let mut it = strong.into_iter();
+            (
+                it.next().unwrap_or_default(),
+                it.next().unwrap_or_default(),
+                it.next().unwrap_or_default(),
+            )
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
+        (q2, q3, q4, q5, q6)
+    } else {
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
+    };
 
     // 4. Decide, cache, report.
     let m = af::ProbeMeasurements {
@@ -873,8 +1017,14 @@ pub(crate) fn run(
         png_probe: png.remove("probe").unwrap_or_default(),
         png_y2: png.remove("y2").unwrap_or_default(),
         png_y3: png.remove("y3").unwrap_or_default(),
+        png_y4: png.remove("y4").unwrap_or_default(),
+        png_y5: png.remove("y5").unwrap_or_default(),
+        png_y6: png.remove("y6").unwrap_or_default(),
         qual_y2,
         qual_y3,
+        qual_y4,
+        qual_y5,
+        qual_y6,
     };
     let decision = af::decide(&m);
     // 4b. The 1:1 comparison pictures (cached with the fit): reference /

@@ -999,6 +999,18 @@ mod tests {
                 shrink_pct: 12.8,
                 qual_y2: Some(90.1),
                 qual_y3: Some(82.0),
+                ladder: vec![
+                    essencoder_core::autofit::LadderPoint {
+                        sigma: 2.0,
+                        shrink_pct: 11.0,
+                        qual: Some(90.1),
+                    },
+                    essencoder_core::autofit::LadderPoint {
+                        sigma: 3.0,
+                        shrink_pct: 15.6,
+                        qual: Some(82.0),
+                    },
+                ],
                 reason: "grainy film (-12.8% complexity): denoise the luma only, sigma 3.0"
                     .to_string(),
             },

@@ -229,6 +229,14 @@ pub(crate) fn run_autofit(source: &Path, crop: Option<(u32, u32, u32, u32)>) -> 
                     .join("+")
             );
             println!("AUTOFIT reason: {}", d.reason);
+            if !d.ladder.is_empty() {
+                // One line per measured rung: size saved and detail kept,
+                // the chosen sigma starred (machine-readable, test-checked).
+                println!(
+                    "AUTOFIT ladder {}",
+                    essencoder_core::autofit::ladder_line(&d.ladder, d.sigma)
+                );
+            }
             if let Some(s) = &report.samples {
                 // Machine line for test-autofit.ps1: the 1:1 comparison
                 // pictures on disk (off, best, over - in that order).

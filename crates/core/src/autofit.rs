@@ -14,9 +14,14 @@
 //!    measures how much real detail it destroys (100 = untouched),
 //! 3. [`decide`] applies the bench rules: a film the default filter barely
 //!    shrinks is clean (skip); a grainy film gets luma-only `bt=5`,
-//!    sigma 3 when it still keeps enough detail, sigma 2 otherwise.
-//!    Full-plane sigma >= 4, any sigma 6 and sharpen > 0.5 lost on every
-//!    measured title and are never chosen (see the bench reports).
+//!    sigma 3 when it still keeps enough detail, sigma 2 otherwise. A film
+//!    the grain meter marks VERY grainy (>= [`NOISY_EXTEND_PCT`]) also gets
+//!    the extended ladder sigma 4/5/6 measured, and the size in the
+//!    balance: a stronger rung is accepted while it keeps at least
+//!    [`QUALITY_FLOOR`] detail and saves at least [`TRADEOFF_GAIN_PCT`]
+//!    more frame complexity (PNG bytes = real bitrate) than the accepted
+//!    one. Full-plane sigma >= 4 and sharpen > 0.5 lost on every measured
+//!    title and are never chosen (see the bench reports).
 
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -400,24 +405,43 @@ pub struct ProbeMeasurements {
     /// SSIMULACRA2 (0..100, 100 = identical to the unfiltered frame).
     pub qual_y2: Vec<f64>,
     pub qual_y3: Vec<f64>,
+    /// The extended ladder (sigma 4/5/6 luma-only, measured only for very
+    /// noisy films with VShip): PNG bytes + SSIMULACRA2. Empty = not
+    /// measured (serde default so pre-ladder cache entries still load).
+    #[serde(default)]
+    pub png_y4: Vec<u64>,
+    #[serde(default)]
+    pub png_y5: Vec<u64>,
+    #[serde(default)]
+    pub png_y6: Vec<u64>,
+    #[serde(default)]
+    pub qual_y4: Vec<f64>,
+    #[serde(default)]
+    pub qual_y5: Vec<f64>,
+    #[serde(default)]
+    pub qual_y6: Vec<f64>,
+}
+
+/// Average PNG shrink of one filtered candidate against the unfiltered
+/// PNGs (% of the frame's real complexity - grain above all - the filter
+/// removes): the bench's grain meter, and the size axis of the ladder.
+/// `None` when nothing comparable was measured.
+pub fn png_shrink_pct(off: &[u64], filtered: &[u64]) -> Option<f64> {
+    let mut sum = 0.0;
+    let mut n = 0usize;
+    for i in 0..off.len().min(filtered.len()) {
+        if off[i] > 0 {
+            sum += 1.0 - filtered[i] as f64 / off[i] as f64;
+            n += 1;
+        }
+    }
+    (n > 0).then(|| (sum / n as f64 * 1000.0).round() / 10.0)
 }
 
 /// Average PNG shrink of the full-plane sigma-2 probe against unfiltered
 /// (% of the complexity the filter removes): the bench's grain meter.
 pub fn grain_shrink_pct(m: &ProbeMeasurements) -> f64 {
-    let mut sum = 0.0;
-    let mut n = 0usize;
-    for i in 0..m.frames.len().min(m.png_off.len()).min(m.png_probe.len()) {
-        if m.png_off[i] > 0 {
-            sum += 1.0 - m.png_probe[i] as f64 / m.png_off[i] as f64;
-            n += 1;
-        }
-    }
-    if n == 0 {
-        0.0
-    } else {
-        sum / n as f64 * 100.0
-    }
+    png_shrink_pct(&m.png_off, &m.png_probe).unwrap_or_default()
 }
 
 fn mean(v: &[f64]) -> Option<f64> {
@@ -438,19 +462,78 @@ pub const CLEAN_SHRINK_PCT: f64 = 8.0;
 pub const QUALITY_MIN: f64 = 75.0;
 /// The bench's free temporal upgrade across three titles.
 pub const AUTO_BT: i32 = 5;
+/// At this grain-meter reading the film is not just grainy but VERY
+/// grainy: the probe measures the extended ladder (sigma 4/5/6, PNG sizes
+/// and detail) so [`decide`] can trade detail for the extra bits saved.
+/// On a heavy-grain film a strong luma denoise often pays (user rule
+/// 2026-12-13). Above both measured bench titles (12.8 / 15.1 %), below
+/// genuinely grain-heavy film scans.
+pub const NOISY_EXTEND_PCT: f64 = 18.0;
+/// Hard visual floor of the size trade-off: a ladder rung keeping less
+/// detail than this is never accepted, however many bits it saves.
+pub const QUALITY_FLOOR: f64 = 55.0;
+/// A stronger ladder rung only earns its detail cost when it removes at
+/// least this many more points of frame complexity (PNG shrink) than the
+/// accepted one: on a grain-dominated film, PNG bytes track encoded
+/// bitrate, so these are real percentage points of movie saved.
+pub const TRADEOFF_GAIN_PCT: f64 = 4.0;
+
+/// One measured rung of the sigma ladder: what this strength costs and
+/// what it saves (the size + detail columns the decision is made from).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LadderPoint {
+    pub sigma: f64,
+    /// Frame complexity removed vs unfiltered (mean PNG shrink, %).
+    pub shrink_pct: f64,
+    /// Detail kept (SSIMULACRA2 0..100; None without a VShip score).
+    pub qual: Option<f64>,
+}
+
+/// One compact line for the page and the machine log, the chosen rung
+/// starred: `s2 -13.1% 81/100 | s3 -16.8% 68/100 | s4* -21.5% 58/100`.
+pub fn ladder_line(ladder: &[LadderPoint], chosen: f64) -> String {
+    ladder
+        .iter()
+        .map(|p| {
+            let star = if (p.sigma - chosen).abs() < 0.05 {
+                "*"
+            } else {
+                ""
+            };
+            let q = p
+                .qual
+                .map_or_else(|| "-".to_string(), |v| format!("{v:.0}/100"));
+            // Savings show as "-13.1%"; a rung that would ADD complexity
+            // (never happens on a grainy film, but the line must lie)
+            // shows "+2.4%".
+            let s = if p.shrink_pct >= 0.0 {
+                format!("-{:.1}%", p.shrink_pct)
+            } else {
+                format!("+{:.1}%", -p.shrink_pct)
+            };
+            format!("s{:.0}{star} {s} {q}", p.sigma)
+        })
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
 
 /// What the auto analysis decided (and everything it based it on).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AutoFitDecision {
     /// Run FFT3D at all (false = clean film).
     pub denoise: bool,
-    /// 2.0 or 3.0 when `denoise` (hard ceiling: never above 3, luma-only
-    /// only - bench3 over four titles).
+    /// 2.0..6.0 when `denoise` (luma-only; the strong rungs 4..6 only win
+    /// through the size trade-off on a very noisy film).
     pub sigma: f64,
     /// The grain meter reading (%).
     pub shrink_pct: f64,
     pub qual_y2: Option<f64>,
     pub qual_y3: Option<f64>,
+    /// The measured ladder with the size + detail columns (empty for a
+    /// clean film or a probe that measured nothing; serde default so
+    /// decisions cached before the ladder existed still load).
+    #[serde(default)]
+    pub ladder: Vec<LadderPoint>,
     /// One human-readable sentence for the Denoise page and the log.
     pub reason: String,
 }
@@ -458,9 +541,15 @@ pub struct AutoFitDecision {
 /// The bench rules (see the module header): clean -> skip; grainy ->
 /// luma-only bt 5, sigma 3 while it keeps at least [`QUALITY_MIN`]
 /// detail, sigma 2 otherwise (a failed qual probe falls back to sigma 2
-/// too - the conservative end of the ladder).
+/// too - the conservative end of the ladder). On top: the size in the
+/// balance. Rungs above sigma 3 (measured only for very noisy films)
+/// climb over the quality bar as long as each step is watchable
+/// ([`QUALITY_FLOOR`]) and saves at least [`TRADEOFF_GAIN_PCT`] more
+/// frame complexity than the accepted rung - the first rung that fails
+/// stops the climb (a still bigger jump would cost more than it pays).
 pub fn decide(m: &ProbeMeasurements) -> AutoFitDecision {
     let shrink = round1(grain_shrink_pct(m));
+    let q = |v: &[f64]| mean(v).map(round1);
     if m.frames.is_empty() || m.png_off.iter().all(|b| *b == 0) {
         return AutoFitDecision {
             denoise: false,
@@ -468,6 +557,7 @@ pub fn decide(m: &ProbeMeasurements) -> AutoFitDecision {
             shrink_pct: shrink,
             qual_y2: None,
             qual_y3: None,
+            ladder: Vec::new(),
             reason: "the probe measured nothing - encode without the denoiser".to_string(),
         };
     }
@@ -476,46 +566,120 @@ pub fn decide(m: &ProbeMeasurements) -> AutoFitDecision {
             denoise: false,
             sigma: 2.0,
             shrink_pct: shrink,
-            qual_y2: mean(&m.qual_y2).map(round1),
-            qual_y3: mean(&m.qual_y3).map(round1),
+            qual_y2: q(&m.qual_y2),
+            qual_y3: q(&m.qual_y3),
+            ladder: Vec::new(),
             reason: format!(
                 "clean film: the test filter only shrinks the sample frames by {shrink}% \
                  (limit {CLEAN_SHRINK_PCT}%) - FFT3D would cost detail for nothing"
             ),
         };
     }
-    let q2 = mean(&m.qual_y2).map(round1);
-    let q3 = mean(&m.qual_y3).map(round1);
-    if let Some(q3v) = q3.filter(|q| *q >= QUALITY_MIN) {
-        AutoFitDecision {
-            denoise: true,
-            sigma: 3.0,
-            shrink_pct: shrink,
-            qual_y2: q2,
-            qual_y3: q3,
-            reason: format!(
-                "grainy film (-{shrink}% complexity): denoise the luma only, sigma 3.0 - \
-                 it keeps {q3v:.0}/100 detail (bar {QUALITY_MIN:.0}) and saves the most bits"
-            ),
+    // The ladder from whatever the probe measured (2/3 always; 4..6 only
+    // for a very noisy film with VShip - see the worker).
+    let mut ladder: Vec<LadderPoint> = Vec::new();
+    for (sigma, png, qual) in [
+        (2.0, &m.png_y2, &m.qual_y2),
+        (3.0, &m.png_y3, &m.qual_y3),
+        (4.0, &m.png_y4, &m.qual_y4),
+        (5.0, &m.png_y5, &m.qual_y5),
+        (6.0, &m.png_y6, &m.qual_y6),
+    ] {
+        if let Some(shrink_at) = png_shrink_pct(&m.png_off, png) {
+            ladder.push(LadderPoint {
+                sigma,
+                shrink_pct: shrink_at,
+                qual: q(qual),
+            });
         }
-    } else {
-        AutoFitDecision {
+    }
+    let q2 = q(&m.qual_y2);
+    let q3 = q(&m.qual_y3);
+    // Base rung: the bench's rule, strictly between sigma 2 and 3.
+    let Some(base_idx) = ladder
+        .iter()
+        .position(|p| (p.sigma - 3.0).abs() < 0.05 && p.qual.is_some_and(|v| v >= QUALITY_MIN))
+        .or_else(|| ladder.iter().position(|p| (p.sigma - 2.0).abs() < 0.05))
+    else {
+        return AutoFitDecision {
             denoise: true,
             sigma: 2.0,
             shrink_pct: shrink,
             qual_y2: q2,
             qual_y3: q3,
+            ladder,
             reason: format!(
-                "grainy film (-{shrink}% complexity): denoise the luma only, sigma 2.0{}",
-                match q3 {
-                    Some(q) => format!(
-                        " (sigma 3 would only keep {q:.0}/100 detail, \
-                                        below the bar {QUALITY_MIN:.0})"
-                    ),
-                    None => " (the detail probe failed - the safe strength)".to_string(),
-                }
+                "grainy film (-{shrink}% complexity): the PNG probe failed - \
+                 luma-only sigma 2.0 (the safe strength)"
             ),
+        };
+    };
+    // The size trade-off climb over the extended rungs (sigma > 3 only;
+    // the 2/3 pair keeps the bench's calibrated bar). The walk starts at
+    // the first measured rung above 3 and steps up ONE rung at a time -
+    // even when the base was sigma 2 and rung 3 sat rejected under the
+    // bar, each rung must earn its cost against the rung actually
+    // accepted so far.
+    let mut idx = base_idx;
+    let mut traded = false;
+    let mut j = ladder.iter().position(|p| p.sigma > 3.001);
+    while let Some(k) = j {
+        let worth = ladder[k].qual.is_some_and(|v| v >= QUALITY_FLOOR)
+            && ladder[k].shrink_pct >= ladder[idx].shrink_pct + TRADEOFF_GAIN_PCT;
+        if !worth {
+            break;
         }
+        idx = k;
+        traded = true;
+        j = (k + 1 < ladder.len()).then_some(k + 1);
+    }
+    let ch = &ladder[idx];
+    let reason = if traded {
+        // Quote the rung the climb departed from, with both numbers.
+        let prev = &ladder[base_idx];
+        format!(
+            "very grainy film (-{shrink}% grain): luma-only sigma {:.1} wins on size - it removes \
+             {:.1}% of the frame complexity (vs {:.1}% at sigma {:.1}) and keeps {:.0}/100 detail \
+             (floor {QUALITY_FLOOR:.0})",
+            ch.sigma,
+            ch.shrink_pct,
+            prev.shrink_pct,
+            prev.sigma,
+            ch.qual.unwrap_or_default()
+        )
+    } else if (ch.sigma - 3.0).abs() < 0.05 {
+        // The bench's standard win: sigma 3 clears the bar and nothing
+        // above it paid its way.
+        format!(
+            "grainy film (-{shrink}% complexity): denoise the luma only, sigma 3.0 - it keeps \
+             {:.0}/100 detail (bar {QUALITY_MIN:.0}), removes {:.1}% of the frame complexity and \
+             saves the most bits at that quality",
+            ch.qual.unwrap_or_default(),
+            ch.shrink_pct
+        )
+    } else {
+        // The safe rung 2: say why 3 did not make it.
+        format!(
+            "grainy film (-{shrink}% complexity): denoise the luma only, sigma 2.0, removing \
+             {:.1}% of the frame complexity{}",
+            ch.shrink_pct,
+            match q3 {
+                Some(v) => format!(
+                    " (sigma 3 would only keep {v:.0}/100 detail, \
+                                        below the bar {QUALITY_MIN:.0})"
+                ),
+                None => " (the detail probe failed - the safe strength)".to_string(),
+            }
+        )
+    };
+    AutoFitDecision {
+        denoise: true,
+        sigma: ch.sigma,
+        shrink_pct: shrink,
+        qual_y2: q2,
+        qual_y3: q3,
+        ladder,
+        reason,
     }
 }
 
@@ -708,6 +872,7 @@ mod tests {
             shrink_pct: 12.8,
             qual_y2: Some(80.9),
             qual_y3: Some(68.3),
+            ladder: Vec::new(),
             reason: String::new(),
         };
         let (best, over, over_s) = sample_calls(&d).unwrap();
@@ -1027,6 +1192,7 @@ mod tests {
             png_y3: vec![800_000; 5],
             qual_y2: vec![q2; 5],
             qual_y3: vec![q3; 5],
+            ..Default::default()
         }
     }
 
@@ -1065,6 +1231,73 @@ mod tests {
         let d = decide(&ProbeMeasurements::default());
         assert!(!d.denoise);
         assert!(d.reason.contains("measured nothing"), "{}", d.reason);
+    }
+
+    /// The m() helper's ladder: sigma 2 removes 10 %, sigma 3 removes
+    /// 20 %; extend it with the very-noisy rungs for these tests.
+    fn extended_ladder(q4: f64, q5: f64, q6: f64) -> ProbeMeasurements {
+        let mut mm = m(20.0, 88.0, 70.0); // 3 misses the bar -> base sigma 2
+        mm.png_y4 = vec![838_000; 5]; // -16.2% (over rung 2's -10: +6.2)
+        mm.qual_y4 = vec![q4; 5];
+        mm.png_y5 = vec![807_000; 5]; // -19.3% (over rung 4: +3.1 only)
+        mm.qual_y5 = vec![q5; 5];
+        mm.png_y6 = vec![780_000; 5]; // -22.0%
+        mm.qual_y6 = vec![q6; 5];
+        mm
+    }
+
+    #[test]
+    fn size_wins_over_the_bar_when_the_extra_rungs_pay() {
+        let d = decide(&extended_ladder(60.0, 57.0, 56.0));
+        // Rung 4: 60/100 above the floor, +6.2 points of size -> accepted.
+        // Rung 5: only +3.1 (< 4) -> the climb stops at 4.
+        assert_eq!(d.sigma, 4.0);
+        assert!(d.reason.contains("wins on size"), "{}", d.reason);
+        assert!(d.reason.contains("luma"), "{}", d.reason);
+        assert_eq!(d.ladder.len(), 5);
+        // Under the visual floor, even a big gain never wins.
+        let d = decide(&extended_ladder(54.9, 57.0, 56.0));
+        assert_eq!(d.sigma, 2.0);
+        // A gain below TRADEOFF_GAIN_PCT (here +3.6) stays too.
+        let mut mm = extended_ladder(60.0, 57.0, 56.0);
+        mm.png_y4 = vec![864_000; 5];
+        assert_eq!(decide(&mm).sigma, 2.0);
+    }
+
+    #[test]
+    fn the_climb_never_jumps_over_a_rung_it_rejected() {
+        // If rung 4 fails, rung 5/6 are not even considered (each step
+        // must earn its own cost).
+        let d = decide(&extended_ladder(50.0, 74.0, 74.0));
+        assert_eq!(d.sigma, 2.0);
+    }
+
+    #[test]
+    fn a_rejected_sigma3_does_not_block_the_size_climb() {
+        // Very noisy film: rung 3 misses the 75 bar (base = sigma 2) but
+        // rung 4 keeps 74/100 AND saves 20 points - the climb starts at
+        // the first rung above 3 and weighs it against the ACCEPTED rung.
+        let mut mm = m(20.0, 88.0, 60.0); // rung 3: -20% size, 60/100
+        mm.png_y4 = vec![700_000; 5]; // -30%
+        mm.qual_y4 = vec![74.0; 5];
+        let d = decide(&mm);
+        assert_eq!(d.sigma, 4.0);
+        assert!(d.reason.contains("wins on size"), "{}", d.reason);
+        assert!(d.reason.contains("at sigma 2.0"), "{}", d.reason);
+    }
+
+    #[test]
+    fn the_ladder_line_shows_size_detail_and_the_choice() {
+        let d = decide(&m(15.0, 92.0, 82.0));
+        assert_eq!(
+            ladder_line(&d.ladder, d.sigma),
+            "s2 -10.0% 92/100 | s3* -20.0% 82/100"
+        );
+        let d = decide(&extended_ladder(60.0, 57.0, 56.0));
+        assert_eq!(
+            ladder_line(&d.ladder, d.sigma),
+            "s2 -10.0% 88/100 | s3 -20.0% 70/100 | s4* -16.2% 60/100 | s5 -19.3% 57/100 | s6 -22.0% 56/100"
+        );
     }
 
     #[test]

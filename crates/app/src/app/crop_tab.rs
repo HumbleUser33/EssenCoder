@@ -448,25 +448,61 @@ impl EssenCoderApp {
                             egui::Stroke::new(1.5, egui::Color32::from_gray(200)),
                             egui::StrokeKind::Inside,
                         );
-                        // Pixel position + distance to every edge (the
-                        // numbers the crop fields want).
-                        let label = format!(
-                            "x {col} y {row}  ·  L {col} R {}  T {row} B {}",
-                            tex_w - 1 - col,
-                            tex_h - 1 - row
+                        // The readouts split to the loupe's four faces,
+                        // each sitting ON its red crosshair segment, over
+                        // the distance it measures (L/R on the horizontal
+                        // line left/right of the cursor, T/B on the
+                        // vertical line above/below). The old single block
+                        // in the top corner hid the frame edge right where
+                        // a 2-pixel crop needs to be seen.
+                        let chip = |text: String, center: egui::Pos2| {
+                            let galley = painter.layout(
+                                text,
+                                egui::FontId::proportional(11.0),
+                                egui::Color32::WHITE,
+                                lr.width(),
+                            );
+                            let mut bg = egui::Rect::from_center_size(
+                                center,
+                                galley.size() + egui::vec2(5.0, 3.0),
+                            );
+                            // The chips stay inside the loupe window.
+                            let i = 1.0;
+                            if bg.min.x < lr.min.x + i {
+                                bg.max.x += lr.min.x + i - bg.min.x;
+                                bg.min.x = lr.min.x + i;
+                            }
+                            if bg.max.x > lr.max.x - i {
+                                bg.min.x -= bg.max.x - (lr.max.x - i);
+                                bg.max.x = lr.max.x - i;
+                            }
+                            if bg.min.y < lr.min.y + i {
+                                bg.max.y += lr.min.y + i - bg.min.y;
+                                bg.min.y = lr.min.y + i;
+                            }
+                            if bg.max.y > lr.max.y - i {
+                                bg.min.y -= bg.max.y - (lr.max.y - i);
+                                bg.max.y = lr.max.y - i;
+                            }
+                            painter.rect_filled(bg, 2.0, egui::Color32::from_black_alpha(170));
+                            painter.galley(
+                                bg.min + egui::vec2(2.5, 1.5),
+                                galley,
+                                egui::Color32::WHITE,
+                            );
+                        };
+                        let (mid_l, mid_r) = ((lr.min.x + cx) / 2.0, (cx + lr.max.x) / 2.0);
+                        let (mid_t, mid_b) = ((lr.min.y + cy) / 2.0, (cy + lr.max.y) / 2.0);
+                        chip(format!("L {col}"), egui::pos2(mid_l, cy));
+                        chip(format!("R {}", tex_w - 1 - col), egui::pos2(mid_r, cy));
+                        chip(format!("T {row}"), egui::pos2(cx, mid_t));
+                        chip(format!("B {}", tex_h - 1 - row), egui::pos2(cx, mid_b));
+                        // The pixel position moves to the bottom-left
+                        // corner: it is reference, not a crop value.
+                        chip(
+                            format!("x {col} y {row}"),
+                            egui::pos2(lr.min.x + 44.0, lr.max.y - 10.0),
                         );
-                        let galley = painter.layout(
-                            label,
-                            egui::FontId::proportional(11.0),
-                            egui::Color32::WHITE,
-                            lr.width() - 6.0,
-                        );
-                        let bg = egui::Rect::from_min_size(
-                            lr.min + egui::vec2(2.0, 2.0),
-                            galley.size() + egui::vec2(4.0, 2.0),
-                        );
-                        painter.rect_filled(bg, 2.0, egui::Color32::from_black_alpha(180));
-                        painter.galley(bg.min + egui::vec2(2.0, 1.0), galley, egui::Color32::WHITE);
                     }
                     let shown = if wide || tall {
                         format!(

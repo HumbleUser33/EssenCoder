@@ -130,6 +130,14 @@ impl EssenCoderApp {
                                 .collect::<Vec<_>>()
                                 .join(", ")
                         ));
+                        if !d.ladder.is_empty() {
+                            // The size trade-off columns behind the verdict
+                            // (PNG bytes = bitrate proxy), chosen sigma starred.
+                            ui.weak(format!(
+                                "ladder size saved / detail kept: {}",
+                                af::ladder_line(&d.ladder, d.sigma)
+                            ));
+                        }
                         ui.horizontal(|ui| {
                             if ui
                                 .add_enabled(

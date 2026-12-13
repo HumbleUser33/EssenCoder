@@ -272,6 +272,7 @@ mod tests {
             png_y3: vec![800_000, 800_000],
             qual_y2: vec![90.0, 90.0],
             qual_y3: vec![80.0, 80.0],
+            ..Default::default()
         };
         Fit {
             measurements: m.clone(),
