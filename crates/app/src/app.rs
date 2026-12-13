@@ -91,10 +91,10 @@ pub enum WorkerEvent {
 enum Section {
     Tools,
     Video,
+    Audio,
     Crop,
     Denoise,
     Resize,
-    Audio,
     Av1,
     Grain,
     AutoBoost,
@@ -106,10 +106,10 @@ impl Section {
     const ALL: [Section; 11] = [
         Section::Tools,
         Section::Video,
+        Section::Audio,
         Section::Crop,
         Section::Denoise,
         Section::Resize,
-        Section::Audio,
         Section::Av1,
         Section::Grain,
         Section::AutoBoost,
@@ -623,7 +623,7 @@ fn section_hint(section: Section) -> &'static str {
         Section::Crop => "remove black bars (detect + big preview)",
         Section::Denoise => "FFT3dNeoCL GPU denoise parameters",
         Section::Resize => "target size and kernel, filter order",
-        Section::Audio => "which audio tracks the MKV keeps, per-track delay",
+        Section::Audio => "which audio tracks the MKV keeps, delay, optional Opus re-encode",
         Section::Av1 => "codec: speed, tune, container, rate control",
         Section::Grain => "encoder grain: film grain, photon noise, grain tables",
         Section::AutoBoost => "per-scene quality equalising (CRF zones)",
@@ -973,14 +973,18 @@ mod tests {
             quality: 22.0,
         });
         // Audio page in Select mode: one chosen track with a delay (the
-        // source's track #1), so the checkbox and delay widgets render.
+        // source's track #1), the Opus section open, so the checkboxes,
+        // the delay widget and every Opus combo render.
         app.encode.settings.audio = AudioSettings {
             mode: AudioMode::Select,
             tracks: vec![AudioTrack {
                 stream_index: 1,
                 delay_ms: 250,
             }],
-            opus: Default::default(),
+            opus: essencoder_core::encode::OpusSettings {
+                reencode: true,
+                ..Default::default()
+            },
         };
         // Crop page: a full-frame preview so the interactive 1:1 view,
         // the pan sliders and the crop-line overlay all draw.

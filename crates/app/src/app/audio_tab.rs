@@ -1,11 +1,18 @@
 //! Audio page: which of the source's audio tracks the MKV mux keeps,
-//! with an optional per-track delay. Choices are copied into queue jobs
-//! and profiles like every other setting.
+//! with an optional per-track delay, and the optional Opus re-encode of
+//! the chosen tracks (the StaxRip method: loudness measure -> FLAC ->
+//! libopus). Choices are copied into queue jobs and profiles like every
+//! other setting.
 
 use eframe::egui;
-use essencoder_core::encode::{AudioMode, AudioTrack, Container};
+use essencoder_core::encode::{
+    delay_from_name, AudioMode, AudioTrack, Container, OpusDownmix, OpusRateMode, OpusTune,
+};
 
 use super::EssenCoderApp;
+
+/// Frame durations the codec accepts (the values StaxRip exposes).
+const OPUS_FRAMES: [f64; 6] = [2.5, 5.0, 10.0, 20.0, 40.0, 60.0];
 
 impl EssenCoderApp {
     pub(super) fn audio_tab(&mut self, ui: &mut egui::Ui) {
@@ -31,11 +38,18 @@ impl EssenCoderApp {
                     ui.weak("This source has no audio track.");
                     return;
                 }
-                ui.label(
-                    "Tracks are copied as-is, never re-encoded. Subtitles always pass \
-                     into the MKV.",
-                );
                 let a = &mut self.encode.settings.audio;
+                if a.mode == AudioMode::Select && a.opus.reencode {
+                    ui.label(
+                        "Chosen tracks are re-encoded to Opus (the settings below) before \
+                         the mux. Subtitles always pass into the MKV.",
+                    );
+                } else {
+                    ui.label(
+                        "Tracks are copied as-is, never re-encoded. Subtitles always pass \
+                         into the MKV.",
+                    );
+                }
                 ui.label("Mode");
                 for (mode, label, help) in [
                     (
@@ -64,9 +78,14 @@ impl EssenCoderApp {
                         let mut chosen = pos.is_some();
                         if ui.checkbox(&mut chosen, "").changed() {
                             if chosen {
+                                // A release name often carries the delay
+                                // ("... 768Kbps 17ms ..."): pre-fill it, the
+                                // field stays editable.
+                                let delay =
+                                    tr.title.as_deref().and_then(delay_from_name).unwrap_or(0);
                                 a.tracks.push(AudioTrack {
                                     stream_index: tr.index,
-                                    delay_ms: 0,
+                                    delay_ms: delay,
                                 });
                             } else if let Some(p) = pos {
                                 a.tracks.remove(p);
@@ -74,6 +93,13 @@ impl EssenCoderApp {
                         }
                         // Fixed width keeps the delay columns aligned.
                         ui.add_sized([260.0, 0.0], egui::Label::new(tr.describe()));
+                        if a.opus.reencode && tr.codec.eq_ignore_ascii_case("opus") {
+                            ui.weak("already Opus - copied").on_hover_text(
+                                "Re-encoding Opus over Opus would only lose quality \
+                                     again: this track is copied into the MKV unchanged \
+                                     (the delay still applies).",
+                            );
+                        }
                         if let Some(t) = a.tracks.iter_mut().find(|t| t.stream_index == tr.index) {
                             ui.add(
                                 egui::DragValue::new(&mut t.delay_ms)
@@ -84,7 +110,8 @@ impl EssenCoderApp {
                             .on_hover_text(
                                 "Shift this track. Positive = the sound plays later than the \
                                  picture.\nThe mux applies it with ffmpeg -itsoffset \
-                                 (timestamps shifted, the stream itself is copied).",
+                                 (timestamps shifted; the stream itself is copied, or the \
+                                 finished .opus file is mounted with this offset).",
                             );
                         }
                     });
@@ -93,6 +120,168 @@ impl EssenCoderApp {
                 if delayed > 0 {
                     ui.weak(format!("{delayed} delayed track(s) in the mux command."));
                 }
+                ui.add_space(6.0);
+                opus_section_ui(ui, a);
             });
     }
+}
+
+/// The "Encode to Opus" block: only meaningful (and shown) in Select
+/// mode. All values live on `OpusSettings` (serde defaults), so profiles
+/// and queue files carry them like every other setting.
+fn opus_section_ui(ui: &mut egui::Ui, a: &mut essencoder_core::encode::AudioSettings) {
+    ui.separator();
+    ui.checkbox(&mut a.opus.reencode, "Encode chosen tracks to Opus")
+        .on_hover_text(
+            "The StaxRip method: measure loudness on the source, convert to FLAC, then\n\
+         encode with ffmpeg's libopus (the encoder StaxRip itself migrated to).\n\
+         Finished tracks are cached (data/opuscache) - re-encoding the same movie\n\
+         with another video profile reuses them; clear them on the Tools page.\n\
+         Tracks that already are Opus are copied, never re-encoded.",
+        );
+    if !a.opus.reencode {
+        return;
+    }
+    let o = &mut a.opus;
+    ui.add_space(4.0);
+    egui::Grid::new("opus_settings_grid")
+        .num_columns(2)
+        .spacing([12.0, 6.0])
+        .show(ui, |ui| {
+            ui.label("Bitrate");
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::DragValue::new(&mut o.bitrate_kbps)
+                        .range(0..=512)
+                        .speed(1)
+                        .suffix(" kbps"),
+                )
+                .on_hover_text(
+                    "0 = automatic by channel count: mono 96, stereo 160, 5.1 and above \
+                     250 kbps.\nAny other value forces that bitrate on every re-encoded \
+                     track.",
+                );
+                ui.weak("0 = auto (mono 96 / stereo 160 / 5.1 250)");
+            });
+            ui.end_row();
+            ui.label("Mode");
+            egui::ComboBox::from_id_salt("opus_mode_combo")
+                .selected_text(match o.mode {
+                    OpusRateMode::Vbr => "VBR",
+                    OpusRateMode::Cvbr => "CVBR",
+                    OpusRateMode::Cbr => "CBR",
+                })
+                .show_ui(ui, |ui| {
+                    for (label, value, help) in [
+                        (
+                            "VBR",
+                            OpusRateMode::Vbr,
+                            "variable bitrate, the codec default (recommended)",
+                        ),
+                        (
+                            "CVBR",
+                            OpusRateMode::Cvbr,
+                            "VBR capped at the bitrate (constrained)",
+                        ),
+                        (
+                            "CBR",
+                            OpusRateMode::Cbr,
+                            "constant bitrate - streaming setups",
+                        ),
+                    ] {
+                        ui.selectable_value(&mut o.mode, value, label)
+                            .on_hover_text(help);
+                    }
+                });
+            ui.end_row();
+            ui.label("Tune");
+            egui::ComboBox::from_id_salt("opus_tune_combo")
+                .selected_text(match o.tune {
+                    OpusTune::Auto => "Automatic",
+                    OpusTune::Music => "Music",
+                    OpusTune::Speech => "Speech",
+                })
+                .show_ui(ui, |ui| {
+                    for (label, value, help) in [
+                        (
+                            "Automatic",
+                            OpusTune::Auto,
+                            "faithful to the input (the codec's \"audio\" application)",
+                        ),
+                        (
+                            "Music",
+                            OpusTune::Music,
+                            "same as Automatic: libopus has no separate music mode",
+                        ),
+                        (
+                            "Speech",
+                            OpusTune::Speech,
+                            "the codec's voip mode: favors speech intelligibility",
+                        ),
+                    ] {
+                        ui.selectable_value(&mut o.tune, value, label)
+                            .on_hover_text(help);
+                    }
+                });
+            ui.end_row();
+            ui.label("Framesize");
+            egui::ComboBox::from_id_salt("opus_frame_combo")
+                .selected_text(format!("{} ms", o.frame_ms))
+                .show_ui(ui, |ui| {
+                    for &ms in &OPUS_FRAMES {
+                        ui.selectable_value(&mut o.frame_ms, ms, format!("{ms} ms"));
+                    }
+                });
+            ui.end_row();
+            ui.label("Expect packet loss");
+            ui.add(
+                egui::DragValue::new(&mut o.packet_loss)
+                    .range(0..=20)
+                    .speed(1)
+                    .suffix(" %"),
+            )
+            .on_hover_text(
+                "Prepares the stream for a lossy network (inband FEC). 0 = off, the \
+                 right value for files.",
+            );
+            ui.end_row();
+            ui.label("Downmix");
+            egui::ComboBox::from_id_salt("opus_downmix_combo")
+                .selected_text(match o.downmix {
+                    OpusDownmix::Original => "Original",
+                    OpusDownmix::Mono => "Mono",
+                    OpusDownmix::Stereo => "Stereo",
+                })
+                .show_ui(ui, |ui| {
+                    for (label, value) in [
+                        ("Original", OpusDownmix::Original),
+                        ("Mono", OpusDownmix::Mono),
+                        ("Stereo", OpusDownmix::Stereo),
+                    ] {
+                        ui.selectable_value(&mut o.downmix, value, label);
+                    }
+                });
+            ui.end_row();
+            ui.label("Normalize");
+            ui.checkbox(&mut o.normalize, "loudness-normalize to -24 LUFS")
+                .on_hover_text(
+                    "StaxRip's default: the track is read once fully to measure it\n\
+                 (-24 LUFS / true peak -2 dB / LRA 7), then the measurement is applied.\n\
+                 The volume may move slightly compared to the source. \
+                 Off keeps the source volume.",
+                );
+            ui.end_row();
+            ui.label("Phase inversion");
+            ui.checkbox(&mut o.phase_inversion, "intensity-stereo phase inversion")
+                .on_hover_text(
+                    "On = the libopus and StaxRip default (slightly smaller stereo \
+                     files).\nTurning it off matters only for strict compatibility.",
+                );
+            ui.end_row();
+            ui.weak(
+                "Quality/Complexity is fixed at 10 (\"best\", StaxRip's default): \
+                 libopus has no lower setting.",
+            );
+            ui.weak("A 44.1 kHz track becomes 48 kHz - the codec's rate.");
+        });
 }
