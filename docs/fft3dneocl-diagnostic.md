@@ -101,6 +101,13 @@ unfixed on that branch. Nothing published names our exact wait, but an
 A/B of the two branches (610.88 vs a 621.x with the new OpenCL compiler)
 is a cheap, reversible experiment for whoever reproduces this.
 
+Catch-loop result, same day: `scripts/fft3d-hang-catch.ps1` ran the exact probe that hung at
+08:36 (Sample-ORIG, fresh cache) **6 times with a 4-minute idle gap before each run - 6/6 clean,
+no stall, identical verdict every time** (luma-only sigma 2.0, shrink -12.8%). So the wait is
+sporadic (the 08:36 trigger involved a longer driver-session history than 4 minutes of
+idleness), not deterministic, and the retry design is the right shape of defense. The dump
+loop stays in `scripts/` for the next occurrence.
+
 ## Refined model, same day: the fast state is "first FFT3D use after the device was left alone"
 
 The original model ("aging by itself after 25-40 min of session") was
