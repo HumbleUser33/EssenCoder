@@ -16,6 +16,10 @@ const OPUS_FRAMES: [f64; 6] = [2.5, 5.0, 10.0, 20.0, 40.0, 60.0];
 
 impl EssenCoderApp {
     pub(super) fn audio_tab(&mut self, ui: &mut egui::Ui) {
+        // Deferred actions (executed after the widgets, no borrow conflicts).
+        let mut want_start = false;
+        let mut want_cancel = false;
+        let ctx = ui.ctx().clone();
         egui::ScrollArea::vertical()
             .id_salt("audio_scroll")
             .auto_shrink([false, false])
@@ -121,15 +125,34 @@ impl EssenCoderApp {
                     ui.weak(format!("{delayed} delayed track(s) in the mux command."));
                 }
                 ui.add_space(6.0);
-                opus_section_ui(ui, a);
+                opus_section_ui(
+                    ui,
+                    a,
+                    &self.encode.audio_pass,
+                    &mut want_start,
+                    &mut want_cancel,
+                );
             });
+        if want_start {
+            self.start_audio_pass(&ctx);
+        }
+        if want_cancel {
+            self.cancel_audio_pass();
+        }
     }
 }
 
 /// The "Encode to Opus" block: only meaningful (and shown) in Select
 /// mode. All values live on `OpusSettings` (serde defaults), so profiles
-/// and queue files carry them like every other setting.
-fn opus_section_ui(ui: &mut egui::Ui, a: &mut essencoder_core::encode::AudioSettings) {
+/// and queue files carry them like every other setting. `want_start` /
+/// `want_cancel` collect the deferred button presses of the pass itself.
+fn opus_section_ui(
+    ui: &mut egui::Ui,
+    a: &mut essencoder_core::encode::AudioSettings,
+    st: &super::audio_pass::AudioPassState,
+    want_start: &mut bool,
+    want_cancel: &mut bool,
+) {
     ui.separator();
     ui.checkbox(&mut a.opus.reencode, "Encode chosen tracks to Opus")
         .on_hover_text(
@@ -284,4 +307,44 @@ fn opus_section_ui(ui: &mut egui::Ui, a: &mut essencoder_core::encode::AudioSett
             );
             ui.weak("A 44.1 kHz track becomes 48 kHz - the codec's rate.");
         });
+    // The pass itself: start it here so it cooks while the crop, denoise
+    // and encoder settings are still being worked on; the finished files
+    // are picked up by the mux (or a job started meanwhile, or a later
+    // run through the cache).
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        ui.add_enabled_ui(!st.running, |ui| {
+            if ui
+                .button("Encode to Opus now")
+                .on_hover_text(
+                    "Runs the encode for the chosen tracks right away (find gain -> FLAC \
+                     -> Opus),\nbeside whatever else you do on the pages. Already cached \
+                     tracks are reused.\nA video encode started afterwards uses these \
+                     files - or runs the same pass\nitself if you never click this button.",
+                )
+                .clicked()
+            {
+                *want_start = true;
+            }
+        });
+        if st.running && ui.button("Cancel").clicked() {
+            *want_cancel = true;
+        }
+    });
+    if st.running {
+        super::progress_ui::audio_progress_ui(ui, st.done, st.total, &st.label, Some(340.0));
+    } else if let Some(err) = &st.error {
+        ui.colored_label(
+            egui::Color32::from_rgb(230, 100, 90),
+            format!("audio encode failed: {err}"),
+        );
+    } else if !st.ready.is_empty() {
+        ui.colored_label(
+            egui::Color32::from_rgb(110, 190, 120),
+            format!(
+                "Opus ready: {} track(s) - the mux will mount them",
+                st.ready.len()
+            ),
+        );
+    }
 }

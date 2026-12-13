@@ -1242,6 +1242,21 @@ pub fn subtitle_mux_codec(codec: &str) -> Option<&'static str> {
     }
 }
 
+/// One finished `.opus` file replacing a chosen source track at mux time.
+/// An Opus file carries no language or title of its own, so the source
+/// track's identity is carried here and written back with
+/// `-metadata:s:<stream>` on the muxed track.
+#[derive(Debug, Clone, Copy)]
+pub struct OpusMount<'a> {
+    /// The SOURCE ffprobe stream index this file replaces.
+    pub stream_index: u32,
+    pub path: &'a std::path::Path,
+    /// ISO language tag from the source track ("fre", "eng"...).
+    pub language: Option<&'a str>,
+    /// Track title from the source.
+    pub title: Option<&'a str>,
+}
+
 /// Builds the ffmpeg copy-mux arguments that combine the freshly encoded
 /// WebM with the source's audio and subtitle streams into an MKV.
 ///
@@ -1264,12 +1279,19 @@ pub fn subtitle_mux_codec(codec: &str) -> Option<&'static str> {
 /// measured: the offset lands exactly on that track's start_time, other
 /// mounts unaffected). Selected maps have no `?`: if a chosen stream is
 /// gone, a loud mux failure beats a silently missing track.
+///
+/// `opus` lists finished Opus files (the Audio page encode). A chosen
+/// track with a replacement is mapped from **its own file mount** (never
+/// the source) instead, and its language and title are written onto the
+/// output stream, since an `.opus` file carries none. A per-track delay
+/// applies to the file mount exactly like it applies to a source mount.
 pub fn build_mux_args(
     video: &std::path::Path,
     source: &std::path::Path,
     output: &std::path::Path,
     audio: &AudioSettings,
     subtitle_codecs: &[&str],
+    opus: &[OpusMount<'_>],
 ) -> Vec<String> {
     // Chosen tracks in container order.
     let mut selected: Vec<&AudioTrack> = match audio.mode {
@@ -1277,12 +1299,39 @@ pub fn build_mux_args(
         _ => Vec::new(),
     };
     selected.sort_by_key(|t| t.stream_index);
-    // Distinct nonzero delays, first-use order: mount 2, 3, ... (mount 1
-    // is always the source with no offset).
+    let replacement = |idx: u32| opus.iter().find(|m| m.stream_index == idx);
+    // Distinct nonzero delays of the tracks still coming from the source,
+    // first-use order: mount 2, 3, ... (mount 1 is always the source with
+    // no offset). Replaced tracks do not join: their file gets its own
+    // mount carrying the offset.
     let mut delays: Vec<i32> = Vec::new();
     for t in &selected {
-        if t.delay_ms != 0 && !delays.contains(&t.delay_ms) {
+        if t.delay_ms != 0 && replacement(t.stream_index).is_none() && !delays.contains(&t.delay_ms)
+        {
             delays.push(t.delay_ms);
+        }
+    }
+    // Map plan in output order, with the mount each map uses. Replaced
+    // tracks take mounts after all source mounts (one file per track, so
+    // the per-input -itsoffset still holds exactly one delay per mount).
+    let mut audio_maps: Vec<(usize, String)> = Vec::new();
+    let mut file_mounts: Vec<(i32, &'_ std::path::Path)> = Vec::new();
+    let mut next_mount = 2 + delays.len();
+    for t in &selected {
+        match replacement(t.stream_index) {
+            Some(m) => {
+                let mount = next_mount;
+                next_mount += 1;
+                file_mounts.push((t.delay_ms, m.path));
+                audio_maps.push((mount, format!("{mount}:a")));
+            }
+            None => {
+                let mount = match t.delay_ms {
+                    0 => 1,
+                    d => 2 + delays.iter().position(|x| *x == d).unwrap_or(0),
+                };
+                audio_maps.push((mount, format!("{mount}:{}", t.stream_index)));
+            }
         }
     }
     let mut args = vec![
@@ -1303,22 +1352,40 @@ pub fn build_mux_args(
             source.display().to_string(),
         ]);
     }
+    for (d, path) in &file_mounts {
+        if *d != 0 {
+            args.extend(["-itsoffset".to_string(), itsoffset_secs(*d)]);
+        }
+        args.extend(["-i".to_string(), path.display().to_string()]);
+    }
     args.extend(["-map".to_string(), "0:v:0".to_string()]);
     match audio.mode {
         AudioMode::All => args.extend(["-map".to_string(), "1:a?".to_string()]),
         AudioMode::None => {}
         AudioMode::Select => {
-            for t in &selected {
-                let mount = match t.delay_ms {
-                    0 => 1,
-                    d => 2 + delays.iter().position(|x| *x == d).unwrap_or(0),
-                };
-                args.extend(["-map".to_string(), format!("{mount}:{}", t.stream_index)]);
+            for (_, spec) in &audio_maps {
+                args.extend(["-map".to_string(), spec.clone()]);
             }
         }
     }
     args.extend(["-map".to_string(), "1:s?".to_string()]);
     args.extend(["-c".to_string(), "copy".to_string()]);
+    // Carry the source identity onto the replaced tracks: audio maps come
+    // right after the video map, so map k (Select mode, output order) is
+    // output stream 1 + k.
+    if audio.mode == AudioMode::Select {
+        for (k, t) in selected.iter().enumerate() {
+            if let Some(m) = replacement(t.stream_index) {
+                let stream = format!("-metadata:s:{}", 1 + k);
+                if let Some(lang) = m.language {
+                    args.extend([stream.clone(), format!("language={lang}")]);
+                }
+                if let Some(title) = m.title {
+                    args.extend([stream, format!("title={title}")]);
+                }
+            }
+        }
+    }
     // Blanket copy + per-track overrides: the maps put the subtitle
     // streams in source order, so track k is output subtitle s:k.
     for (k, codec) in subtitle_codecs.iter().enumerate() {
@@ -1594,7 +1661,7 @@ mod tests {
         );
         // Default (All), no subtitle codecs known: the old blanket maps,
         // plus the ENCODER_SETTINGS privacy strip (see mux_strips_encoder_settings).
-        let all = build_mux_args(v, s, o, &AudioSettings::default(), &[]).join(" ");
+        let all = build_mux_args(v, s, o, &AudioSettings::default(), &[], &[]).join(" ");
         assert!(
             all.contains("-map 0:v:0 -map 1:a? -map 1:s? -c copy"),
             "{all}"
@@ -1606,7 +1673,7 @@ mod tests {
             tracks: Vec::new(),
             opus: Default::default(),
         };
-        let args = build_mux_args(v, s, o, &none, &[]).join(" ");
+        let args = build_mux_args(v, s, o, &none, &[], &[]).join(" ");
         assert!(!args.contains("1:a?"), "{args}");
         assert!(args.contains("-map 1:s?"), "{args}");
         // Select: tracks in stream order, delay 0 on the plain mount,
@@ -1630,7 +1697,7 @@ mod tests {
             ],
             opus: Default::default(),
         };
-        let args = build_mux_args(v, s, o, &sel, &[]).join(" ");
+        let args = build_mux_args(v, s, o, &sel, &[], &[]).join(" ");
         assert_eq!(
             args.matches("-itsoffset").count(),
             2,
@@ -1652,7 +1719,7 @@ mod tests {
             tracks: Vec::new(),
             opus: Default::default(),
         };
-        let args = build_mux_args(v, s, o, &empty, &[]).join(" ");
+        let args = build_mux_args(v, s, o, &empty, &[], &[]).join(" ");
         // No audio map at all; only the video and the blanket subtitle map.
         assert!(args.contains("-map 0:v:0 -map 1:s?"), "{args}");
         assert!(
@@ -1676,6 +1743,7 @@ mod tests {
             o,
             &AudioSettings::default(),
             &["mov_text", "ass", "mov_text", "subrip"],
+            &[],
         )
         .join(" ");
         assert!(args.contains("-c copy -c:s:0 srt -c:s:2 srt"), "{args}");
@@ -1690,6 +1758,78 @@ mod tests {
     }
 
     #[test]
+    fn finished_opus_files_replace_their_source_tracks_at_the_mux() {
+        let p = std::path::Path::new;
+        let (v, s, o) = (p("v.webm"), p("C:\\src.mkv"), p("C:\\out.mkv"));
+        // Track 2 (100 ms, replaced), track 3 (0, copied from the source),
+        // track 5 (100 ms, replaced): the replaced ones get a mount of
+        // their own file carrying the offset; only track 3 still maps from
+        // the source, and its zero delay needs no extra mount.
+        let sel = AudioSettings {
+            mode: AudioMode::Select,
+            tracks: vec![
+                AudioTrack {
+                    stream_index: 2,
+                    delay_ms: 100,
+                },
+                AudioTrack {
+                    stream_index: 3,
+                    delay_ms: 0,
+                },
+                AudioTrack {
+                    stream_index: 5,
+                    delay_ms: 100,
+                },
+            ],
+            opus: Default::default(),
+        };
+        let opus = [
+            OpusMount {
+                stream_index: 2,
+                path: p("C:\\cache\\a.opus"),
+                language: Some("eng"),
+                title: Some(" surround 5.1 "),
+            },
+            OpusMount {
+                stream_index: 5,
+                path: p("C:\\cache\\b.opus"),
+                language: None,
+                title: None,
+            },
+        ];
+        let args = build_mux_args(v, s, o, &sel, &[], &opus).join(" ");
+        // Inputs: source plain, then one mount per Opus file carrying its
+        // own delay. No delayed source mount exists: the only track that
+        // would need one (delay 100) is replaced, and track 3 is delay 0.
+        assert!(
+            args.contains("-i C:\\src.mkv -itsoffset 0.100 -i C:\\cache\\a.opus -itsoffset 0.100 -i C:\\cache\\b.opus"),
+            "{args}"
+        );
+        // Maps in output (stream index) order: 2 -> its file (mount 2),
+        // 3 -> source, 5 -> its file (mount 3). A replaced track is never
+        // mapped from the source.
+        assert!(
+            args.contains("-map 0:v:0 -map 2:a -map 1:3 -map 3:a -map 1:s?"),
+            "{args}"
+        );
+        // Identity carried over: audio map k is output stream 1+k.
+        assert!(args.contains("-metadata:s:1 language=eng"), "{args}");
+        assert!(
+            args.contains("-metadata:s:1 title= surround 5.1 "),
+            "{args}"
+        );
+        assert!(!args.contains("-metadata:s:3"), "{args}"); // b.opus had nothing to carry
+                                                            // And the copy path with no replacements is untouched: same old
+                                                            // two-source-mounts shape.
+        let plain = build_mux_args(v, s, o, &sel, &[], &[]).join(" ");
+        assert!(
+            plain.contains("-itsoffset 0.100 -i C:\\src.mkv -map 0:v:0 -map 2:2 -map 1:3 -map 2:5"),
+            "{plain}"
+        );
+        assert!(!plain.contains("-metadata:s:1"), "{plain}");
+    }
+
+    #[test]
     fn mux_strips_the_encoder_settings_tag() {
         // The encoder writes its full command line (temp/cache paths,
         // user name) into the ENCODER_SETTINGS video-track tag; the mux
@@ -1701,7 +1841,7 @@ mod tests {
             std::path::Path::new("C:\\src.mkv"),
             std::path::Path::new("C:\\out.mkv"),
         );
-        let args = build_mux_args(v, s, o, &AudioSettings::default(), &[]);
+        let args = build_mux_args(v, s, o, &AudioSettings::default(), &[], &[]);
         let i = args
             .iter()
             .position(|a| a == "-metadata:s:v:0")

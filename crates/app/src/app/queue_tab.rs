@@ -41,6 +41,8 @@ pub struct QueueState {
     pub pids: std::sync::Arc<std::sync::Mutex<Vec<u32>>>,
     /// Grain pre-analysis pids, kept apart from `pids` (see EncodeRun).
     pub grain_pids: std::sync::Arc<std::sync::Mutex<Vec<u32>>>,
+    /// Opus audio pass pids (see EncodeRun).
+    pub audio_pids: std::sync::Arc<std::sync::Mutex<Vec<u32>>>,
     /// Last jobs.json save failure, shown once in the queue.
     pub persist_error: Option<String>,
 }
@@ -59,6 +61,7 @@ impl Default for QueueState {
             cancel: std::sync::Arc::new(essencoder_runner::Cancel::new()),
             pids: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             grain_pids: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            audio_pids: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             persist_error: None,
         }
     }
@@ -600,6 +603,7 @@ impl EssenCoderApp {
             self.queue.cancel = std::sync::Arc::new(essencoder_runner::Cancel::new());
             self.queue.pids = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             self.queue.grain_pids = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            self.queue.audio_pids = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             // The Encode page's live widgets (progress bar + log) display the
             // current encode, whoever started it.
             self.encode.progress = None;
@@ -625,6 +629,9 @@ impl EssenCoderApp {
                 "svt-fg",
                 "SvtScdEssential.exe",
             );
+            // A running Audio-page pass for this exact plan? The job
+            // joins it instead of encoding the tracks twice.
+            let audio_slot = self.audio_attach_slot(&source, &settings);
             let run = EncodeRun {
                 encoder,
                 source,
@@ -643,6 +650,8 @@ impl EssenCoderApp {
                 cancel: self.queue.cancel.clone(),
                 pids: self.queue.pids.clone(),
                 grain_pids: self.queue.grain_pids.clone(),
+                audio_pids: self.queue.audio_pids.clone(),
+                audio_slot,
             };
             self.spawn_encode_worker(ctx, run);
             return;
@@ -657,9 +666,14 @@ impl EssenCoderApp {
         };
         self.queue.auto = false;
         self.queue.cancel.signal();
-        // Both slots: an overlapped grain analysis has its own children.
+        // Every slot: an overlapped grain analysis and an audio pass have
+        // their own children.
         let mut killed = 0;
-        for slot in [&self.queue.pids, &self.queue.grain_pids] {
+        for slot in [
+            &self.queue.pids,
+            &self.queue.grain_pids,
+            &self.queue.audio_pids,
+        ] {
             for pid in std::mem::take(&mut *slot.lock().unwrap()) {
                 if essencoder_runner::kill_pid(pid).is_ok() {
                     killed += 1;

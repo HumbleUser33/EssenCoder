@@ -75,6 +75,14 @@ pub(crate) struct EncodeRun {
     /// drain the other stage's slot (they can run concurrently), and
     /// Cancel kills both lists.
     pub grain_pids: Arc<Mutex<Vec<u32>>>,
+    /// Pids of the Opus audio children this job runs (the audio pass can
+    /// cook while the encoder does; Cancel kills all slots alike).
+    pub audio_pids: Arc<Mutex<Vec<u32>>>,
+    /// A running Audio-page pass whose signature equals this job's audio
+    /// plan: the job waits for its result instead of encoding twice
+    /// (see `audio_pass::AudioSlot`). `None` = run the pass in the job
+    /// itself, or no audio encode is needed.
+    pub audio_slot: Option<Arc<super::audio_pass::AudioSlot>>,
 }
 
 /// Screen state for the Encode page.
@@ -126,6 +134,12 @@ pub struct EncodeState {
     /// Auto FFT3D fitting (the Denoise page analysis): owned by
     /// `autofit_pass`, nothing else reads it.
     pub autofit: super::autofit_pass::AutofitState,
+    /// Standalone Opus audio encode (the Audio page): owned by
+    /// `audio_pass`, nothing else reads it.
+    pub audio_pass: super::audio_pass::AudioPassState,
+    /// Pids of the audio children of THIS page's job (the page's own
+    /// pass has its slot inside `audio_pass`).
+    pub audio_pids: Arc<Mutex<Vec<u32>>>,
 }
 
 impl EncodeState {
@@ -540,6 +554,15 @@ impl EssenCoderApp {
                 .as_ref()
                 .map(|info| info.subtitles.iter().map(|t| t.codec.as_str()).collect())
                 .unwrap_or_default();
+            // Finished Opus files mount from the cache when they exist
+            // (a `stat` each); until then the preview shows the copy, as
+            // the mux would with no audio pass run.
+            let opus_ready = self.cached_opus_tracks();
+            let mounts = super::audio_pass::opus_mounts(
+                &self.encode.settings.audio,
+                self.encode.info.as_ref(),
+                &opus_ready,
+            );
             preview.push_str("\nffmpeg ");
             preview.push_str(
                 &build_mux_args(
@@ -548,6 +571,7 @@ impl EssenCoderApp {
                     final_out,
                     &self.encode.settings.audio,
                     &sub_codecs,
+                    &mounts,
                 )
                 .join(" "),
             );
@@ -570,6 +594,12 @@ impl EssenCoderApp {
         // stream, `WorkerEvent::GrainProgress`), stacked under the main bar.
         if let Some(gp) = self.encode.grain_progress {
             grain_progress_ui(ui, gp, None);
+        }
+        // Third lane: the Opus audio encode (Audio page pass, or the one
+        // this job runs beside the encoder).
+        let ap = &self.encode.audio_pass;
+        if ap.running {
+            super::progress_ui::audio_progress_ui(ui, ap.done, ap.total, &ap.label, None);
         }
     }
 
@@ -747,6 +777,9 @@ impl EssenCoderApp {
 
         let mut run_settings = self.encode.settings.clone();
         run_settings.boost.force_new = force_fresh;
+        // If the Audio page is already encoding this exact plan, the job
+        // joins that pass instead of encoding the tracks twice.
+        let audio_slot = self.audio_attach_slot(&source, &run_settings);
         let run = EncodeRun {
             encoder,
             source,
@@ -795,8 +828,39 @@ impl EssenCoderApp {
             cancel: self.encode.cancel.clone(),
             pids: self.encode.pids.clone(),
             grain_pids: self.encode.grain_pids.clone(),
+            audio_pids: self.encode.audio_pids.clone(),
+            audio_slot,
         };
         self.spawn_encode_worker(ctx, run);
+    }
+
+    /// When the Audio page's pass is encoding exactly this job's plan
+    /// (same source, same settings, same tracks), the job joins its
+    /// result instead of encoding the same tracks a second time (one
+    /// audio slot per app).
+    pub(super) fn audio_attach_slot(
+        &self,
+        source: &std::path::Path,
+        settings: &essencoder_core::encode::EncodeSettings,
+    ) -> Option<std::sync::Arc<super::audio_pass::AudioSlot>> {
+        let st = &self.encode.audio_pass;
+        if !st.running {
+            return None;
+        }
+        // The page pass encodes the page's source, and the probe used
+        // here describes that same file only.
+        if self.encode.source.as_deref() != Some(source) {
+            return None;
+        }
+        let slot = st.shared.clone()?;
+        let info = self.encode.info.as_ref()?;
+        let sig = super::audio_pass::audio_sig_for(
+            settings.container == essencoder_core::encode::Container::Mkv,
+            source,
+            info,
+            &settings.audio,
+        )?;
+        slot.sig_matches(&sig).then_some(slot)
     }
 
     /// Run one encode on a background thread: optional ffprobe, optional
@@ -814,9 +878,14 @@ impl EssenCoderApp {
             return;
         }
         self.encode.cancel.signal();
-        // Both slots: an overlapped grain analysis has its own children.
+        // Every slot: an overlapped grain analysis and an audio pass have
+        // their own children.
         let mut killed = 0;
-        for slot in [&self.encode.pids, &self.encode.grain_pids] {
+        for slot in [
+            &self.encode.pids,
+            &self.encode.grain_pids,
+            &self.encode.audio_pids,
+        ] {
             for pid in std::mem::take(&mut *slot.lock().unwrap()) {
                 if essencoder_runner::kill_pid(pid).is_ok() {
                     killed += 1;
@@ -844,6 +913,13 @@ impl EssenCoderApp {
                     .prune_to(|i| audio_streams.contains(&i));
                 if self.encode.settings.audio.tracks.len() < before {
                     self.push_log("audio page: dropped chosen tracks this source does not have");
+                }
+                // The finished-Opus status belongs to the previous file
+                // (a running pass keeps its own state and ends as usual).
+                if !self.encode.audio_pass.running {
+                    self.encode.audio_pass.ready.clear();
+                    self.encode.audio_pass.error = None;
+                    self.encode.audio_pass.label.clear();
                 }
                 self.encode.info = Some(*info);
                 self.push_log("source probed");

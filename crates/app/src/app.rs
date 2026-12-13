@@ -1,5 +1,6 @@
 //! Application state, worker-thread plumbing and the sidebar navigation.
 
+mod audio_pass;
 mod audio_tab;
 mod autofit_pass;
 mod av1_tab;
@@ -82,6 +83,17 @@ pub enum WorkerEvent {
     },
     /// The auto fitting ended (Ok = a decision, Err = why not).
     AutofitDone(Result<autofit_pass::AutofitReport, String>),
+    /// The Opus audio encode is running (a video job started it, or the
+    /// Audio page bar is already shown): step done/total + what runs.
+    AudioProgress {
+        done: usize,
+        total: usize,
+        label: String,
+    },
+    /// A video job started the audio pass itself (the Encode page lane).
+    AudioStarted,
+    /// The audio pass ended: the finished tracks (cache paths), or why not.
+    AudioDone(Result<Vec<audio_pass::OpusTrack>, String>),
 }
 
 /// Left-sidebar pages, in pipeline order: tools first, then the source,
@@ -481,6 +493,11 @@ impl EssenCoderApp {
                     self.handle_autofit_progress(done, total, label);
                 }
                 WorkerEvent::AutofitDone(result) => self.handle_autofit_done(result),
+                WorkerEvent::AudioProgress { done, total, label } => {
+                    self.handle_audio_progress(done, total, label);
+                }
+                WorkerEvent::AudioStarted => self.handle_audio_started(),
+                WorkerEvent::AudioDone(result) => self.handle_audio_done(result),
                 WorkerEvent::EncodeLine(line) => self.encode.push_line(line),
                 WorkerEvent::CommandLine(args) => {
                     self.encode.command_line = Some(args.join(" "));
@@ -609,6 +626,7 @@ impl EssenCoderApp {
             // no orphan encoder keeps running after the window is gone.
             self.cancel_encode();
             self.cancel_queue();
+            self.cancel_audio_pass();
             self.push_log("quit with an encode running - children stopped");
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -986,6 +1004,12 @@ mod tests {
                 ..Default::default()
             },
         };
+        // Audio pass mid-run: the Audio page bar + the Encode page's
+        // audio lane draw (the page and the job share this state).
+        app.encode.audio_pass.running = true;
+        app.encode.audio_pass.done = 2;
+        app.encode.audio_pass.total = 6;
+        app.encode.audio_pass.label = "audio track 1 of 2: converting to FLAC".to_string();
         // Crop page: a full-frame preview so the interactive 1:1 view,
         // the pan sliders and the crop-line overlay all draw.
         app.encode.crop.preview_frame = Some(essencoder_core::crop::CroppedFrame {

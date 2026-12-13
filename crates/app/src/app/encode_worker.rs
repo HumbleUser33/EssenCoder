@@ -12,12 +12,13 @@ use std::time::Instant;
 
 use eframe::egui;
 use essencoder_core::encode::{
-    build_encode_args_with_zones_cfg, build_mux_args, fit_zones_arg, Container, GrainMode,
-    RateControl, ZONES_ARG_MAX_CHARS,
+    build_encode_args_with_zones_cfg, build_mux_args, fit_zones_arg, AudioMode, Container,
+    GrainMode, RateControl, ZONES_ARG_MAX_CHARS,
 };
 use essencoder_core::filters::render_vpy;
 use essencoder_core::progress::parse_progress_line;
 
+use super::audio_pass::{self, OpusTrack};
 use super::encode_tab::{EncodeDoneReport, EncodeRun};
 use super::grain_pass::{grain_table_pass, GrainPass};
 use super::hdr_extract::{
@@ -100,6 +101,8 @@ pub(crate) fn spawn_worker(
             cancel,
             pids: pid_slot,
             grain_pids: grain_slot,
+            audio_pids: audio_pid_slot,
+            audio_slot,
         } = run;
         let started = Instant::now();
         let log = Arc::new(JobLog::open(started));
@@ -202,6 +205,77 @@ pub(crate) fn spawn_worker(
                     Err(err) => send(WorkerEvent::EncodeLine(format!(
                         "probing the source failed: {err}"
                     ))),
+                }
+            }
+        }
+
+        // The optional Opus audio encode (Audio page "Encode to Opus"):
+        // start it NOW so the tracks cook beside the encoder - hours of
+        // video leave plenty of room for minutes of audio, and the mux
+        // mounts the finished files when both are through. When the Audio
+        // page already runs this exact pass (same source, settings,
+        // tracks), this job joins its result instead of encoding twice
+        // (one audio slot per app).
+        let mut audio_rx: Option<std::sync::mpsc::Receiver<Result<Vec<OpusTrack>, String>>> = None;
+        let mut audio_why: Option<String> = None;
+        if settings.container == Container::Mkv {
+            if let Some(slot) = &audio_slot {
+                let _ = slot; // the wait happens at the mux; nothing to start
+                send(WorkerEvent::EncodeLine(
+                    "audio: joining the Opus encode already running for these settings".to_string(),
+                ));
+            } else if let Some(info) = video.as_ref() {
+                let ffmpeg = ffprobe
+                    .as_ref()
+                    .map(|p| p.with_file_name("ffmpeg.exe"))
+                    .filter(|p| p.is_file());
+                match (ffmpeg, &settings.audio) {
+                    (Some(exe), audio) => {
+                        if let Some(req) = audio_pass::build_req(
+                            exe,
+                            &source,
+                            info,
+                            audio,
+                            cancel.clone(),
+                            audio_pid_slot.clone(),
+                        ) {
+                            send(WorkerEvent::AudioStarted);
+                            send(WorkerEvent::EncodeLine(format!(
+                                "audio: encoding {} track(s) to Opus beside the video \
+                                 (find gain -> FLAC -> libopus)",
+                                req.tracks.len()
+                            )));
+                            let (txa, rxa) = std::sync::mpsc::channel();
+                            let tx_ev = tx.clone();
+                            let ctx_ev = ctx.clone();
+                            let loga = log.clone();
+                            std::thread::spawn(move || {
+                                let send = |ev: WorkerEvent| {
+                                    tx_ev.send(ev).ok();
+                                    ctx_ev.request_repaint();
+                                };
+                                let result = audio_pass::run(&req, &send);
+                                if let Err(why) = &result {
+                                    loga.line(&format!("audio pass ended: {why}"));
+                                }
+                                txa.send(result).ok();
+                            });
+                            audio_rx = Some(rxa);
+                        }
+                    }
+                    (None, audio) if audio.opus.reencode && audio.mode == AudioMode::Select => {
+                        send(WorkerEvent::EncodeLine(
+                            "audio: ffmpeg not found - the Opus encode is skipped, the \
+                             chosen tracks will be copied"
+                                .to_string(),
+                        ));
+                        audio_why = Some(
+                            "the Opus encode could not start (ffmpeg not found) - tracks \
+                             were copied instead"
+                                .to_string(),
+                        );
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1092,6 +1166,15 @@ pub(crate) fn spawn_worker(
             }
             Err(err) => (false, format!("waiting for the encoder: {err}")),
         };
+        // The video failed: the audio pass has nothing to feed anymore.
+        // Kill its running ffmpeg (best effort - it also ends the pass on
+        // its own; the job's cancel flag is deliberately NOT raised, an
+        // encoder failure must not read as a user cancel).
+        if !ok {
+            for pid in std::mem::take(&mut *audio_pid_slot.lock().unwrap()) {
+                let _ = essencoder_runner::kill_pid(pid);
+            }
+        }
         // Second step for the MKV container: copy-mux the temporary WebM
         // together with the source's audio/subtitle streams (nothing is
         // re-encoded: -c copy). TrueHD, DTS/DTS-HD, E-AC-3 and PGS are
@@ -1116,6 +1199,69 @@ pub(crate) fn spawn_worker(
                     })
                     .filter(|p| p.is_file());
                 let mut mux_warning: Option<String> = None;
+                // The finished Opus files, waiting for the pass if it is
+                // still cooking (the last track of a long film can still
+                // be encoding when the video finishes). An audio failure
+                // never loses the encode: the mux falls back to copying
+                // the source tracks and the job carries a warning.
+                let audio_ready: Vec<OpusTrack> = {
+                    let mut waited = false;
+                    let wait_and_log = |waited: &mut bool| {
+                        if !*waited {
+                            send(WorkerEvent::EncodeLine(
+                                "mux: waiting for the audio encode to finish...".to_string(),
+                            ));
+                            *waited = true;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                    };
+                    let mut result: Option<Result<Vec<OpusTrack>, String>> = None;
+                    if let Some(rx) = &audio_rx {
+                        loop {
+                            match rx.try_recv() {
+                                Ok(r) => {
+                                    result = Some(r);
+                                    break;
+                                }
+                                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                    result = Some(Err("the audio encode thread died".to_string()));
+                                    break;
+                                }
+                                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                                    wait_and_log(&mut waited)
+                                }
+                            }
+                        }
+                    } else if let Some(slot) = &audio_slot {
+                        // Joined page pass: its thread writes the result.
+                        loop {
+                            let taken = slot.result.lock().unwrap().clone();
+                            if let Some(r) = taken {
+                                result = Some(r);
+                                break;
+                            }
+                            wait_and_log(&mut waited);
+                        }
+                    }
+                    match result {
+                        Some(Ok(tracks)) => {
+                            if !tracks.is_empty() {
+                                log.line(&format!(
+                                    "audio: {} track(s) ready for the mux",
+                                    tracks.len()
+                                ));
+                            }
+                            tracks
+                        }
+                        Some(Err(why)) => {
+                            log.line(&format!("audio fell back to copies: {why}"));
+                            audio_why =
+                                Some(format!("{why} - the source tracks are muxed as copies"));
+                            Vec::new()
+                        }
+                        None => Vec::new(),
+                    }
+                };
                 // Dolby Vision comes first (AGENTS.md item 31): remux the finished
                 // video through mkvmerge so the temp file becomes real Matroska with
                 // the container-level **Dolby Vision configuration record** - mkvmerge
@@ -1221,12 +1367,24 @@ pub(crate) fn spawn_worker(
                                  are re-encoded to SRT"
                             )));
                         }
+                        // Finished Opus files replace their source tracks
+                        // in the mount (language and title carried over);
+                        // everything else stays the plain copy map.
+                        let mounts =
+                            audio_pass::opus_mounts(&settings.audio, video.as_ref(), &audio_ready);
+                        if !mounts.is_empty() {
+                            send(WorkerEvent::EncodeLine(format!(
+                                "mux: {} track(s) mounted from the finished Opus files",
+                                mounts.len()
+                            )));
+                        }
                         let mux_args = build_mux_args(
                             &encode_out,
                             &source,
                             final_out,
                             &settings.audio,
                             &sub_codecs,
+                            &mounts,
                         );
                         send(WorkerEvent::EncodeLine(format!(
                             "muxing audio/subtitle tracks... ffmpeg {}",
@@ -1412,12 +1570,18 @@ pub(crate) fn spawn_worker(
         }
         // The mux safety net left the video under the video-only name:
         // that file IS the result the report and the UI should point at.
-        let warning = kept_video.as_ref().map(|kept| {
-            format!(
-                "the MKV mux failed - video kept (video only) at {}",
-                kept.display()
-            )
-        });
+        let warning = kept_video
+            .as_ref()
+            .map(|kept| {
+                format!(
+                    "the MKV mux failed - video kept (video only) at {}",
+                    kept.display()
+                )
+            })
+            // The mux itself worked but the Opus audio pass did not: the
+            // MKV carries copied source tracks - say so (the video is
+            // complete, only the audio plan changed).
+            .or(audio_why.filter(|w| !w.is_empty()));
         let size_source = kept_video.clone().unwrap_or_else(|| output.clone());
         let size_bytes = std::fs::metadata(&size_source)
             .map(|m| m.len())

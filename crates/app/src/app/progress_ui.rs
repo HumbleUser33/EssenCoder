@@ -44,6 +44,30 @@ pub(crate) fn grain_progress_ui(ui: &mut egui::Ui, p: EncodeProgress, width: Opt
     ui.add(bar);
 }
 
+/// The audio lane's bar: the standalone Opus encode (Audio page) or the
+/// one a video job runs beside the encoder. Steps are the per-track
+/// stages (find gain / FLAC / Opus), so the label carries the track.
+pub(crate) fn audio_progress_ui(
+    ui: &mut egui::Ui,
+    done: usize,
+    total: usize,
+    label: &str,
+    width: Option<f32>,
+) {
+    let fraction = if total == 0 {
+        0.05
+    } else {
+        (done as f32 / total as f32).clamp(0.02, 1.0)
+    };
+    let mut bar = egui::ProgressBar::new(fraction)
+        .text(format!("audio - {label}"))
+        .fill(egui::Color32::from_rgb(104, 158, 108));
+    if let Some(w) = width {
+        bar = bar.desired_width(w);
+    }
+    ui.add(bar);
+}
+
 /// Label of a preparation stage: what runs, and for how long. Indexing
 /// with its live counter (LSMAS percents) adds frames + measured fps, or
 /// a plain percent when the frame total is unknown; HDR extraction stays
