@@ -101,11 +101,13 @@ impl Tune {
 
 /// Output container. The encoder writes WebM natively; MKV is produced by a
 /// second ffmpeg copy-mux of the WebM plus the source's audio/subtitle
-/// streams (no re-encode). AV1 is valid in both containers.
+/// streams (no re-encode). AV1 is valid in both containers. MKV is the
+/// default: it carries audio and subtitles, and it is what a movie encode
+/// almost always wants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Container {
-    #[default]
     WebM,
+    #[default]
     Mkv,
 }
 
@@ -1415,16 +1417,28 @@ fn itsoffset_secs(ms: i32) -> String {
     format!("{sign}{}.{:03}", ms / 1000, ms % 1000)
 }
 
+/// The channel count that actually reaches the Opus encoder: a downmix
+/// set on the Audio page replaces the source's count (the FLAC step
+/// already applied `-ac`). Unknown counts assume stereo.
+fn opus_effective_channels(s: &OpusSettings, source_channels: Option<u32>) -> u32 {
+    match s.downmix {
+        OpusDownmix::Mono => 1,
+        OpusDownmix::Stereo => 2,
+        OpusDownmix::Original => source_channels.unwrap_or(2),
+    }
+}
+
 /// Opus bitrate for one track (kbit/s): the manual value when > 0, else
-/// auto by channel count - mono 96, stereo 160, 5.1 and above 250 (the
-/// 250 the user standardizes on for 5.1, scaled down where it would only
-/// bloat the file). An unknown channel count assumes stereo: a smaller
-/// file beats an over-sized guess.
+/// auto by the effective channel count (a downmix on the Audio page
+/// counts) - mono 96, stereo 160, 5.1 and above 250 (the 250 the user
+/// standardizes on for 5.1, scaled down where it would only bloat the
+/// file). An unknown channel count assumes stereo: a smaller file beats
+/// an over-sized guess.
 pub fn opus_bitrate_kbps(s: &OpusSettings, channels: Option<u32>) -> u32 {
     if s.bitrate_kbps > 0 {
         return s.bitrate_kbps;
     }
-    match channels.unwrap_or(2) {
+    match opus_effective_channels(s, channels) {
         0 | 1 => 96,
         2 => 160,
         _ => 250,
@@ -1547,12 +1561,22 @@ pub fn opus_flac_args(
 /// StaxRip's Quality/Complexity fields have no counterpart and none is
 /// needed. Frame duration and application are always explicit: the
 /// Encode-page command preview then mirrors the UI one-for-one.
+///
+/// Surround (3..8 channels) gets an explicit canonical `channel_layout`:
+/// Opus encodes multichannel through its mapping family 1, and ffmpeg's
+/// libopus rejects non-canonical layouts (measured with the bundled
+/// build: a TrueHD 5.1 decodes as `5.1(side)`, which fails
+/// "Invalid channel layout 5.1(side) for specified mapping family 1").
+/// Naming the canonical layout lets ffmpeg reorder the channels itself;
+/// a more-than-7.1 source has no Opus counterpart and is left to fail
+/// loudly (the Audio page downmix is the escape hatch).
 pub fn opus_encode_args(
     flac: &std::path::Path,
     out_opus: &std::path::Path,
     s: &OpusSettings,
     channels: Option<u32>,
 ) -> Vec<String> {
+    let eff_channels = opus_effective_channels(s, channels);
     let mut args = vec![
         "-y".to_string(),
         "-hide_banner".to_string(),
@@ -1578,6 +1602,20 @@ pub fn opus_encode_args(
         "-frame_duration".to_string(),
         fmt_lufs(s.frame_ms),
     ];
+    if (3..=8).contains(&eff_channels) {
+        args.extend([
+            "-channel_layout".to_string(),
+            match eff_channels {
+                3 => "3.0",
+                4 => "quad",
+                5 => "5.0",
+                6 => "5.1",
+                7 => "6.1",
+                _ => "7.1",
+            }
+            .to_string(),
+        ]);
+    }
     if s.packet_loss > 0 {
         args.extend([
             "-packet_loss".to_string(),
@@ -1958,6 +1996,9 @@ Output Integrated:   -24.0 LUFS
         assert!(base.contains("-application audio"), "{base}");
         assert!(base.contains("-frame_duration 20"), "{base}");
         assert!(base.contains("-f opus"), "{base}"); // the staged cache name has no guessable extension
+                                                     // 5.1 gets the canonical layout: ffmpeg's libopus rejects the
+                                                     // source-typical "5.1(side)" (measured, the real-world failure).
+        assert!(base.contains("-channel_layout 5.1"), "{base}");
         assert!(!base.contains("-packet_loss"), "{base}");
         assert!(!base.contains("apply_phase_inv"), "{base}"); // on is the codec default
         let s = crate::encode::OpusSettings {
@@ -1975,6 +2016,22 @@ Output Integrated:   -24.0 LUFS
         assert!(a.contains("-frame_duration 10"), "{a}");
         assert!(a.contains("-packet_loss 5"), "{a}");
         assert!(a.contains("-apply_phase_inv false"), "{a}");
+        // Stereo never carries the surround option.
+        assert!(!a.contains("channel_layout"), "{a}");
+        // A mono downmix of a 5.1 source: mono bitrate, no layout - the
+        // FLAC step already reduced the track to one channel.
+        let mono = opus_encode_args(
+            p("a.flac"),
+            p("a.opus"),
+            &crate::encode::OpusSettings {
+                downmix: OpusDownmix::Mono,
+                ..Default::default()
+            },
+            Some(6),
+        )
+        .join(" ");
+        assert!(mono.contains("-b:a 96k"), "{mono}");
+        assert!(!mono.contains("channel_layout"), "{mono}");
         let cbr = opus_encode_args(
             p("a.flac"),
             p("a.opus"),

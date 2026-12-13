@@ -81,8 +81,12 @@ pub struct AutoBoostSettings {
     /// 2 or 1 are more precise (and slower) on short or mixed scenes.
     pub sample_step: u32,
     /// Parallel scoring processes (vspipe workers over frame ranges).
-    /// 0 = auto: one per core, capped at `MAX_SCORING_JOBS`. The GPU
-    /// metric always runs a single process (the GPU is already parallel).
+    /// Default **1**: the measured pipelines plateau at one worker for
+    /// the GPU metric and for a GPU denoiser, and a single worker keeps
+    /// the overlapped grain analysis fast (`docs/scoring-parallel-
+    /// vship.md`, `docs/grain-scoring-overlap.md`). 0 = auto: one per
+    /// core, capped at `MAX_SCORING_JOBS` - a manual count stays
+    /// honoured too, many-core users can still climb.
     pub scoring_jobs: u32,
     /// Split the fast pass over several `vspipe -s/-e | SvtAv1EncApp`
     /// segment processes (merged back into one IVF). Off by default:
@@ -120,7 +124,7 @@ impl Default for AutoBoostSettings {
             fast_speed: Speed::Faster,
             metric: BoostMetric::Xpsnr,
             sample_step: METRIC_SAMPLE_STEP as u32,
-            scoring_jobs: 0,
+            scoring_jobs: 1,
             fastpass_parallel: false,
             fastpass_workers: 0,
             aggressive: false,
@@ -900,13 +904,19 @@ mod tests {
     #[test]
     fn scoring_jobs_resolves_auto_and_clamps() {
         let auto = AutoBoostSettings::default();
-        assert_eq!(auto.scoring_jobs, 0);
-        // Old job files without the field stay on auto.
+        // The shipped default is a single worker (measured plateaus,
+        // docs/scoring-parallel-vship.md); 0 stays available as auto.
+        assert_eq!(auto.scoring_jobs, 1);
+        // Old job files without the field land on the same single worker.
         let legacy: AutoBoostSettings = serde_json::from_str("{}").unwrap();
-        assert_eq!(legacy.scoring_jobs, 0);
-        assert_eq!(auto.scoring_jobs_resolved(16), 8); // capped
-        assert_eq!(auto.scoring_jobs_resolved(3), 3);
-        assert_eq!(auto.scoring_jobs_resolved(0), 1); // never 0 workers
+        assert_eq!(legacy.scoring_jobs, 1);
+        let zero = AutoBoostSettings {
+            scoring_jobs: 0,
+            ..Default::default()
+        };
+        assert_eq!(zero.scoring_jobs_resolved(16), 8); // capped
+        assert_eq!(zero.scoring_jobs_resolved(3), 3);
+        assert_eq!(zero.scoring_jobs_resolved(0), 1); // never 0 workers
         let two = AutoBoostSettings {
             scoring_jobs: 2,
             ..Default::default()
