@@ -258,6 +258,9 @@ pub(crate) fn spawn_worker(
                                 if let Err(why) = &result {
                                     loga.line(&format!("audio pass ended: {why}"));
                                 }
+                                // The lanes listen to AudioDone to stop their
+                                // bar (the mux itself reads the mpsc result).
+                                send(WorkerEvent::AudioDone(result.clone()));
                                 txa.send(result).ok();
                             });
                             audio_rx = Some(rxa);

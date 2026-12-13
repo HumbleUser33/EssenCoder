@@ -362,6 +362,30 @@ impl EssenCoderApp {
                     super::progress_ui::grain_progress_ui(ui, gp, Some(width));
                 });
             }
+            // The Opus audio pass this job runs beside the encoder (or
+            // joins from the Audio page): same placement as the grain bar.
+            if self.queue.running_id == Some(job.id) && self.encode.audio_pass.running {
+                let ap = &self.encode.audio_pass;
+                ui.horizontal(|ui| {
+                    if let Some((left, width)) = bar_align {
+                        let indent = (left - ui.cursor().min.x).max(0.0);
+                        if indent > 0.5 {
+                            ui.add_space(indent);
+                        }
+                        super::progress_ui::audio_progress_ui(
+                            ui,
+                            ap.done,
+                            ap.total,
+                            &ap.label,
+                            Some(width),
+                        );
+                    } else {
+                        super::progress_ui::audio_progress_ui(
+                            ui, ap.done, ap.total, &ap.label, None,
+                        );
+                    }
+                });
+            }
             // Running job: the newest encoder line, so the startup phase is
             // not a black hole (its own line, never crowding the bar).
             if matches!(job.state, JobState::Running) {
