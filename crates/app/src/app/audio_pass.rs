@@ -4,13 +4,14 @@
 //! is the pattern - own pid slot, own cancel, progress events).
 //!
 //! Per chosen track: **write the FLAC** (one decode of the source, a
-//! bit-exact copy; the official R128 measurement can ride on that write),
-//! **find gain** (the measurement, taken over the cheap FLAC instead of a
-//! second read of the source), **FLAC to Opus** (ffmpeg's libopus, the
-//! measured loudnorm and the optional `-ac` downmix applied on the way
-//! in). Tracks cook **in parallel**, `MAX_AUDIO_JOBS` at a time. A failed
-//! FLAC step relays the track to one direct `source -> Opus` run
-//! instead (no multi-GB file involved - the 2026-12-13 field report).
+//! bit-exact copy with no filter on it at all), **measure** that copy
+//! (`volumedetect` + `ebur128`, its own pass because an analysis filter in
+//! the write would touch the samples), **FLAC to Opus** (ffmpeg's libopus,
+//! with the one static gain the measurement produced and the optional `-ac`
+//! downmix applied on the way in). Tracks cook **in parallel**,
+//! `MAX_AUDIO_JOBS` at a time. A failed FLAC step relays the track to one
+//! direct `source -> Opus` run instead (no multi-GB file involved - the
+//! 2026-12-13 field report).
 //! Finished files
 //! live in `data/opuscache/` (see `essencoder_core::opuscache`): the
 //! cache key is source + ffmpeg + encode settings + track - never the
@@ -29,7 +30,7 @@ use std::sync::{Arc, Mutex};
 
 use eframe::egui;
 use essencoder_core::encode::{
-    self, AudioMode, AudioSettings, Container, LoudnormMeasured, OpusMeasure, OpusSettings,
+    self, AudioMode, AudioSettings, Container, OpusSettings, OpusTarget,
 };
 use essencoder_core::opuscache;
 use essencoder_core::probe::VideoInfo;
@@ -46,11 +47,29 @@ pub(crate) struct OpusTrack {
 }
 
 /// A chosen track the pass will encode (already-Opus tracks are filtered
-/// out - the mux copies them). Channels feed the automatic bitrate.
+/// out - the mux copies them). Channels feed the automatic bitrate, the
+/// language and title only name the track in the log.
 #[derive(Debug, Clone)]
 pub(crate) struct AudioPassTrack {
     pub stream_index: u32,
     pub channels: Option<u32>,
+    pub language: Option<String>,
+    pub title: Option<String>,
+}
+
+impl AudioPassTrack {
+    /// `4 (kor "BTM DDP5.1")` - the track the way the Audio page lists it,
+    /// so a log line says which of a movie's six tracks it is about.
+    fn words(&self) -> String {
+        let mut s = self.stream_index.to_string();
+        if let Some(lang) = self.language.as_deref().filter(|l| !l.trim().is_empty()) {
+            s.push_str(&format!(" ({})", lang.trim()));
+        }
+        if let Some(title) = self.title.as_deref().filter(|t| !t.trim().is_empty()) {
+            s.push_str(&format!(" \"{}\"", title.trim()));
+        }
+        s
+    }
 }
 
 /// Everything a pass needs, owned, so the worker thread (page button or
@@ -94,6 +113,8 @@ fn wanted(
         tracks.push(AudioPassTrack {
             stream_index: t.stream_index,
             channels: src.channels,
+            language: src.language.clone(),
+            title: src.title.clone(),
         });
     }
     if tracks.is_empty() {
@@ -245,23 +266,31 @@ fn sweep_stale(cache_dir: &Path) {
 }
 
 /// How many tracks the pass cooks at once. Every step is one
-/// single-threaded ffmpeg child (audio decoders and `loudnorm` do not
-/// parallelize inside one process), so N tracks simply means N cores - the
-/// only way this part of the job scales on a weak CPU. Four covers the
-/// realistic cases (a film track, its commentary, a second dub) without
-/// starving a video encode running beside the pass.
+/// single-threaded ffmpeg child (the audio decoders, the loudness scanner
+/// and libopus do not parallelize inside one process), so N tracks simply
+/// means N cores - the only way this part of the job scales on a weak CPU.
+/// Four covers the realistic cases (a film track, its commentary, a second
+/// dub) without starving a video encode running beside the pass.
 const MAX_AUDIO_JOBS: usize = 4;
 
 /// The words of the progress bar's label - with tracks running side by
-/// side the label lists each one's current step, e.g. `1: FLAC  3: gain`.
+/// side the label lists each one's current step, e.g. `1: FLAC  4: measure`.
 const LANE_WAIT: &str = "waiting";
 const LANE_FLAC: &str = "FLAC";
-const LANE_FLAC_GAIN: &str = "FLAC + gain";
-const LANE_GAIN_FLAC: &str = "gain";
-const LANE_GAIN_SRC: &str = "gain (source)";
+const LANE_MEASURE: &str = "measure";
+const LANE_MEASURE_SRC: &str = "measure (source)";
 const LANE_OPUS: &str = "Opus";
 const LANE_OPUS_DIRECT: &str = "Opus (direct)";
 const LANE_DONE: &str = "done";
+
+/// The volume target as the few words of a log line (`-20 LUFS`,
+/// `full scale`).
+fn target_words(target: OpusTarget) -> String {
+    match target.lufs() {
+        Some(t) => format!("{t} LUFS"),
+        None => "full scale".to_string(),
+    }
+}
 
 /// The one bar a parallel pass drives: the sum of every track's stages,
 /// with a text naming what each track is doing right now. Cancel is not
@@ -360,16 +389,14 @@ pub(crate) fn run(
             ready.len()
         )));
     }
-    // What each track walks: FLAC (with the official measurement folded
-    // into its write when that reference was chosen), then the separate
-    // gain pass the StaxRip reference still needs, then the Opus encode.
-    let fuse = req.opus.normalize && req.opus.measure == OpusMeasure::OfficialR128;
+    // What each track walks: the FLAC copy, the measurement over it (when a
+    // gain is wanted), then the Opus encode.
     let pp = PassProgress::new(
         missing
             .iter()
             .map(|t| (t.stream_index, LANE_WAIT))
             .collect(),
-        missing.len() * (2 + usize::from(req.opus.normalize && !fuse)),
+        missing.len() * (2 + usize::from(req.opus.normalize)),
     );
     // A track that fails ends the pass, so its siblings must stop at their
     // next checkpoint instead of finishing a whole movie for nothing. This
@@ -397,7 +424,7 @@ pub(crate) fn run(
             if abort.load(Ordering::Relaxed) || req.cancel.is_cancelled() {
                 break;
             }
-            handles.push(scope.spawn(move || encode_track(t, req, pp, send, fuse, abort)));
+            handles.push(scope.spawn(move || encode_track(t, req, pp, send, abort)));
         }
         for h in handles {
             results.push(
@@ -420,18 +447,20 @@ pub(crate) fn run(
     Ok(ready)
 }
 
-/// One track all the way to the cache: the FLAC copy of the source (the
-/// official R128 measurement riding on that write when that reference was
-/// chosen), the loudnorm measurement over that FLAC for the StaxRip
-/// reference, then the Opus encode with the measured values applied. Every
-/// step is a fresh, cancellable child. A FLAC write that dies relays the
-/// track to one direct run instead (the 2026-12-13 field report).
+/// One track all the way to the cache: the FLAC copy of the source (no
+/// filter on it), the loudness measurement over that copy, the Opus encode
+/// with the one static gain it produced. Every step is a fresh, cancellable
+/// child. A FLAC write that dies relays the track to one direct run instead
+/// (the 2026-12-13 field report); its measurement then reads the source.
+///
+/// A track whose measurement yields nothing usable is still encoded, at the
+/// source volume, and the log says so: losing a movie over a volume number
+/// was the v0.3.13 failure this pipeline replaces.
 fn encode_track(
     t: &AudioPassTrack,
     req: &AudioPassReq,
     pp: &PassProgress,
     send: &(dyn Fn(WorkerEvent) + Send + Sync),
-    fuse: bool,
     abort: &AtomicBool,
 ) -> Result<OpusTrack, String> {
     let idx = t.stream_index;
@@ -446,14 +475,12 @@ fn encode_track(
     // Keep the FLAC next to its staged Opus: big files are never copied
     // here, and `clear` (Tools page) owns the folder's shapes.
     let flac = PathBuf::from(format!("{}.flac", staged.display()));
-    // One loudness measurement over `input`: stream `0` for the
-    // single-stream FLAC, the source's own index when there is no FLAC.
-    let measure = |input: &Path, stream: u32| -> Result<LoudnormMeasured, String> {
+    // One loudness reading over `input`: stream `0` for the single-stream
+    // FLAC, the source's own index when there is no FLAC. `None` is a
+    // result, not an error (see the module's policy above).
+    let measure = |input: &Path, stream: u32| -> Result<Option<encode::Loudness>, String> {
         let mut cmd = Command::new(&req.ffmpeg);
-        cmd.args(match req.opus.measure {
-            OpusMeasure::Staxrip => encode::loudnorm_measure_args(input, stream),
-            OpusMeasure::OfficialR128 => encode::ebur128_measure_args(input, stream),
-        });
+        cmd.args(encode::loudness_measure_args(input, stream));
         let out = run_prep_tool(&mut cmd, &prep)
             .map_err(|e| format!("starting the loudness measurement: {e}"))?
             .ok_or_else(|| {
@@ -466,25 +493,18 @@ fn encode_track(
                 stderr_tail(&out.stderr)
             ));
         }
-        let text = String::from_utf8_lossy(&out.stderr);
-        match req.opus.measure {
-            OpusMeasure::Staxrip => encode::parse_loudnorm_summary(&text),
-            OpusMeasure::OfficialR128 => encode::parse_ebur128_summary(&text),
-        }
-        .ok_or_else(|| format!("ffmpeg printed no loudness summary for track {idx}"))
+        Ok(encode::parse_loudness(&String::from_utf8_lossy(
+            &out.stderr,
+        )))
     };
-    // 1. FLAC first: ONE decode of the source, a bit-exact copy. Nothing
-    //    is applied to the sound any more here, which is what lets the
-    //    official measurement ride along at no measurable cost.
-    pp.step(
-        send,
-        idx,
-        if fuse { LANE_FLAC_GAIN } else { LANE_FLAC },
-        true,
-    );
+    // 1. FLAC first: ONE decode of the source, a copy with nothing applied
+    //    to it - which is what lets the measurement read the exact samples
+    //    the encoder will get (see `encode::loudness_measure_af` for why the
+    //    measurement cannot ride on this write).
+    pp.step(send, idx, LANE_FLAC, true);
     let started = std::time::Instant::now();
     let mut cmd = Command::new(&req.ffmpeg);
-    cmd.args(encode::opus_flac_args(&req.source, idx, fuse, &flac));
+    cmd.args(encode::opus_flac_args(&req.source, idx, &flac));
     let out = run_prep_tool(&mut cmd, &prep)
         .map_err(|e| format!("starting the FLAC conversion: {e}"))?
         .ok_or_else(|| {
@@ -501,19 +521,6 @@ fn encode_track(
         started.elapsed().as_secs_f64(),
         if flac_ok { "" } else { " (FAILED)" }
     )));
-    // Fused numbers count only for a complete write: a truncated pass
-    // measured a truncated file.
-    let mut measured = flac_ok
-        .then(|| encode::parse_ebur128_summary(&String::from_utf8_lossy(&out.stderr)))
-        .flatten();
-    if let Some(m) = measured {
-        // The step that never ran is worth a line too: it is what tells the
-        // two references apart in the log.
-        send(WorkerEvent::EncodeLine(format!(
-            "audio: track {idx} gain measured with the FLAC write (ebur128): I {:.1} LUFS, TP {:.1} dBTP, LRA {:.1} LU, gate {:.1} LUFS",
-            m.input_i, m.input_tp, m.input_lra, m.input_thresh
-        )));
-    }
     let relay_note = if flac_ok {
         String::new()
     } else {
@@ -531,50 +538,65 @@ fn encode_track(
         )));
         why
     };
-    // 2. The measurement that did not ride along. Over the FLAC when it
-    //    exists: bit-identical to the source (the loudnorm numbers are the
-    //    same, measured) and far cheaper to decode. Over the source when
-    //    the FLAC is gone - the relay has no other choice, and for the
-    //    Staxrip reference that stage was in the plan either way.
-    if req.opus.normalize && measured.is_none() {
-        let planned = req.opus.measure == OpusMeasure::Staxrip;
+    // 2. The measurement, over that copy: the same samples the encoder will
+    //    read, and a FLAC decodes far cheaper than the source. Over the
+    //    source when the FLAC is gone - the relay has no other choice, and
+    //    the stage was in the plan either way.
+    let mut gain_db = None;
+    if req.opus.normalize {
         let (input, stream, lane) = if flac_ok {
-            (flac.as_path(), 0, LANE_GAIN_FLAC)
+            (flac.as_path(), 0, LANE_MEASURE)
         } else {
-            (req.source.as_path(), idx, LANE_GAIN_SRC)
+            (req.source.as_path(), idx, LANE_MEASURE_SRC)
         };
-        pp.step(send, idx, lane, planned);
+        pp.step(send, idx, lane, true);
         let started = std::time::Instant::now();
-        let m = measure(input, stream)?;
-        send(WorkerEvent::EncodeLine(format!(
-            "audio: track {idx} gain measured in {:.1} s ({}): I {:.1} LUFS, TP {:.1} dBTP, LRA {:.1} LU, gate {:.1} LUFS",
-            started.elapsed().as_secs_f64(),
-            match req.opus.measure {
-                OpusMeasure::Staxrip => "loudnorm",
-                OpusMeasure::OfficialR128 => "ebur128",
-            },
-            m.input_i,
-            m.input_tp,
-            m.input_lra,
-            m.input_thresh
-        )));
-        measured = Some(m);
+        match measure(input, stream)? {
+            Some(l) => {
+                let plan = encode::loudness_gain_db(&l, req.opus.target, req.opus.never_reduce);
+                gain_db = (plan.gain_db != 0.0).then_some(plan.gain_db);
+                send(WorkerEvent::EncodeLine(format!(
+                    "audio: track {} measured in {:.1} s: I {:.1} LUFS, sample peak {}, true peak {:.1} dBTP, LRA {:.1} LU ({} summary block(s), the whole-track one) -> gain {:+.1} dB to {}{}",
+                    t.words(),
+                    started.elapsed().as_secs_f64(),
+                    l.integrated,
+                    l.sample_peak
+                        .map(|p| format!("{p:.1} dBFS"))
+                        .unwrap_or_else(|| "unknown".to_string()),
+                    l.true_peak,
+                    l.lra,
+                    l.blocks,
+                    plan.gain_db,
+                    target_words(req.opus.target),
+                    plan.limit.explain()
+                )));
+            }
+            // The policy for a track nothing can be measured on: encode it,
+            // at the volume it has. A wrong gain is worse than no gain, and
+            // losing the movie is worse than both.
+            None => {
+                send(WorkerEvent::EncodeLine(format!(
+                    "audio: track {idx} measured in {:.1} s but ffmpeg reported no usable loudness value - encoding at the source volume",
+                    started.elapsed().as_secs_f64()
+                )));
+            }
+        }
     }
     if stopped() {
         let _ = std::fs::remove_file(&flac);
         return Err("cancelled".to_string());
     }
-    // 3. Opus, measured values and downmix applied on the way in: from the
+    // 3. Opus, the one gain and the downmix applied on the way in: from the
     //    FLAC when it exists, straight from the source after a relay.
     if !flac_ok {
         pp.step(send, idx, LANE_OPUS_DIRECT, true);
-        return run_track_direct(t, req, &prep, send, pp, measured, &relay_note);
+        return run_track_direct(t, req, &prep, send, pp, gain_db, &relay_note);
     }
     pp.step(send, idx, LANE_OPUS, true);
     let started = std::time::Instant::now();
     let mut cmd = Command::new(&req.ffmpeg);
     cmd.args(encode::opus_encode_args(
-        &flac, &staged, &req.opus, t.channels, measured,
+        &flac, &staged, &req.opus, t.channels, gain_db,
     ));
     let out = run_prep_tool(&mut cmd, &prep)
         .map_err(|e| format!("starting the Opus encoder: {e}"))?
@@ -605,9 +627,9 @@ fn encode_track(
 }
 
 /// The relay of a track whose FLAC write failed: one ffmpeg run from the
-/// source straight into the staged cache file, with the same measured
-/// values and the same libopus settings as the normal path - and never a
-/// multi-GB intermediate.
+/// source straight into the staged cache file, with the same gain and the
+/// same libopus settings as the normal path - and never a multi-GB
+/// intermediate.
 #[allow(clippy::too_many_arguments)] // the track, its context and the progress plumbing
 fn run_track_direct(
     t: &AudioPassTrack,
@@ -615,7 +637,7 @@ fn run_track_direct(
     prep: &Prep,
     send: &(dyn Fn(WorkerEvent) + Send + Sync),
     pp: &PassProgress,
-    measured: Option<LoudnormMeasured>,
+    gain_db: Option<f64>,
     flac_why: &str,
 ) -> Result<OpusTrack, String> {
     let idx = t.stream_index;
@@ -626,7 +648,7 @@ fn run_track_direct(
     cmd.args(encode::opus_direct_args(
         &req.source,
         idx,
-        measured,
+        gain_db,
         &req.opus,
         t.channels,
         &staged,

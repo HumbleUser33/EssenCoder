@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::encode::{OpusMeasure, OpusSettings};
+use crate::encode::OpusSettings;
 use crate::hdrcache::{fnv1a64, stamp_of, stamp_path};
 
 /// The encode side of the cache key: everything the finished `.opus`
@@ -29,20 +29,25 @@ use crate::hdrcache::{fnv1a64, stamp_of, stamp_path};
 /// deliberately absent (the item 17 logic for audio: a different final
 /// CRF reuses the encode).
 ///
-/// The loudness reference ([`OpusSettings::measure`]) IS in it: the two
-/// options aim the same target at two different measurements and their
-/// files must never be served for each other. A default (Staxrip)
-/// signature keeps the exact string of the versions before the option
-/// existed, so already-encoded movies stay valid.
+/// `opus-v2`: v0.3.14 replaced the two-pass `loudnorm` with one static gain
+/// computed from a validated measurement, so a file made by the old method
+/// is not the file this pipeline would write and must never be served for
+/// it. The volume target and `never_reduce` ARE in the key (they change the
+/// sound); the version bump means every movie is encoded once more with the
+/// new method, then the cache replays as before.
 pub fn settings_signature(s: &OpusSettings, stream_index: u32) -> String {
-    let measure = match s.measure {
-        OpusMeasure::Staxrip => String::new(),
-        m => format!(";measure={m:?}"),
-    };
     format!(
-        "opus-v1;idx={stream_index};br={};mode={:?};tune={:?};frame={};loss={};downmix={:?};norm={};phase={}{}",
-        s.bitrate_kbps, s.mode, s.tune, s.frame_ms, s.packet_loss, s.downmix, s.normalize,
-        s.phase_inversion, measure
+        "opus-v2;idx={stream_index};br={};mode={:?};tune={:?};frame={};loss={};downmix={:?};norm={};phase={};target={:?};floor={}",
+        s.bitrate_kbps,
+        s.mode,
+        s.tune,
+        s.frame_ms,
+        s.packet_loss,
+        s.downmix,
+        s.normalize,
+        s.phase_inversion,
+        s.target,
+        s.never_reduce
     )
 }
 
@@ -296,37 +301,33 @@ mod tests {
     }
 
     #[test]
-    fn the_two_loudness_references_never_serve_each_other() {
-        // The shipped default keeps the EXACT signature string of the
-        // versions before the option existed (movies encoded then stay
-        // findable); only the non-default reference adds a suffix.
-        let f = fixture("measure");
+    fn every_volume_choice_has_its_own_entry() {
+        // The volume target and the never-go-quieter choice change the
+        // sound, so they split the cache; the shipped defaults carry the
+        // v0.3.14 method marker (`opus-v2`), which is what keeps a file
+        // encoded by the old `loudnorm` pipeline from being served.
+        let f = fixture("volume");
         let default = settings_signature(&settings(), 1);
-        assert!(
-            !default.contains("measure"),
-            "the default signature must not change: {default}"
-        );
-        let mut official = settings();
-        official.measure = crate::encode::OpusMeasure::OfficialR128;
-        let official_sig = settings_signature(&official, 1);
-        assert!(
-            official_sig.contains(";measure=OfficialR128"),
-            "{official_sig}"
-        );
-        assert_ne!(default, official_sig);
-        // A stored default encode is never handed to an official request
-        // (they aim at the same target with different numbers), nor the
-        // other way around.
-        produce(&f, &default, b"opus staxrip");
-        assert!(lookup(&f.cache, &f.source, &f.ffmpeg, &official_sig).is_none());
-        produce(&f, &official_sig, b"opus official");
+        assert!(default.starts_with("opus-v2;"), "{default}");
+        let mut peak = settings();
+        peak.target = crate::encode::OpusTarget::Peak;
+        let peak_sig = settings_signature(&peak, 1);
+        let mut quiet = settings();
+        quiet.never_reduce = false;
+        let quiet_sig = settings_signature(&quiet, 1);
+        assert_ne!(default, peak_sig);
+        assert_ne!(default, quiet_sig);
+        assert_ne!(peak_sig, quiet_sig);
+        produce(&f, &default, b"opus -20");
+        assert!(lookup(&f.cache, &f.source, &f.ffmpeg, &peak_sig).is_none());
+        produce(&f, &peak_sig, b"opus peak");
         assert_eq!(
             std::fs::read(lookup(&f.cache, &f.source, &f.ffmpeg, &default).unwrap()).unwrap(),
-            b"opus staxrip"
+            b"opus -20"
         );
         assert_eq!(
-            std::fs::read(lookup(&f.cache, &f.source, &f.ffmpeg, &official_sig).unwrap()).unwrap(),
-            b"opus official"
+            std::fs::read(lookup(&f.cache, &f.source, &f.ffmpeg, &peak_sig).unwrap()).unwrap(),
+            b"opus peak"
         );
     }
 

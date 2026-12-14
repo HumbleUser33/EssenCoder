@@ -377,53 +377,84 @@ pub enum OpusDownmix {
     Stereo,
 }
 
-/// Which loudness reference the normalize step measures.
+/// What the volume of a re-encoded track is brought to (v0.3.14): one
+/// static gain computed from the measurement over the WHOLE track, never a
+/// dynamic normalization.
 ///
-/// Measured (2026-12-14, the bundled ffmpeg 7.1, `Test-samples\Sample-ORIG.mkv`):
-/// the two filters report the SAME numbers for stereo (I -29.7 vs -29.9,
-/// TP identical) and DIFFERENT ones for 5.1 (I -21.5 for `loudnorm` vs
-/// -24.2 for `ebur128`, 2.7 LU apart; LRA 27.8 vs 15.6), because `loudnorm`
-/// runs its own measurement on a 192 kHz resample of the multichannel
-/// signal while `ebur128` measures the EBU R128 way at the source rate.
-/// Both are legitimate - they are just two different answers to "how loud
-/// is this", so the user picks one:
+/// Why static, from the real files (2026-12-14, `docs/loudness-measure-pitfall.md`):
+/// ffmpeg's `loudnorm` - StaxRip's old reference and our own until v0.3.13 -
+/// switches to dynamic mode when a film's loudness range exceeds its 7 LU
+/// target and squeezes that range (measured on a 2 h 36 movie: 18.9 LU in,
+/// 10.6 LU out, samples pinned at full scale) and its measurement pass cost
+/// 427 s on that file where the R128 scanner used below needs 55 s.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum OpusMeasure {
-    /// ffmpeg's `loudnorm` summary: exactly StaxRip's values (its
-    /// `NormalizeFF` uses the same filter), so files match what StaxRip
-    /// (and EssenCoder up to v0.3.12) produced. Costs a pass over the
-    /// source that throws the audio away.
+pub enum OpusTarget {
+    /// -20 LUFS: full and clear without a listener reaching for the remote
+    /// (the shipped default: louder than the streaming platforms' -23/-24,
+    /// far from the crushing +0 LUFS a wrongly-measured gain produces).
     #[default]
-    Staxrip,
-    /// ffmpeg's `ebur128` scanner: the EBU R128 measurement a loudness
-    /// meter (or the players' own loudness display) reports. It is a pure
-    /// sink with no audio output, so it rides on the FLAC write at no
-    /// measurable cost (~1.1 s per 40 s of TrueHD 5.1 = the price of the
-    /// decode alone, vs 3.3 s through `loudnorm`) and no measurement pass
-    /// is needed at all. Surround-heavy films come out 2-3 dB quieter than
-    /// the StaxRip option: same target number, different reference.
-    OfficialR128,
+    Lufs20,
+    /// -24 LUFS: what the streaming platforms and StaxRip's own defaults
+    /// normalize to.
+    Lufs24,
+    /// -17 LUFS: deliberately loud (the old "podcast" number).
+    Lufs17,
+    /// StaxRip's idea: bring the loudest part of the track to full scale
+    /// (a true peak of 0 dBTP) instead of aiming at a loudness number.
+    Peak,
 }
 
-/// Loudnorm target of the normalize step: StaxRip's own defaults, read
-/// from its `AudioProfile.vb` (`ffmpegLoudnormIntegrated = -24`,
-/// `ffmpegLoudnormTruePeak = -2`, `ffmpegLoudnormLRA = 7`).
-pub const LOUDNORM_I: f64 = -24.0;
-/// See [`LOUDNORM_I`].
-pub const LOUDNORM_TP: f64 = -2.0;
-/// See [`LOUDNORM_I`].
-pub const LOUDNORM_LRA: f64 = 7.0;
+impl OpusTarget {
+    /// The UI label of the Audio page's "Volume target" combo.
+    pub fn label(self) -> &'static str {
+        match self {
+            OpusTarget::Lufs20 => "-20 LUFS (recommended)",
+            OpusTarget::Lufs24 => "-24 LUFS (streaming standard)",
+            OpusTarget::Lufs17 => "-17 LUFS (loud)",
+            OpusTarget::Peak => "Peak to full scale (StaxRip)",
+        }
+    }
+
+    /// The loudness the target aims at (None for [`OpusTarget::Peak`],
+    /// which aims at the true peak instead).
+    pub fn lufs(self) -> Option<f64> {
+        match self {
+            OpusTarget::Lufs20 => Some(-20.0),
+            OpusTarget::Lufs24 => Some(-24.0),
+            OpusTarget::Lufs17 => Some(-17.0),
+            OpusTarget::Peak => None,
+        }
+    }
+}
+
+/// The output true peak never goes above this (dBTP). A lossy encoder can
+/// overshoot the samples it is given (an Opus file measured +1.7 dBFS of
+/// sample peak from a chain that only reached 0), so the gain stops 1 dB
+/// short of full scale; [`PEAK_TARGET_DBTP`] is the one target that does not
+/// keep that room, because reaching full scale IS its point.
+pub const TRUE_PEAK_CEIL_DBTP: f64 = -1.0;
+/// The true peak [`OpusTarget::Peak`] aims at (StaxRip's full-scale aim).
+pub const PEAK_TARGET_DBTP: f64 = 0.0;
+/// A gain is never larger than this (a track reading 30 dB below target is a
+/// measurement to distrust, not +30 dB to apply) nor a reduction deeper -
+/// both limits only ever show up in the log as the reason.
+pub const MAX_GAIN_DB: f64 = 20.0;
 
 fn default_true() -> bool {
     true
 }
 
-/// The "Encode to Opus" choice (StaxRip method: measure loudness on the
-/// source, convert to FLAC with the measured loudnorm applied, then FLAC
-/// to Opus). Only the `Select` mode uses it, and only when `reencode`
-/// is on - the old copy-everything behavior stays the default.
+/// The "Encode to Opus" choice (v0.3.14: a **bit-exact FLAC copy** of the
+/// track, a loudness measurement over that copy, then FLAC to Opus with one
+/// static gain computed from it). Only the `Select` mode uses it, and only
+/// when `reencode` is on - the old copy-everything behavior stays the
+/// default.
+///
+/// `#[serde(from)]` is the migration path: files written by v0.3.13 carry a
+/// `measure` key and no `target`, and must load as what they did before
+/// (see [`OpusSettingsRepr`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(from = "OpusSettingsRepr")]
 pub struct OpusSettings {
     /// Re-encode the chosen tracks to Opus instead of copying them.
     /// Default off: profiles and queue files written before this feature
@@ -445,19 +476,82 @@ pub struct OpusSettings {
     #[serde(default)]
     pub packet_loss: u32,
     pub downmix: OpusDownmix,
-    /// Loudness-normalize to [`LOUDNORM_I`] LUFS (StaxRip ships this on
-    /// by default; off keeps the source volume).
+    /// Bring the track to [`OpusSettings::target`] with one static gain
+    /// (on by default, like StaxRip's normalize; off keeps the source volume
+    /// exactly as it is).
     #[serde(default = "default_true")]
     pub normalize: bool,
     /// Intensity-stereo phase inversion (on = the libopus and StaxRip
     /// default; only turning it off changes the command).
     #[serde(default = "default_true")]
     pub phase_inversion: bool,
-    /// Which loudness reference measures the gain (see [`OpusMeasure`]).
-    /// Default Staxrip: files written before this option - and after it,
-    /// unless the user switches - keep StaxRip's exact loudness.
-    #[serde(default)]
-    pub measure: OpusMeasure,
+    /// What the volume is brought to (see [`OpusTarget`]).
+    pub target: OpusTarget,
+    /// Never make a track quieter than the source: a file already louder
+    /// than the target is left alone (gain 0) instead of being turned down.
+    /// Shipped on, and the reason it exists as a choice: a track whose
+    /// measurement is unusable is encoded with 0 dB (see
+    /// [`parse_loudness`]), and a user who wants the target applied exactly
+    /// both ways can turn this off.
+    pub never_reduce: bool,
+}
+
+/// The on-disk shape of [`OpusSettings`]: every key optional, plus the keys
+/// older versions wrote. A file that carries `measure` (v0.3.13) is
+/// normalized to -24 LUFS by definition - that was the only target then - so
+/// it loads as [`OpusTarget::Lufs24`] and the user sees the number their file
+/// was made with; the method itself changed anyway, so that encode is built
+/// once more with the new pipeline. Files with neither key (v0.3.12 and
+/// older) get the shipped default.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct OpusSettingsRepr {
+    reencode: bool,
+    bitrate_kbps: u32,
+    mode: OpusRateMode,
+    tune: OpusTune,
+    #[serde(default = "default_opus_frame_ms")]
+    frame_ms: f64,
+    packet_loss: u32,
+    downmix: OpusDownmix,
+    #[serde(default = "default_true")]
+    normalize: bool,
+    #[serde(default = "default_true")]
+    phase_inversion: bool,
+    target: Option<OpusTarget>,
+    never_reduce: Option<bool>,
+    /// v0.3.13's "Volume measure" choice, gone from the UI with the
+    /// `loudnorm` pipeline it described.
+    measure: Option<LegacyMeasure>,
+}
+
+/// See [`OpusSettingsRepr::measure`]. Both of its values meant -24 LUFS.
+#[derive(Debug, Deserialize)]
+enum LegacyMeasure {
+    Staxrip,
+    OfficialR128,
+}
+
+impl From<OpusSettingsRepr> for OpusSettings {
+    fn from(r: OpusSettingsRepr) -> Self {
+        Self {
+            reencode: r.reencode,
+            bitrate_kbps: r.bitrate_kbps,
+            mode: r.mode,
+            tune: r.tune,
+            frame_ms: r.frame_ms,
+            packet_loss: r.packet_loss,
+            downmix: r.downmix,
+            normalize: r.normalize,
+            phase_inversion: r.phase_inversion,
+            target: r.target.unwrap_or(if r.measure.is_some() {
+                OpusTarget::Lufs24
+            } else {
+                OpusTarget::default()
+            }),
+            never_reduce: r.never_reduce.unwrap_or(true),
+        }
+    }
 }
 
 fn default_opus_frame_ms() -> f64 {
@@ -476,20 +570,78 @@ impl Default for OpusSettings {
             downmix: OpusDownmix::default(),
             normalize: true,
             phase_inversion: true,
-            measure: OpusMeasure::default(),
+            target: OpusTarget::default(),
+            never_reduce: true,
         }
     }
 }
 
-/// The four numbers the loudnorm summary pass prints (StaxRip reads the
-/// same four lines): applying them in the conversion pass is what makes
-/// two-pass loudnorm deterministic instead of re-analysing.
+/// What the two measurement filters of [`loudness_measure_af`] report about
+/// one track: `ebur128` for the gated EBU R128 loudness and the true peak,
+/// `volumedetect` for the sample peak (the number StaxRip's log shows, which
+/// is what a user compares when they check a file against it). Only ever a
+/// *validated* reading - see [`parse_loudness`] for why that is the whole
+/// point of v0.3.14.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct LoudnormMeasured {
-    pub input_i: f64,
-    pub input_tp: f64,
-    pub input_lra: f64,
-    pub input_thresh: f64,
+pub struct Loudness {
+    /// Integrated loudness (LUFS), the number the target is compared to.
+    pub integrated: f64,
+    /// Loudness range (LU) - logged so a compressed track is visible, never
+    /// used to compute the gain.
+    pub lra: f64,
+    /// Loudest sample (dBFS, `volumedetect`'s `max_volume`): logged and
+    /// compared against StaxRip, never used for the gain (the true peak
+    /// governs that), so `None` - a run that printed no `volumedetect`
+    /// summary - is not a reason to drop the reading.
+    pub sample_peak: Option<f64>,
+    /// True peak (dBTP, `ebur128` with `peak=true`): what the gain limiter
+    /// watches, because it is the peak a player actually renders.
+    pub true_peak: f64,
+    /// How many summary blocks the run printed (more than one = ffmpeg
+    /// rebuilt the filter graph mid-stream, and every block before the last
+    /// measures a fragment of the track).
+    pub blocks: usize,
+}
+
+/// Why the gain is smaller than the target asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GainLimit {
+    /// The target was reached.
+    None,
+    /// More would have pushed the true peak past the ceiling
+    /// ([`TRUE_PEAK_CEIL_DBTP`], or [`PEAK_TARGET_DBTP`] for the Peak
+    /// target): the track simply has no headroom left.
+    TruePeak,
+    /// The track is already at or above the target and
+    /// [`OpusSettings::never_reduce`] is on.
+    AlreadyAtTarget,
+    /// [`MAX_GAIN_DB`] capped a very quiet track.
+    RaiseCap,
+    /// [`MAX_GAIN_DB`] capped a very loud reduction (only possible with
+    /// `never_reduce` off).
+    ReduceCap,
+}
+
+impl GainLimit {
+    /// The words the log puts after the gain.
+    pub fn explain(self) -> &'static str {
+        match self {
+            GainLimit::None => "",
+            GainLimit::TruePeak => " (no headroom left: limited by the true peak)",
+            GainLimit::AlreadyAtTarget => " (already at or above the target)",
+            GainLimit::RaiseCap => " (capped at +20 dB)",
+            GainLimit::ReduceCap => " (capped at -20 dB)",
+        }
+    }
+}
+
+/// What to apply to one track, and why it may be less than the target.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GainPlan {
+    /// Tenth of a dB, signed; what [`volume_af`] writes.
+    pub gain_db: f64,
+    /// See [`GainLimit`].
+    pub limit: GainLimit,
 }
 
 /// Everything the settings pages expose (AV1, Grain, Auto-Boost, filters,
@@ -1537,8 +1689,9 @@ fn itsoffset_secs(ms: i32) -> String {
 }
 
 /// The channel count that actually reaches the Opus encoder: a downmix
-/// set on the Audio page replaces the source's count (the FLAC step
-/// already applied `-ac`). Unknown counts assume stereo.
+/// set on the Audio page replaces the source's count (it is applied with
+/// `-ac` in the Opus step, see [`audio_filter_args`]). Unknown counts
+/// assume stereo.
 fn opus_effective_channels(s: &OpusSettings, source_channels: Option<u32>) -> u32 {
     match s.downmix {
         OpusDownmix::Mono => 1,
@@ -1574,85 +1727,32 @@ fn fmt_lufs(v: f64) -> String {
     }
 }
 
-/// The `loudnorm` filter string: without measured values this is the
-/// step-1 summary pass (StaxRip's `NormalizeFF`); with them it is the
-/// deterministic conversion pass that applies exactly what was measured
-/// (StaxRip's `GetLoudNormArgs`, same argument order).
-fn loudnorm_af(measured: Option<LoudnormMeasured>) -> String {
-    let mut af = format!(
-        "loudnorm=I={}:TP={}:LRA={}",
-        fmt_lufs(LOUDNORM_I),
-        fmt_lufs(LOUDNORM_TP),
-        fmt_lufs(LOUDNORM_LRA)
-    );
-    if let Some(m) = measured {
-        af.push_str(&format!(
-            ":measured_I={}:measured_TP={}:measured_LRA={}:measured_thresh={}",
-            fmt_lufs(m.input_i),
-            fmt_lufs(m.input_tp),
-            fmt_lufs(m.input_lra),
-            fmt_lufs(m.input_thresh)
-        ));
-    }
-    af.push_str(":print_format=summary");
-    af
+/// The `-af` of the measurement pass: `ebur128` for the EBU R128 loudness
+/// and the true peak (`peak=true`; `framelog=quiet` because the default
+/// prints one line per 100 ms frame and the Summary is all we want) plus
+/// `volumedetect` for the sample peak, which is the number StaxRip's log
+/// shows and what a user compares a file against.
+///
+/// It runs as its OWN pass over the finished FLAC, never folded into the
+/// FLAC write (measured 2026-12-14, the bundled build, 90 s of an E-AC3 5.1
+/// track hashed with ffmpeg's md5 muxer): a clean copy hashes `49eec1…` and
+/// is reproducible, while the same write through `ebur128` hashes `5417…`,
+/// through `volumedetect` comes out **16-bit** instead of 24 (`173c…`, half
+/// the file) and through both `9588…` - the analysis filters take part in the
+/// encoder's sample-format negotiation and touch the samples. A bit-exact
+/// FLAC is what makes the track cacheable and re-measurable, so the FLAC
+/// stays clean and the (thrown-away) measurement reads it afterwards.
+/// Cheap: 55.3 s for a 2 h 36 film through `ebur128` and 14.5 s through
+/// `volumedetect` decoding the source; the FLAC decode is faster still.
+pub fn loudness_measure_af() -> &'static str {
+    "volumedetect,ebur128=peak=true:framelog=quiet"
 }
 
-/// Step 1 of the StaxRip method ("Find Gain"): read the whole chosen
-/// track through `loudnorm` and discard it (`-f null NUL`) - its summary
-/// lands on stderr for [`parse_loudnorm_summary`]. Track selection uses
-/// the absolute ffprobe stream index, exactly like the mux maps it.
-pub fn loudnorm_measure_args(source: &std::path::Path, stream_index: u32) -> Vec<String> {
-    vec![
-        "-hide_banner".to_string(),
-        "-i".to_string(),
-        source.display().to_string(),
-        "-map".to_string(),
-        format!("0:{stream_index}"),
-        "-sn".to_string(),
-        "-vn".to_string(),
-        "-af".to_string(),
-        loudnorm_af(None),
-        "-f".to_string(),
-        "null".to_string(),
-        "NUL".to_string(),
-    ]
-}
-
-/// One `key: value` grabber from ffmpeg's loudnorm summary text.
-fn grab_f64(text: &str, key: &str) -> Option<f64> {
-    let rest = &text[text.find(key)? + key.len()..];
-    rest.split_whitespace().next()?.parse().ok()
-}
-
-/// The four "Input ..." numbers of a loudnorm summary (the same values
-/// StaxRip's `NormalizeFF` regexes grab). All four or nothing: half a
-/// measurement applied would shift the volume on a guess.
-pub fn parse_loudnorm_summary(text: &str) -> Option<LoudnormMeasured> {
-    Some(LoudnormMeasured {
-        input_i: grab_f64(text, "Input Integrated:")?,
-        input_tp: grab_f64(text, "Input True Peak:")?,
-        input_lra: grab_f64(text, "Input LRA:")?,
-        input_thresh: grab_f64(text, "Input Threshold:")?,
-    })
-}
-
-/// `ebur128` as a pure measurement sink (the [`OpusMeasure::OfficialR128`]
-/// reference): `peak=true` for the true-peak number loudnorm's `measured_TP`
-/// wants, `framelog=quiet` because the default prints one line per 100 ms
-/// frame - with it the Summary block is all that reaches stderr. The filter
-/// has no audio output, so it neither alters the samples nor costs
-/// measurable time (measured with the bundled build: 40 s of TrueHD 5.1 →
-/// 1.13 s decoding alone, 1.09 s with `ebur128` in the chain, 3.33 s
-/// through `loudnorm`).
-fn ebur128_af() -> String {
-    "ebur128=peak=true:framelog=quiet".to_string()
-}
-
-/// Read the whole chosen track through [`ebur128_af`] and discard it: the
-/// fallback measurement when a fused pass printed no summary. Cheap enough
-/// that it is never worth caching on top.
-pub fn ebur128_measure_args(source: &std::path::Path, stream_index: u32) -> Vec<String> {
+/// Read the whole chosen track through [`loudness_measure_af`] and discard
+/// it (`-f null NUL`); its two summaries land on stderr for
+/// [`parse_loudness`]. Track selection uses the absolute ffprobe stream
+/// index, exactly like the mux maps it.
+pub fn loudness_measure_args(source: &std::path::Path, stream_index: u32) -> Vec<String> {
     vec![
         "-hide_banner".to_string(),
         "-nostats".to_string(),
@@ -1663,37 +1763,190 @@ pub fn ebur128_measure_args(source: &std::path::Path, stream_index: u32) -> Vec<
         "-sn".to_string(),
         "-vn".to_string(),
         "-af".to_string(),
-        ebur128_af(),
+        loudness_measure_af().to_string(),
         "-f".to_string(),
         "null".to_string(),
         "NUL".to_string(),
     ]
 }
 
-/// The four numbers of an `ebur128` Summary block, in the shape the
-/// [`OpusMeasure::Staxrip`] pipeline already applies (the loudnorm
-/// conversion pass takes the same four, whatever filter measured them).
-/// From the bottom of the block: `I:` (the gated integrated loudness), the
-/// FIRST `Threshold:` (the relative gate of that measurement - the second
-/// one belongs to the LRA), `LRA:` (its 95-10 percentile spread), and the
-/// true-peak `Peak:`. All four or nothing, like [`parse_loudnorm_summary`].
-pub fn parse_ebur128_summary(text: &str) -> Option<LoudnormMeasured> {
-    let block = &text[text.rfind("Summary:")?..];
-    Some(LoudnormMeasured {
-        input_i: grab_f64(block, "I:")?,
-        input_tp: grab_f64(block, "Peak:")?,
-        input_lra: grab_f64(block, "LRA:")?,
-        input_thresh: grab_f64(block, "Threshold:")?,
+/// ffmpeg's number text as a value a filter may receive. Rust parses the
+/// `-inf` ffmpeg prints for an unmeasurable track into a real `f64`, so
+/// `is_finite()` is what keeps it out: `measured_I=-inf` was refused by
+/// ffmpeg with "Result too large" (the message that hid the cause for a
+/// whole movie encode, `docs/loudness-measure-pitfall.md`), and the same
+/// trap sits in front of every option that takes a dB number.
+fn parse_db(text: &str) -> Option<f64> {
+    let v: f64 = text.split_whitespace().next()?.parse().ok()?;
+    v.is_finite().then_some(v)
+}
+
+/// The value of `key:` inside one block of ffmpeg's summary text (`key` is
+/// matched as a whole word at the start of a line, so `I:` cannot land on
+/// `LRA high:`).
+fn grab_key(block: &str, key: &str) -> Option<f64> {
+    block
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with(key))?
+        .split_once(':')
+        .and_then(|(_, v)| parse_db(v))
+}
+
+/// What the run of [`loudness_measure_args`] measured, from the **last
+/// valid summary block of each filter**.
+///
+/// The rule, and the reason v0.3.14 exists (measured on the user's
+/// `Hope.mkv`, a 2 h 36 film, stream 4): ffmpeg rebuilds the filter graph
+/// when a stream's channel-metadata differs from what the container declared
+/// (`Reconfiguring filter graph because downmix medatata changed`) and prints
+/// the discarded instance's summary *before* the real one. Its loudnorm block
+/// read `-inf` (our first-match grabber forwarded it, ffmpeg refused, the
+/// track died); its `ebur128` block read **-33.8 LUFS where the film is
+/// -20.3** - a finite, plausible number 13.5 dB off, so filtering the
+/// obviously-bad values is not enough: the block that saw the whole track
+/// wins.
+///
+/// Ranges are the ones ffmpeg itself accepts or prints; anything outside is
+/// treated as no reading rather than guessed around. The three `ebur128`
+/// numbers are required together (they come from one block and the gain uses
+/// two of them), the `volumedetect` peak is optional; None when no block
+/// survived: the caller then encodes the track at the source volume (a wrong
+/// gain is worse than no gain).
+pub fn parse_loudness(text: &str) -> Option<Loudness> {
+    // ebur128: one "Summary:" block per filter instance, the last usable one
+    // is the instance that saw the end of the track.
+    let mut blocks = 0usize;
+    let mut ebur: Option<(f64, f64, f64)> = None;
+    let mut at = 0usize;
+    while let Some(rel) = text[at..].find("Summary:") {
+        let start = at + rel + "Summary:".len();
+        let end = text[start..]
+            .find("Summary:")
+            .map_or(text.len(), |r| start + r);
+        blocks += 1;
+        let block = &text[start..end];
+        let i = grab_key(block, "I:").filter(|v| (-70.0..=5.0).contains(v));
+        let lra = grab_key(block, "LRA:").filter(|v| (0.0..=60.0).contains(v));
+        let peak = grab_key(block, "Peak:").filter(|v| (-120.0..=12.0).contains(v));
+        if let (Some(i), Some(lra), Some(peak)) = (i, lra, peak) {
+            ebur = Some((i, lra, peak));
+        }
+        at = end;
+    }
+    let (integrated, lra, true_peak) = ebur?;
+    // volumedetect: one group per instance (`n_samples:` first, then mean and
+    // max). The instance that saw the most samples is the track: a fragment
+    // reports seconds where the film has hours (measured: 552960 samples =
+    // 1.92 s of a 2 h 36 film, and that fragment is exactly the `max_volume:
+    // -23.3 dB` that made StaxRip apply +23.3 dB of gain to a file needing
+    // +2.1).
+    let mut best: Option<(u64, f64)> = None;
+    let mut samples = 0u64;
+    for line in text.lines().filter(|l| l.contains("volumedetect")) {
+        if let Some((_, rest)) = line.split_once("n_samples:") {
+            samples = rest
+                .split_whitespace()
+                .next()
+                .and_then(|t| t.parse().ok())
+                .unwrap_or(0);
+        } else if let Some((_, rest)) = line.split_once("max_volume:") {
+            if let Some(db) = parse_db(rest).filter(|v| (-120.0..=12.0).contains(v)) {
+                if best.is_none_or(|(seen, _)| samples > seen) {
+                    best = Some((samples, db));
+                }
+            }
+        }
+    }
+    Some(Loudness {
+        integrated,
+        lra,
+        sample_peak: best.map(|(_, db)| db),
+        true_peak,
+        blocks,
     })
 }
 
-/// The filters of the gain-normalized decode (the Opus step and the direct
-/// fallback): the measured loudnorm applied when a measurement ran, then
-/// the `-ac` downmix when one was chosen.
-fn audio_filter_args(measured: Option<LoudnormMeasured>, downmix: OpusDownmix) -> Vec<String> {
+/// The gain as an exact tenth of a dB (what ffmpeg's `volume` filter is fed;
+/// finer has no meaning next to a lossy encode).
+fn tenth(db: f64) -> f64 {
+    (db * 10.0).round() / 10.0
+}
+
+/// The one static gain a track gets, from its measurement (v0.3.14).
+///
+/// Two numbers decide it: how far the track is from the loudness the user
+/// asked for, and how much headroom its **true peak** leaves before
+/// [`TRUE_PEAK_CEIL_DBTP`] (the Peak target aims at full scale instead,
+/// StaxRip's idea). Whichever is smaller wins, so a quiet track is brought up
+/// to its target but never past the point where it would clip, and the reason
+/// a target could not be reached is reported ([`GainLimit`]) instead of being
+/// a mystery in the log. No dynamic compression anywhere: the whole track
+/// moves by the same number of dB, so its dynamic range comes out untouched
+/// (measured on the reference film: `loudnorm` squeezed 18.9 LU to 10.6 LU).
+pub fn loudness_gain_db(l: &Loudness, target: OpusTarget, never_reduce: bool) -> GainPlan {
+    let wanted = match target.lufs() {
+        Some(t) => t - l.integrated,
+        None => PEAK_TARGET_DBTP - l.true_peak,
+    };
+    let ceil = if target == OpusTarget::Peak {
+        PEAK_TARGET_DBTP
+    } else {
+        TRUE_PEAK_CEIL_DBTP
+    };
+    let room = ceil - l.true_peak;
+    let mut gain = wanted;
+    let mut limit = GainLimit::None;
+    if room < gain {
+        gain = room;
+        limit = GainLimit::TruePeak;
+    }
+    if gain > MAX_GAIN_DB {
+        gain = MAX_GAIN_DB;
+        limit = GainLimit::RaiseCap;
+    }
+    if gain < -MAX_GAIN_DB {
+        gain = -MAX_GAIN_DB;
+        limit = GainLimit::ReduceCap;
+    }
+    // Rounding never pushes a BOOST past the ceiling the limiter enforced (a
+    // reduction cannot, so the check is for positive gains only).
+    let mut gain = tenth(gain);
+    if gain > 0.0 && gain > room {
+        gain = tenth(room - 0.1);
+    }
+    if gain < 0.0 && never_reduce {
+        return GainPlan {
+            gain_db: 0.0,
+            limit: if limit == GainLimit::TruePeak {
+                GainLimit::TruePeak
+            } else {
+                GainLimit::AlreadyAtTarget
+            },
+        };
+    }
+    GainPlan {
+        gain_db: gain,
+        limit,
+    }
+}
+
+/// The static gain applied on the way into the encoder. A leading `+` is what
+/// ffmpeg's `volume` filter takes for a boost (measured with the bundled
+/// build: `volume=+1.1dB`, `volume=-3.5dB` and `volume=0dB` all accepted),
+/// and the tenth matches what [`loudness_gain_db`] returned.
+fn volume_af(gain_db: f64) -> String {
+    format!("volume={gain_db:+.1}dB")
+}
+
+/// The filters of the encode (the Opus step and the direct fallback): the
+/// static gain when there is one to apply, then the `-ac` downmix. A gain of
+/// exactly 0 dB leaves the `-af` out entirely, so an untouched track shows no
+/// filter in the command at all.
+fn audio_filter_args(gain_db: Option<f64>, downmix: OpusDownmix) -> Vec<String> {
     let mut args = Vec::new();
-    if let Some(m) = measured {
-        args.extend(["-af".to_string(), loudnorm_af(Some(m))]);
+    if let Some(db) = gain_db.filter(|v| *v != 0.0) {
+        args.extend(["-af".to_string(), volume_af(db)]);
     }
     match downmix {
         OpusDownmix::Original => {}
@@ -1704,43 +1957,32 @@ fn audio_filter_args(measured: Option<LoudnormMeasured>, downmix: OpusDownmix) -
 }
 
 /// Step 1 ("write the FLAC"): decode the chosen track to a **bit-exact**
-/// FLAC copy of the source. Nothing is applied to the sound here any more
-/// (v0.3.13): the loudnorm and the downmix moved to the Opus step, so the
-/// FLAC is written in one pass over the source and the measurement can
-/// ride on that same pass when the [`OpusMeasure::OfficialR128`] option
-/// asks for it (`fuse_measure` adds the [`ebur128_af`] sink - free, see
-/// its comment). The sample rate is left untouched (FLAC stores anything;
-/// libopus resamples in step 2 only if it must, e.g. a 44.1 kHz source to
-/// its 48 kHz).
+/// copy of the source - no filter, nothing applied to the sound (see
+/// [`loudness_measure_af`] for the measurements that rule any analysis filter
+/// out of this write). The gain and the downmix live in the Opus step, so the
+/// FLAC of a track is the same file whatever the volume choice is: it can
+/// stay a reusable intermediate and a later measurement always reads exactly
+/// what was encoded.
 ///
-/// Why the FLAC first: measuring on the FLAC gives the identical loudnorm
-/// numbers (the copy is bit-exact - measured on a TrueHD 5.1 window:
-/// Integrated -21.5 / TP -4.2 / LRA 27.8 / Threshold -38.0 from the source
-/// and from its FLAC), and decoding a FLAC is far cheaper than decoding
-/// TrueHD. The source is therefore read ONCE per track instead of twice.
+/// Why the FLAC at all: measuring and encoding both have to read the track,
+/// and decoding a FLAC is far cheaper than decoding TrueHD or DTS - so the
+/// source is read ONCE per track instead of three times.
 pub fn opus_flac_args(
     source: &std::path::Path,
     stream_index: u32,
-    fuse_measure: bool,
     out_flac: &std::path::Path,
 ) -> Vec<String> {
-    let mut args = vec![
+    vec![
         "-y".to_string(),
         "-hide_banner".to_string(),
         "-i".to_string(),
         source.display().to_string(),
         "-map".to_string(),
         format!("0:{stream_index}"),
-    ];
-    if fuse_measure {
-        args.extend(["-af".to_string(), ebur128_af()]);
-    }
-    args.extend([
         "-c:a".to_string(),
         "flac".to_string(),
         out_flac.display().to_string(),
-    ]);
-    args
+    ]
 }
 
 /// The libopus encoder options shared by step 3 and the direct fallback
@@ -1820,7 +2062,7 @@ pub fn opus_encode_args(
     out_opus: &std::path::Path,
     s: &OpusSettings,
     channels: Option<u32>,
-    measured: Option<LoudnormMeasured>,
+    gain_db: Option<f64>,
 ) -> Vec<String> {
     let eff_channels = opus_effective_channels(s, channels);
     let mut args = vec![
@@ -1829,7 +2071,7 @@ pub fn opus_encode_args(
         "-i".to_string(),
         flac.display().to_string(),
     ];
-    args.extend(audio_filter_args(measured, s.downmix));
+    args.extend(audio_filter_args(gain_db, s.downmix));
     args.extend(libopus_args(s, eff_channels));
     // Explicit muxer: the caller writes into a staged cache name
     // (`opus-<hash>.opus.tmp-<pid>`) whose extension ffmpeg cannot guess.
@@ -1840,17 +2082,18 @@ pub fn opus_encode_args(
 
 /// The fallback path when the FLAC step cannot write its file (the
 /// "Result too large" field report, 2026-12-13, a machine-specific
-/// volume refusal still unidentified): the same source, the same
-/// measured loudnorm and downmix, and exactly the [`opus_encode_args`]
-/// libopus settings - one ffmpeg run, straight into the staged cache
-/// file. Only the FLAC roundtrip is gone, which is the point: no
-/// multi-GB intermediate is ever written (a whole-movie Opus is a few
-/// hundred MB) and the decoded PCM reaches libopus one integer
-/// quantization earlier, so the quality is not lower.
+/// volume refusal still unidentified): the same source, the same measured
+/// gain and downmix, and exactly the [`opus_encode_args`] libopus settings -
+/// one ffmpeg run, straight into the staged cache file. Only the FLAC
+/// roundtrip is gone, which is the point: no multi-GB intermediate is ever
+/// written (a whole-movie Opus is a few hundred MB) and the decoded PCM
+/// reaches libopus one integer quantization earlier, so the quality is not
+/// lower. Its measurement comes from the source instead of the FLAC (see
+/// [`loudness_measure_args`]).
 pub fn opus_direct_args(
     source: &std::path::Path,
     stream_index: u32,
-    measured: Option<LoudnormMeasured>,
+    gain_db: Option<f64>,
     s: &OpusSettings,
     channels: Option<u32>,
     out_opus: &std::path::Path,
@@ -1864,7 +2107,7 @@ pub fn opus_direct_args(
         "-map".to_string(),
         format!("0:{stream_index}"),
     ];
-    args.extend(audio_filter_args(measured, s.downmix));
+    args.extend(audio_filter_args(gain_db, s.downmix));
     args.extend(libopus_args(s, eff_channels));
     // Same staged-cache-name rule as the Opus step: explicit muxer.
     args.extend(["-f".to_string(), "opus".to_string()]);
@@ -2237,17 +2480,11 @@ mod tests {
 
     #[test]
     fn opus_direct_fallback_mirrors_the_flac_pair_in_one_run() {
-        // The rescue path (user report 2026-12-13): same source map,
-        // measured loudnorm and downmix as the FLAC step, same libopus
+        // The rescue path (user report 2026-12-13): same source map, the
+        // same one static gain and downmix as the FLAC pair, same libopus
         // settings (including the canonical surround layout) as step 3,
         // same explicit `-f opus` for the staged name - and no FLAC.
         let p = std::path::Path::new;
-        let measured = LoudnormMeasured {
-            input_i: -20.5,
-            input_tp: -1.2,
-            input_lra: 6.4,
-            input_thresh: -30.5,
-        };
         let s = crate::encode::OpusSettings {
             reencode: true,
             ..Default::default()
@@ -2255,16 +2492,14 @@ mod tests {
         let args = opus_direct_args(
             p("C:\\movie.mkv"),
             4,
-            Some(measured),
+            Some(1.1),
             &s,
             Some(6),
             p("C:\\cache\\opus-abc.opus.tmp-999"),
         )
         .join(" ");
         assert!(args.contains("-i C:\\movie.mkv -map 0:4"), "{args}");
-        assert!(args.contains("-af loudnorm"), "{args}");
-        assert!(args.contains("measured_I=-20.5"), "{args}");
-        assert!(args.contains("measured_TP=-1.2"), "{args}");
+        assert!(args.contains("-af volume=+1.1dB"), "{args}");
         assert!(
             args.contains("-c:a libopus -b:a 250k -vbr on -application audio"),
             "{args}"
@@ -2275,8 +2510,13 @@ mod tests {
             "{args}"
         );
         assert!(!args.contains("flac"), "{args}");
+        // The gain is one number the whole track moves by: no
+        // two-pass-loudnorm plumbing anywhere in the pipeline any more.
+        assert!(!args.contains("loudnorm"), "{args}");
+        assert!(!args.contains("measured_"), "{args}");
         // A mono downmix (the setting, as in every call site) replaces
-        // the layout and the auto bitrate.
+        // the layout and the auto bitrate; with the gain after it, the
+        // filter still comes first.
         let s_mono = crate::encode::OpusSettings {
             reencode: true,
             downmix: OpusDownmix::Mono,
@@ -2285,15 +2525,29 @@ mod tests {
         let args = opus_direct_args(
             p("C:\\movie.mkv"),
             4,
-            None,
+            Some(1.1),
             &s_mono,
             Some(6),
             p("C:\\cache\\opus-abc.opus.tmp-999"),
         )
         .join(" ");
-        assert!(args.contains("-ac 1 -c:a libopus -b:a 96k"), "{args}");
+        assert!(
+            args.contains("-af volume=+1.1dB -ac 1 -c:a libopus -b:a 96k"),
+            "{args}"
+        );
         assert!(!args.contains("-channel_layout"), "{args}");
-        assert!(!args.contains("loudnorm"), "{args}");
+        // No gain to apply (normalize off, or a track already at its
+        // target): no filter argument at all.
+        let args = opus_direct_args(
+            p("C:\\movie.mkv"),
+            4,
+            Some(0.0),
+            &s,
+            Some(6),
+            p("C:\\cache\\opus-abc.opus.tmp-999"),
+        )
+        .join(" ");
+        assert!(!args.contains("-af"), "{args}");
     }
 
     #[test]
@@ -2322,104 +2576,236 @@ mod tests {
     }
 
     #[test]
-    fn loudnorm_measure_runs_the_summary_pass_over_one_track() {
-        let a = loudnorm_measure_args(std::path::Path::new(r"C:\v\movie.mkv"), 1).join(" ");
+    fn the_measure_pass_reads_the_track_and_throws_it_away() {
+        let a = loudness_measure_args(std::path::Path::new(r"C:\v\movie.mkv"), 1).join(" ");
         assert!(a.contains(r#"-i C:\v\movie.mkv"#), "{a}");
         assert!(a.contains("-map 0:1"), "{a}");
         assert!(a.contains("-sn -vn"), "{a}");
-        // The measurement pass: targets but no measured_* yet.
         assert!(
-            a.contains("loudnorm=I=-24:TP=-2:LRA=7:print_format=summary"),
+            a.contains("-af volumedetect,ebur128=peak=true:framelog=quiet"),
             "{a}"
         );
-        assert!(!a.contains("measured_I"), "{a}");
         assert!(a.ends_with("-f null NUL"), "{a}");
+        // No dynamic normalization anywhere in the pipeline any more.
+        assert!(!a.contains("loudnorm"), "{a}");
     }
 
     #[test]
-    fn the_loudnorm_summary_parses_like_staxrip_reads_it() {
-        // Real summary shape (the lines ffmpeg prints with print_format=summary).
-        let text = "
-[Parsed_loudnorm_0 @ 000001d5034d1340]
-Input Integrated:    -23.1 LUFS
-Input True Peak:      -3.4 dBTP
-Input LRA:             5.2 LU
-Input Threshold:     -33.9 LUFS
-Output Integrated:   -24.0 LUFS
-";
-        let m = parse_loudnorm_summary(text).unwrap();
-        assert_eq!(m.input_i, -23.1);
-        assert_eq!(m.input_tp, -3.4);
-        assert_eq!(m.input_lra, 5.2);
-        assert_eq!(m.input_thresh, -33.9);
-        // Half a measurement is no measurement: nothing is applied on a guess.
-        assert!(parse_loudnorm_summary("Input Integrated: -23.1 LUFS").is_none());
-        assert!(parse_loudnorm_summary("").is_none());
-    }
-
-    #[test]
-    fn the_flac_step_is_a_bit_exact_copy_of_the_source() {
-        // v0.3.13: nothing is applied to the sound here any more (the
-        // loudnorm and the downmix moved to the Opus step), and the
-        // official measurement can ride on the same pass.
+    fn the_flac_step_touches_no_sample_at_all() {
+        // Measured (90 s of an E-AC3 5.1 track, hashed with ffmpeg's md5
+        // muxer): a clean write is reproducible (`49eec1…` twice), the same
+        // write through `ebur128` hashes differently (`5417…`), through
+        // `volumedetect` comes out **16-bit** instead of 24 (`173c…`) and
+        // through both again a fourth way (`9588…`) - the analysis filters
+        // take part in the encoder's sample-format negotiation. So the FLAC
+        // carries no filter, and the (thrown-away) measurement reads it in a
+        // pass of its own.
         let p = std::path::Path::new;
-        let a = opus_flac_args(p(r"C:\v\m.mkv"), 2, false, p("a.flac")).join(" ");
+        let a = opus_flac_args(p(r"C:\v\m.mkv"), 2, p("a.flac")).join(" ");
         assert!(a.contains(r#"-i C:\v\m.mkv"#), "{a}");
         assert!(a.contains("-map 0:2"), "{a}");
         assert!(!a.contains("-af"), "{a}");
         assert!(!a.contains("-ac"), "{a}");
         assert!(a.ends_with("-c:a flac a.flac"), "{a}");
-        let fused = opus_flac_args(p(r"C:\v\m.mkv"), 2, true, p("a.flac")).join(" ");
-        assert!(
-            fused.contains("-af ebur128=peak=true:framelog=quiet"),
-            "{fused}"
-        );
-        assert!(fused.ends_with("-c:a flac a.flac"), "{fused}");
     }
 
     #[test]
-    fn ebur128_measures_with_a_true_peak_and_no_frame_spam() {
-        let a = ebur128_measure_args(std::path::Path::new(r"C:\v\movie.mkv"), 1).join(" ");
-        assert!(a.contains(r#"-i C:\v\movie.mkv"#), "{a}");
-        assert!(a.contains("-map 0:1"), "{a}");
-        assert!(a.contains("-sn -vn"), "{a}");
-        assert!(a.contains("-af ebur128=peak=true:framelog=quiet"), "{a}");
-        assert!(a.ends_with("-f null NUL"), "{a}");
-        // A different filter, not a louder version of the other one.
-        assert!(!a.contains("loudnorm"), "{a}");
-    }
-
-    #[test]
-    fn the_ebur128_summary_gives_the_same_four_numbers() {
-        // Captured from the bundled build. The block prints TWO Threshold
-        // lines (the first is the relative gate of the integrated
-        // measurement, the second belongs to the LRA), a lowercase
-        // "True peak:" heading above the real "Peak:" value, and blank
-        // lines / sub-headings between them.
+    fn the_whole_track_wins_over_the_fragment_block() {
+        // THE regression v0.3.14 exists for, with the real text of the user's
+        // `Hope.mkv` Korean track (2 h 36, E-AC3 5.1(side)): ffmpeg rebuilds
+        // the filter graph at the stream start (`downmix medatata changed`)
+        // and the discarded instance prints its summary FIRST - `volumedetect`
+        // saw 552960 samples (1.92 s) and read -23.3 dB, `ebur128` read
+        // -33.8 LUFS where the film is -20.3. StaxRip's first-match regex took
+        // that fragment and applied +23.3 dB to a file needing +2.1 (a track
+        // peaking at +8.7 dBFS); the block that saw the whole file is the one
+        // that may be used.
         let text = "
-size=    4096kB time=00:00:03.00 bitrate=3355.4kbits/s speed= 361x
-[Parsed_ebur128_0 @ 00000194d8f36100] Summary:
-
+[Parsed_volumedetect_0 @ 0000016c9107f5c0] n_samples: 0
+[af#0:0 @ 0000016c93166300] Reconfiguring filter graph because downmix medatata changed
+[Parsed_volumedetect_0 @ 0000016c9305e780] n_samples: 552960
+[Parsed_volumedetect_0 @ 0000016c9305e780] mean_volume: -43.7 dB
+[Parsed_volumedetect_0 @ 0000016c9305e780] max_volume: -23.3 dB
+[Parsed_ebur128_1 @ 0000016c9319cfc0] Summary:
   Integrated loudness:
-    I:         -21.8 LUFS
-    Threshold: -31.8 LUFS
-
-  Loudness range:
-    LRA:        20.0 LU
-    Threshold: -41.8 LUFS
-    LRA low:   -41.8 LUFS
-    LRA high:  -21.8 LUFS
-
+    I:         -33.8 LUFS
+    Threshold: -44.6 LUFS
+    LRA:         0.0 LU
+    Threshold:   0.0 LUFS
   True peak:
-    Peak:      -18.0 dBFS
+    Peak:      -23.3 dBFS
+[Parsed_volumedetect_0 @ 0000016c9320ef80] n_samples: 2705802624
+[Parsed_volumedetect_0 @ 0000016c9320ef80] mean_volume: -31.2 dB
+[Parsed_volumedetect_0 @ 0000016c9320ef80] max_volume: -2.6 dB
+[Parsed_ebur128_1 @ 0000016c9320f880] Summary:
+  Integrated loudness:
+    I:         -20.3 LUFS
+    Threshold: -31.9 LUFS
+    LRA:        18.9 LU
+    Threshold: -41.9 LUFS
+  True peak:
+    Peak:      -2.1 dBFS
 ";
-        let m = parse_ebur128_summary(text).unwrap();
-        assert_eq!(m.input_i, -21.8);
-        assert_eq!(m.input_thresh, -31.8);
-        assert_eq!(m.input_lra, 20.0);
-        assert_eq!(m.input_tp, -18.0);
-        assert!(parse_ebur128_summary("no summary here").is_none());
-        assert!(parse_ebur128_summary("").is_none());
+        let l = parse_loudness(text).unwrap();
+        assert_eq!(l.integrated, -20.3);
+        assert_eq!(l.true_peak, -2.1);
+        assert_eq!(l.lra, 18.9);
+        assert_eq!(l.sample_peak, Some(-2.6));
+        assert_eq!(l.blocks, 2);
+    }
+
+    #[test]
+    fn silence_is_no_measurement_at_all() {
+        // A silent or empty track: ffmpeg prints `-inf`, which Rust happily
+        // parses into a number, and handing that to a filter is what made
+        // ffmpeg answer "Result too large" - a whole movie lost over a
+        // message about the disk. No reading, so no gain, so no refusal.
+        let text = "
+[Parsed_volumedetect_0 @ 000001d74feac600] n_samples: 0
+[Parsed_ebur128_0 @ 000001d74fed0b00] Summary:
+  Integrated loudness:
+    I:         -inf LUFS
+    Threshold: -inf LUFS
+    LRA:        -inf LU
+    Threshold: -inf LUFS
+  True peak:
+    Peak:      -inf dBFS
+";
+        assert!(parse_loudness(text).is_none());
+        assert!(parse_loudness("").is_none());
+        assert!(parse_loudness("no summary here").is_none());
+    }
+
+    #[test]
+    fn a_number_no_file_can_hold_is_no_measurement() {
+        // The text is full of numbers and still yields nothing: a 130 LUFS
+        // loudness and a 55 dBTP peak are not measurements, and the old
+        // first-match grabber would have used them without a word.
+        let text = "
+[Parsed_volumedetect_0 @ 1] n_samples: 100
+[Parsed_volumedetect_0 @ 1] max_volume: 900.0 dB
+[Parsed_ebur128_1 @ 1] Summary:
+    I:         130.0 LUFS
+    LRA:        99.0 LU
+    Peak:      55.0 dBFS
+";
+        assert!(parse_loudness(text).is_none());
+    }
+
+    #[test]
+    fn one_block_reads_as_usually() {
+        // The normal shape (no filter-graph rebuild): one block, used as is.
+        let text = "
+[Parsed_volumedetect_0 @ 1] n_samples: 17280000
+[Parsed_volumedetect_0 @ 1] mean_volume: -36.7 dB
+[Parsed_volumedetect_0 @ 1] max_volume: -8.8 dB
+[Parsed_ebur128_1 @ 1] Summary:
+    I:         -26.5 LUFS
+    Threshold: -37.0 LUFS
+    LRA:        14.0 LU
+    Threshold: -47.0 LUFS
+  True peak:
+    Peak:      -8.7 dBFS
+";
+        let l = parse_loudness(text).unwrap();
+        assert_eq!(l.integrated, -26.5);
+        assert_eq!(l.true_peak, -8.7);
+        assert_eq!(l.sample_peak, Some(-8.8));
+        assert_eq!(l.blocks, 1);
+    }
+
+    #[test]
+    fn the_gain_reaches_the_target_without_ever_clipping() {
+        // The reference film's Korean track as measured (-20.3 LUFS, sample
+        // peak -2.6 dBFS, true peak -2.1 dBTP, 2 blocks).
+        let l = Loudness {
+            integrated: -20.3,
+            lra: 18.9,
+            sample_peak: Some(-2.6),
+            true_peak: -2.1,
+            blocks: 2,
+        };
+        // -20 LUFS is where it already sits: +0.3 dB, and its dynamic range
+        // stays as it is (loudnorm had squeezed this very track 18.9 -> 10.6
+        // LU while aiming at -24).
+        let g = loudness_gain_db(&l, OpusTarget::Lufs20, true);
+        assert_eq!(g.gain_db, 0.3);
+        assert_eq!(g.limit, GainLimit::None);
+        // -17 asks for +3.3 dB; only 1.1 dB of headroom is left, so that is
+        // all it gets - and the log says why.
+        let g = loudness_gain_db(&l, OpusTarget::Lufs17, true);
+        assert_eq!(g.gain_db, 1.1);
+        assert_eq!(g.limit, GainLimit::TruePeak);
+        // -24 is quieter than the film: the shipped choice leaves it alone.
+        let g = loudness_gain_db(&l, OpusTarget::Lufs24, true);
+        assert_eq!(g.gain_db, 0.0);
+        assert_eq!(g.limit, GainLimit::AlreadyAtTarget);
+        // Same track, "turn it down too" on: the target applies both ways.
+        let g = loudness_gain_db(&l, OpusTarget::Lufs24, false);
+        assert_eq!(g.gain_db, -3.7);
+        assert_eq!(g.limit, GainLimit::None);
+        // StaxRip's aim (full scale): +2.1 dB for this film - not the +23.3
+        // dB its fragment reading produced.
+        let g = loudness_gain_db(&l, OpusTarget::Peak, true);
+        assert_eq!(g.gain_db, 2.1);
+        assert_eq!(g.limit, GainLimit::None);
+    }
+
+    #[test]
+    fn the_gain_is_capped_both_ways_and_rounding_stays_under_the_ceiling() {
+        // A very quiet track with plenty of headroom: the +25 dB its -20
+        // target asks for is capped at +20 and reported.
+        let quiet = Loudness {
+            integrated: -45.0,
+            lra: 8.0,
+            sample_peak: Some(-30.0),
+            true_peak: -30.0,
+            blocks: 1,
+        };
+        let g = loudness_gain_db(&quiet, OpusTarget::Lufs20, true);
+        assert_eq!(g.gain_db, 20.0);
+        assert_eq!(g.limit, GainLimit::RaiseCap);
+        // A track already peaking above full scale: the shipped floor keeps
+        // it as it is, and the reason is simply that it sits above the
+        // target (a boost would have been stopped by the ceiling; a
+        // reduction never is, since it cannot raise a peak).
+        let hot = Loudness {
+            integrated: -20.0,
+            lra: 8.0,
+            sample_peak: Some(-0.2),
+            true_peak: 1.5,
+            blocks: 1,
+        };
+        let g = loudness_gain_db(&hot, OpusTarget::Lufs24, true);
+        assert_eq!(g.gain_db, 0.0);
+        assert_eq!(g.limit, GainLimit::AlreadyAtTarget);
+        let g = loudness_gain_db(&hot, OpusTarget::Lufs24, false);
+        assert_eq!(g.gain_db, -4.0);
+        assert_eq!(g.limit, GainLimit::None);
+        // ... and the same file measured quiet but hot: the target wants
+        // +10 dB, the ceiling has nothing to give, so nothing is applied.
+        let quiet_hot = Loudness {
+            integrated: -30.0,
+            lra: 6.0,
+            sample_peak: Some(0.0),
+            true_peak: 0.5,
+            blocks: 1,
+        };
+        let g = loudness_gain_db(&quiet_hot, OpusTarget::Lufs20, true);
+        assert_eq!(g.gain_db, 0.0);
+        assert_eq!(g.limit, GainLimit::TruePeak);
+        // Rounding never lands past the ceiling: 1.16 dB of room must not
+        // become 1.2 dB of gain.
+        let edge = Loudness {
+            integrated: -30.0,
+            lra: 5.0,
+            sample_peak: Some(-3.0),
+            true_peak: -2.16,
+            blocks: 1,
+        };
+        let g = loudness_gain_db(&edge, OpusTarget::Lufs17, true);
+        assert_eq!(g.gain_db, 1.1);
+        assert_eq!(g.limit, GainLimit::TruePeak);
     }
 
     #[test]
@@ -2489,30 +2875,77 @@ size=    4096kB time=00:00:03.00 bitrate=3355.4kbits/s speed= 361x
     }
 
     #[test]
-    fn the_opus_step_applies_the_measured_values_exactly_like_the_direct_path() {
+    fn the_opus_step_applies_the_gain_exactly_like_the_direct_path() {
         // Both paths must hand ffmpeg the same filter string, or the FLAC
         // relay would silently change the volume of the track it rescues.
         let p = std::path::Path::new;
-        let m = LoudnormMeasured {
-            input_i: -24.2,
-            input_tp: -4.2,
-            input_lra: 15.6,
-            input_thresh: -40.7,
-        };
         let s = crate::encode::OpusSettings {
             downmix: OpusDownmix::Stereo,
             ..Default::default()
         };
-        let want = "loudnorm=I=-24:TP=-2:LRA=7:measured_I=-24.2:measured_TP=-4.2:measured_LRA=15.6:measured_thresh=-40.7:print_format=summary";
-        let via_flac = opus_encode_args(p("a.flac"), p("a.opus"), &s, Some(6), Some(m)).join(" ");
-        let direct = opus_direct_args(p("m.mkv"), 1, Some(m), &s, Some(6), p("a.opus")).join(" ");
+        let want = "-af volume=-3.5dB -ac 2";
+        let via_flac =
+            opus_encode_args(p("a.flac"), p("a.opus"), &s, Some(6), Some(-3.5)).join(" ");
+        let direct =
+            opus_direct_args(p("m.mkv"), 1, Some(-3.5), &s, Some(6), p("a.opus")).join(" ");
         assert!(via_flac.contains(want), "{via_flac}");
         assert!(direct.contains(want), "{direct}");
-        assert!(via_flac.contains("-ac 2"), "{via_flac}");
-        assert!(direct.contains("-ac 2"), "{direct}");
-        // Normalize off: no filter string at all.
+        // No gain (normalize off, or a track that needs nothing): the
+        // downmix stays, the filter disappears.
         let plain = opus_encode_args(p("a.flac"), p("a.opus"), &s, Some(6), None).join(" ");
-        assert!(!plain.contains("loudnorm"), "{plain}");
+        assert!(
+            plain.contains("-c:a libopus") && !plain.contains("-af"),
+            "{plain}"
+        );
+        assert!(plain.contains("-ac 2"), "{plain}");
+    }
+
+    #[test]
+    fn the_volume_target_defaults_and_lists_its_four_choices() {
+        // The shipped default, and the number behind each label of the
+        // Audio page combo.
+        assert_eq!(OpusTarget::default(), OpusTarget::Lufs20);
+        assert_eq!(OpusTarget::Lufs20.lufs(), Some(-20.0));
+        assert_eq!(OpusTarget::Lufs24.lufs(), Some(-24.0));
+        assert_eq!(OpusTarget::Lufs17.lufs(), Some(-17.0));
+        assert_eq!(OpusTarget::Peak.lufs(), None);
+        for t in [
+            OpusTarget::Lufs20,
+            OpusTarget::Lufs24,
+            OpusTarget::Lufs17,
+            OpusTarget::Peak,
+        ] {
+            assert!(!t.label().is_empty(), "every target needs its combo label");
+        }
+    }
+
+    #[test]
+    fn an_old_opus_file_keeps_the_target_it_was_encoded_with() {
+        // v0.3.13 wrote a `measure` key and normalized to -24 LUFS: such a
+        // file must load as -24 (what it is), not as the new -20 default,
+        // and `never_reduce` comes in on.
+        let old: crate::encode::OpusSettings =
+            serde_json::from_str(r#"{ "reencode": true, "measure": "Staxrip" }"#).unwrap();
+        assert!(old.reencode);
+        assert!(old.normalize);
+        assert_eq!(old.target, OpusTarget::Lufs24);
+        assert!(old.never_reduce);
+        let old: crate::encode::OpusSettings =
+            serde_json::from_str(r#"{ "measure": "OfficialR128" }"#).unwrap();
+        assert_eq!(old.target, OpusTarget::Lufs24);
+        // A file that knows nothing about either (v0.3.12 and before, or the
+        // `opus: {}` of the test suite) gets the shipped default.
+        let legacy: crate::encode::OpusSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.target, OpusTarget::Lufs20);
+        assert!(legacy.never_reduce);
+        // An explicit target wins, and it round-trips through the new keys.
+        let new: crate::encode::OpusSettings =
+            serde_json::from_str(r#"{ "measure": "Staxrip", "target": "Peak" }"#).unwrap();
+        assert_eq!(new.target, OpusTarget::Peak);
+        let json = serde_json::to_string(&new).unwrap();
+        assert!(json.contains("\"target\":\"Peak\""), "{json}");
+        assert!(json.contains("\"never_reduce\":true"), "{json}");
+        assert!(!json.contains("measure"), "{json}");
     }
 
     #[test]

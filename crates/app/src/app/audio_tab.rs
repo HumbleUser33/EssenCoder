@@ -6,7 +6,7 @@
 
 use eframe::egui;
 use essencoder_core::encode::{
-    delay_from_name, AudioMode, AudioTrack, Container, OpusDownmix, OpusMeasure, OpusRateMode,
+    delay_from_name, AudioMode, AudioTrack, Container, OpusDownmix, OpusRateMode, OpusTarget,
     OpusTune,
 };
 
@@ -287,41 +287,61 @@ fn opus_section_ui(
                 });
             ui.end_row();
             ui.label("Normalize");
-            ui.checkbox(&mut o.normalize, "loudness-normalize to -24 LUFS")
+            ui.checkbox(&mut o.normalize, "bring the track to the volume below")
                 .on_hover_text(
-                    "StaxRip's default: the track is read once fully to measure it\n\
-                 (-24 LUFS / true peak -2 dB / LRA 7), then the measurement is applied.\n\
-                 The volume may move slightly compared to the source. \
-                 Off keeps the source volume.",
+                    "One static gain per track, measured over the WHOLE track: the\n\
+                     loudness moves to the target and the dynamic range stays as it is\n\
+                     (a measured 18.9 LU film stays 18.9 LU - ffmpeg's `loudnorm`, the\n\
+                     method used up to v0.3.13, squeezed the same film to 10.6 LU).\n\
+                     Off keeps the source volume exactly.",
                 );
             ui.end_row();
             if o.normalize {
-                ui.label("Volume measure");
-                egui::ComboBox::from_id_salt("opus_measure_combo")
-                    .selected_text(match o.measure {
-                        OpusMeasure::Staxrip => "StaxRip",
-                        OpusMeasure::OfficialR128 => "Official R128",
-                    })
+                ui.label("Volume target");
+                egui::ComboBox::from_id_salt("opus_target_combo")
+                    .selected_text(o.target.label())
                     .show_ui(ui, |ui| {
-                        for (label, value) in [
-                            ("StaxRip", OpusMeasure::Staxrip),
-                            ("Official R128", OpusMeasure::OfficialR128),
+                        for (label, value, help) in [
+                            (
+                                "-20 LUFS (recommended)",
+                                OpusTarget::Lufs20,
+                                "full and clear without reaching for the remote",
+                            ),
+                            (
+                                "-24 LUFS (streaming standard)",
+                                OpusTarget::Lufs24,
+                                "what the streaming platforms and StaxRip normalize to",
+                            ),
+                            (
+                                "-17 LUFS (loud)",
+                                OpusTarget::Lufs17,
+                                "deliberately loud, still short of a crushed master",
+                            ),
+                            (
+                                "Peak to full scale (StaxRip)",
+                                OpusTarget::Peak,
+                                "StaxRip's own aim: the loudest moment of the track at \
+                                 full scale, whatever that makes the loudness",
+                            ),
                         ] {
-                            ui.selectable_value(&mut o.measure, value, label);
+                            ui.selectable_value(&mut o.target, value, label)
+                                .on_hover_text(help);
                         }
                     });
-                ui.weak(match o.measure {
-                    OpusMeasure::Staxrip => {
-                        "The numbers ffmpeg's own loudnorm reports - what StaxRip uses, so \
-                         files match StaxRip and EssenCoder before v0.3.13. On a 5.1 track \
-                         they can sit a few dB above the official reading."
-                    }
-                    OpusMeasure::OfficialR128 => {
-                        "The numbers an EBU R128 meter displays (ffmpeg's ebur128 scanner). \
-                         Measured while the FLAC is written, so no extra read of the track - \
-                         but a 5.1 film comes out 2-3 dB quieter than the StaxRip option."
-                    }
-                });
+                ui.weak(
+                    "The gain stops short of clipping: it never takes the true peak past \
+                     -1 dBTP\n(the Peak choice aims at full scale itself). Measured numbers - \
+                     loudness, peaks, dynamic\nrange, the gain and why it stopped there - are \
+                     in the log for every track.",
+                );
+                ui.end_row();
+                ui.label("Volume floor");
+                ui.checkbox(&mut o.never_reduce, "never go quieter than the source")
+                    .on_hover_text(
+                        "A track already louder than the target is left alone (gain 0).\n\
+                         Off: the target applies both ways, so a hot track comes down to it.\n\
+                         Either way, a track nothing could be measured on is encoded as it is.",
+                    );
                 ui.end_row();
             }
             ui.label("Phase inversion");
