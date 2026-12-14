@@ -618,6 +618,21 @@ if (-not (Test-Path $doviExe) -or -not (Test-Path $dvClip)) {
         Check ($encD2 -notmatch 'dovi_tool extract-') 'warm run never ran the tool'
         $stillCached = @($cached | Where-Object { Test-Path $_.FullName }).Count
         Check ($stillCached -eq 1) 'the cache file survives the encode'
+        # Filtered (pipe) job on the same DV clip: the .vpy path stamps
+        # the HDR10 static metadata the frame probe read, so the new
+        # plausibility screen (2026-12-14) must keep Riddick's real
+        # block and the "no plausible mastering" warning must stay
+        # silent (values verified against the encoder's own SEI echo).
+        $outDP = Join-Path $work 'dv-pipe.webm'
+        $jobDP = Join-Path $work 'dv-pipe.job.json'
+        $dvPipeFilters = '{ "resize": { "enabled": true, "width": 320, "height": 180, "kernel": "Spline36", "keep_aspect": false } }'
+        [IO.File]::WriteAllText($jobDP, (New-DvJob 1090 $outDP $dvPipeFilters), $utf8NoBom)
+        cmd /c "`"$exe`" --headless `"$jobDP`"" 1> (Join-Path $work 'dvp.out.txt') 2> (Join-Path $work 'dvp.err.txt')
+        $codeDP = $LASTEXITCODE
+        $encDP = ((Get-Content (Join-Path $work 'dvp.out.txt') -ErrorAction SilentlyContinue) -join "`n")
+        Check ($codeDP -eq 0 -and $encDP -match 'FINAL ok=true') 'filtered DV job ok' "exit=$codeDP"
+        Check ($encDP -match 'HDR flags for the pipe: --mastering-display G\(0\.17,0\.797\).*L\(1000,0\.0001\)') 'the pipe job stamps the plausible mastering block' ($encDP -split "`n" | Select-String 'HDR flags' | Out-String)
+        Check ($encDP -notmatch 'without plausible mastering-display') 'no mastering warning on the real DV clip'
         # Touch the source -> the stamp no longer matches -> re-extraction,
         # cancelled at spawn (t=0): the guard must kill dovi_tool and the
         # job must stop with "cancelled" (not quietly encode without DV).

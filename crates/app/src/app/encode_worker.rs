@@ -378,6 +378,26 @@ pub(crate) fn spawn_worker(
             send(WorkerEvent::EncodeLine(format!(
                 "HDR flags for the pipe: {shown}"
             )));
+        } else if pipeline.is_some()
+            && video.as_ref().is_some_and(|v| {
+                // DV Profile 5 carries no HDR10 mastering by design (the
+                // p5 stamp covers its colors): no reason to call its
+                // absence out.
+                !v.hdr.dovi_p5()
+                    && (v.hdr.hdr10
+                        || v.hdr.hlg
+                        || v.hdr.hdr10_plus
+                        || v.hdr.dovi_rpu_present
+                        || v.hdr.dovi_profile.is_some())
+            })
+        {
+            // The frame probe (and its deeper re-reads) found no
+            // plausible mastering/CLL block: the flags are omitted on
+            // purpose - the picture is unaffected, only the container's
+            // HDR summary lines stay empty (the 2026-12-13 fix).
+            send(WorkerEvent::EncodeLine(
+                "HDR source without plausible mastering-display / content-light metadata: encoding without the HDR10 static flags".to_string(),
+            ));
         }
         // MKV container: the encoder writes a temporary WebM; ffmpeg then
         // copy-muxes it (plus the source's audio/subtitle tracks) into the
@@ -1374,9 +1394,24 @@ pub(crate) fn spawn_worker(
                         }
                         // Finished Opus files replace their source tracks
                         // in the mount (language and title carried over);
-                        // everything else stays the plain copy map.
-                        let mounts =
-                            audio_pass::opus_mounts(&settings.audio, video.as_ref(), &audio_ready);
+                        // everything else stays the plain copy map. The
+                        // ffprobe over each finished file feeds the track
+                        // statistics tags - MediaInfo only shows the Opus
+                        // bitrate through them (AGENTS.md item 44).
+                        let ffprobe = exe
+                            .parent()
+                            .map(|d| d.join("ffprobe.exe"))
+                            .filter(|p| p.is_file());
+                        let mounts: Vec<essencoder_core::encode::OpusMount> =
+                            audio_pass::opus_mounts(&settings.audio, video.as_ref(), &audio_ready)
+                                .into_iter()
+                                .map(|m| essencoder_core::encode::OpusMount {
+                                    stats: ffprobe
+                                        .as_ref()
+                                        .and_then(|fp| audio_pass::opus_file_stats(fp, m.path)),
+                                    ..m
+                                })
+                                .collect();
                         if !mounts.is_empty() {
                             send(WorkerEvent::EncodeLine(format!(
                                 "mux: {} track(s) mounted from the finished Opus files",

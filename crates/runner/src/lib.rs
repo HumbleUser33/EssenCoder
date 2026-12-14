@@ -682,6 +682,72 @@ pub fn dedicated_gpu_free_mib() -> Option<u64> {
     }
 }
 
+/// Filesystem name of the volume hosting `path` ("NTFS", "FAT32"...)
+/// and its free space in bytes. For the audio pass's failure report
+/// (field report 2026-12-13: ffmpeg refused to write the FLAC with
+/// "Result too large" on one machine only - whether that volume caps
+/// single files is answered here, in the log, at the moment it happens).
+/// `None` when Windows does not answer (and on non-Windows).
+pub fn volume_info(path: &std::path::Path) -> Option<(String, u64)> {
+    #[cfg(windows)]
+    {
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceW, GetVolumeInformationW};
+        let wide: Vec<u16> = path
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut fs_name = [0u16; 64];
+        let mut serial = 0u32;
+        // SAFETY: NUL-terminated path, out-parameters are valid buffers.
+        if unsafe {
+            GetVolumeInformationW(
+                PCWSTR(wide.as_ptr()),
+                None,
+                Some(&mut serial),
+                None,
+                None,
+                Some(&mut fs_name),
+            )
+        }
+        .is_err()
+        {
+            return None;
+        }
+        let fs = String::from_utf16_lossy(&fs_name)
+            .trim_end_matches('\0')
+            .to_string();
+        let mut sectors_per_cluster = 0u32;
+        let mut bytes_per_sector = 0u32;
+        let mut free_clusters = 0u32;
+        let mut total_clusters = 0u32;
+        // SAFETY: same call pattern, the out-parameters are valid u32s.
+        if unsafe {
+            GetDiskFreeSpaceW(
+                PCWSTR(wide.as_ptr()),
+                Some(std::ptr::from_mut(&mut sectors_per_cluster)),
+                Some(std::ptr::from_mut(&mut bytes_per_sector)),
+                Some(std::ptr::from_mut(&mut free_clusters)),
+                Some(std::ptr::from_mut(&mut total_clusters)),
+            )
+        }
+        .is_err()
+            || sectors_per_cluster == 0
+            || bytes_per_sector == 0
+        {
+            return None;
+        }
+        let free = free_clusters as u64 * sectors_per_cluster as u64 * bytes_per_sector as u64;
+        Some((fs, free))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        None
+    }
+}
+
 /// Current local wall-clock time of day (hour, minute, second) for
 /// resolving a scheduled queue start. `None` on non-Windows (CI only -
 /// the app targets Windows).

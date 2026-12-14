@@ -163,6 +163,33 @@ pub struct MasteringDisplay {
     pub max_luminance: u32,
 }
 
+impl MasteringDisplay {
+    /// Plausibility screen for raw code values: streams can carry a
+    /// "nothing configured" mastering block (primaries and white point
+    /// all at the 0xFFFF sentinel, luminances that do not follow it),
+    /// and ffprobe also mislabels HDR10+ (SMPTE 2094-10) metadata
+    /// entries as `Mastering display metadata` - both show up in the
+    /// first-frame side data (user report 2026-12-13: the encoder
+    /// clipped primaries of 1.3107 to 1.0 and the file said
+    /// `min 1342.1773 / max 0`). A real ST 2086 block has coordinates
+    /// inside 0..1 and luminances inside 1..10000 cd/m², min < max.
+    /// Implausible blocks are dropped so the probe can read a deeper
+    /// frame instead of shipping garbage to the encoder.
+    pub fn is_plausible(&self) -> bool {
+        let coords = [
+            self.r_x, self.r_y, self.g_x, self.g_y, self.b_x, self.b_y, self.wp_x, self.wp_y,
+        ];
+        // Codes are units of 0.00002: 50000 is 1.0, and 0 means unset.
+        if coords.iter().any(|&c| c == 0 || c > 50_000) {
+            return false;
+        }
+        // Luminance codes are units of 0.0001 cd/m².
+        (10_000..=100_000_000).contains(&self.max_luminance)
+            && self.min_luminance > 0
+            && self.min_luminance < self.max_luminance
+    }
+}
+
 impl HdrInfo {
     /// Dolby Vision Profile 5: the pixels live in Dolby Vision's own
     /// (Theatre) color space - not PQ, not anything standard. An AV1
@@ -534,6 +561,11 @@ pub struct FrameHdr {
     pub light: Option<(u16, u16)>,
     pub hdr10_plus: bool,
     pub dovi_rpu_present: bool,
+    /// The frame carried a mastering or content-light block with
+    /// placeholder values (see [`MasteringDisplay::is_plausible`]) that
+    /// was skipped: the real one usually sits a few frames in, which is
+    /// what makes a deeper frame worth probing.
+    pub skipped_placeholder: bool,
 }
 
 /// Parses the output of
@@ -557,7 +589,7 @@ pub fn parse_first_frame_side_data(text: &str) -> FrameHdr {
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 if kind == "Mastering display metadata" {
-                    out.mastering = Some(MasteringDisplay {
+                    let md = MasteringDisplay {
                         r_x: side_frac_u64(side, "red_x").min(u16::MAX as u64) as u16,
                         r_y: side_frac_u64(side, "red_y").min(u16::MAX as u64) as u16,
                         g_x: side_frac_u64(side, "green_x").min(u16::MAX as u64) as u16,
@@ -566,14 +598,31 @@ pub fn parse_first_frame_side_data(text: &str) -> FrameHdr {
                         b_y: side_frac_u64(side, "blue_y").min(u16::MAX as u64) as u16,
                         wp_x: side_frac_u64(side, "white_point_x").min(u16::MAX as u64) as u16,
                         wp_y: side_frac_u64(side, "white_point_y").min(u16::MAX as u64) as u16,
-                        min_luminance: side_frac_u64(side, "min_luminance") as u32,
-                        max_luminance: side_frac_u64(side, "max_luminance") as u32,
-                    });
+                        min_luminance: side_frac_u64(side, "min_luminance").min(u32::MAX as u64)
+                            as u32,
+                        max_luminance: side_frac_u64(side, "max_luminance").min(u32::MAX as u64)
+                            as u32,
+                    };
+                    // First plausible block wins, never last: streams
+                    // prefix placeholder blocks, and an HDR10+ entry
+                    // mislabeled as this type used to overwrite the real
+                    // values (the 2026-12-13 report).
+                    if md.is_plausible() {
+                        if out.mastering.is_none() {
+                            out.mastering = Some(md);
+                        }
+                    } else {
+                        out.skipped_placeholder = true;
+                    }
                 } else if kind == "Content light level metadata" {
                     let max_content = side.get("max_content").and_then(value_as_u64).unwrap_or(0);
                     let max_average = side.get("max_average").and_then(value_as_u64).unwrap_or(0);
-                    if max_content > 0 || max_average > 0 {
-                        out.light = Some((max_content as u16, max_average as u16));
+                    if max_content >= 65535 && max_average >= 65535 {
+                        // The 0xFFFF/0xFFFF placeholder pair.
+                        out.skipped_placeholder = true;
+                    } else if max_content > 0 || max_average > 0 {
+                        out.light
+                            .get_or_insert((max_content as u16, max_average as u16));
                     }
                 } else if kind.contains("HDR10+") {
                     // "HDR Dynamic Metadata SMPTE2094-40 (HDR10+)" (new
@@ -1056,5 +1105,122 @@ mod tests {
         let out = parse_first_frame_side_data("not json");
         assert!(out.mastering.is_none());
         assert!(out.light.is_none());
+    }
+
+    #[test]
+    fn mastering_plausibility_accepts_real_and_rejects_placeholders() {
+        // BT.2020 on a 1000-nit mastering monitor (the Sample.mkv block).
+        let real = MasteringDisplay {
+            r_x: 35400,
+            r_y: 14600,
+            g_x: 8500,
+            g_y: 39850,
+            b_x: 6550,
+            b_y: 2300,
+            wp_x: 15635,
+            wp_y: 16450,
+            min_luminance: 1,
+            max_luminance: 10_000_000,
+        };
+        assert!(real.is_plausible());
+        // The "nothing configured" primaries pair (0xFFFF = 1.3107), the
+        // exact garbage the 2026-12-13 report shipped to the encoder.
+        let mut sentinel = real;
+        sentinel.r_x = 65535;
+        assert!(!sentinel.is_plausible());
+        // A coordinate code of 0 means unset.
+        let mut zeroed = real;
+        zeroed.g_y = 0;
+        assert!(!zeroed.is_plausible());
+        // 134217.73 cd/m² max: beyond any mastering monitor (10000 cap).
+        let mut bright = real;
+        bright.max_luminance = 1_342_177_300;
+        assert!(!bright.is_plausible());
+        // min >= max is nonsense ("min 1342.1773, max 0").
+        let mut flipped = real;
+        flipped.min_luminance = flipped.max_luminance;
+        assert!(!flipped.is_plausible());
+        // A u64 numerator too big for the field clamps to an implausible
+        // value instead of truncating into the sane range.
+        let huge = r#"{
+            "frames": [{
+                "side_data_list": [{
+                    "side_data_type": "Mastering display metadata",
+                    "red_x": "34000/50000", "red_y": "16000/50000",
+                    "green_x": "13250/50000", "green_y": "34500/50000",
+                    "blue_x": "7500/50000", "blue_y": "3000/50000",
+                    "white_point_x": "15635/50000", "white_point_y": "16450/50000",
+                    "min_luminance": "50/10000", "max_luminance": "4295032832/10000"
+                }]
+            }]
+        }"#;
+        assert!(parse_first_frame_side_data(huge).mastering.is_none());
+    }
+
+    #[test]
+    fn placeholder_mastering_is_skipped_not_kept() {
+        // Shape of the "Hope" report: the first mastering block is the
+        // 0xFFFF placeholder (ffprobe mislabels an HDR10+ entry), and
+        // the parse must keep the plausible one, flag the skip, and
+        // never let the garbage overwrite the real values.
+        let json = r#"{
+            "frames": [{
+                "side_data_list": [
+                    {
+                        "side_data_type": "Mastering display metadata",
+                        "red_x": "34000/50000", "red_y": "16000/50000",
+                        "green_x": "13250/50000", "green_y": "34500/50000",
+                        "blue_x": "7500/50000", "blue_y": "3000/50000",
+                        "white_point_x": "15635/50000", "white_point_y": "16450/50000",
+                        "min_luminance": "50/10000", "max_luminance": "2500000/10000"
+                    },
+                    {
+                        "side_data_type": "Mastering display metadata",
+                        "red_x": "65535/50000", "red_y": "65535/50000",
+                        "green_x": "65535/50000", "green_y": "65535/50000",
+                        "blue_x": "65535/50000", "blue_y": "65535/50000",
+                        "white_point_x": "65535/50000", "white_point_y": "65535/50000",
+                        "min_luminance": "250/10000", "max_luminance": "13421773/10000"
+                    },
+                    {
+                        "side_data_type": "Content light level metadata",
+                        "max_content": 250, "max_average": 100
+                    }
+                ]
+            }]
+        }"#;
+        let out = parse_first_frame_side_data(json);
+        let md = out.mastering.expect("the plausible block is kept");
+        assert_eq!((md.r_x, md.max_luminance), (34000, 2_500_000));
+        assert!(out.skipped_placeholder);
+        assert_eq!(out.light, Some((250, 100)));
+    }
+
+    #[test]
+    fn only_placeholder_mastering_leaves_nothing_and_flags() {
+        // The whole frame is placeholders: nothing to keep, and the flag
+        // tells the caller a deeper frame is worth probing.
+        let json = r#"{
+            "frames": [{
+                "side_data_list": [
+                    {
+                        "side_data_type": "Mastering display metadata",
+                        "red_x": "65535/50000", "red_y": "65535/50000",
+                        "green_x": "65535/50000", "green_y": "65535/50000",
+                        "blue_x": "65535/50000", "blue_y": "65535/50000",
+                        "white_point_x": "65535/50000", "white_point_y": "65535/50000",
+                        "min_luminance": "250/10000", "max_luminance": "13421773/10000"
+                    },
+                    {
+                        "side_data_type": "Content light level metadata",
+                        "max_content": 65535, "max_average": 65535
+                    }
+                ]
+            }]
+        }"#;
+        let out = parse_first_frame_side_data(json);
+        assert!(out.mastering.is_none());
+        assert!(out.light.is_none());
+        assert!(out.skipped_placeholder);
     }
 }

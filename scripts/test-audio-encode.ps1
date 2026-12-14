@@ -4,7 +4,9 @@
 # the mux mounts the finished file with the source's language, title and
 # delay; a chosen track that already is Opus is copied, never re-encoded;
 # the loudness lands near the -24 LUFS target; a second job with the same
-# settings reuses the cached encode; the WebM stays video-only.
+# settings reuses the cached encode; the muxed Opus tracks carry the
+# statistics tags MediaInfo reads for the bitrate (copies stay untouched);
+# the WebM stays video-only.
 #
 # Usage: powershell -ExecutionPolicy Bypass -File scripts\test-audio-encode.ps1
 #            -Keep   keep Test-samples\bench\audio-encode-test for inspection
@@ -57,6 +59,8 @@ function Probe-StreamsFull([string]$path) {
             Start    = $start
             Lang     = if ($b -match '(?m)^TAG:language=([^\r\n]*)$') { $Matches[1] } else { '' }
             Title    = if ($b -match '(?m)^TAG:title=([^\r\n]*)$') { $Matches[1] } else { '' }
+            Stats    = if ($b -match '(?m)^TAG:_STATISTICS_TAGS=([^\r\n]*)$') { $Matches[1] } else { '' }
+            Bps      = if ($b -match '(?m)^TAG:BPS=([^\r\n]*)$') { $Matches[1] } else { '' }
         }
     })
 }
@@ -150,6 +154,17 @@ Check ([Math]::Abs($eng[0].Start - 0.017) -le 0.03) 'E: +17 ms delay lands on th
 # The delay applied here is +17 ms, so the zero-delay check must be
 # tighter than that (measured: untouched tracks land on exactly 0).
 Check (@($audE | Where-Object { [Math]::Abs($_.Start) -lt 0.008 }).Count -eq 2) 'E: the untouched tracks keep start 0' ($audE | Out-String)
+# MediaInfo shows a Matroska Opus track's bitrate / stream size only
+# through mkvmerge's statistics tags (measured 2026-12-14): the mux must
+# write them from the ffprobe over each finished cache file...
+foreach ($lang in 'eng', 'spa') {
+    $t = @($audE | Where-Object Lang -eq $lang)[0]
+    Check ($t.Stats -match 'BPS .*NUMBER_OF_FRAMES NUMBER_OF_BYTES') "E: $lang track has the statistics tag set" "stats=$($t.Stats)"
+    Check ($t.Bps -match '^\d+$' -and [double]$t.Bps -gt 50000) "E: $lang track carries a measured BPS" "bps=$($t.Bps)"
+}
+# ... and never fabricate one on the track that was only copied (its
+# ffmpeg-made source file has no statistics tags of its own).
+Check ($jpn[0].Stats -eq '' -and $jpn[0].Bps -eq '') 'E: the copied Opus track keeps its tagless source' "stats=$($jpn[0].Stats) bps=$($jpn[0].Bps)"
 
 # Loudness of the re-encoded track (a:0, the first mapped audio): the
 # two-pass loudnorm should sit near the -24 LUFS target.

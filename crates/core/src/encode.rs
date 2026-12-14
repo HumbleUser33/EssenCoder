@@ -1257,6 +1257,85 @@ pub struct OpusMount<'a> {
     pub language: Option<&'a str>,
     /// Track title from the source.
     pub title: Option<&'a str>,
+    /// Measured stats of the finished file (the worker ffprobes it at
+    /// mux time; None skips the tags, e.g. the Encode-page preview).
+    pub stats: Option<OpusStats>,
+}
+
+/// What the finished Opus cache file of a mounted track is worth: the
+/// Matroska per-track statistics tags MediaInfo reads to display
+/// "Bit rate" / "Stream size". ffmpeg's muxer does not compute them for
+/// Opus, and tools show nothing at all without them (measured
+/// 2026-12-14: the same Ogg content muxed by mkvmerge shows 205 kb/s,
+/// muxed by ffmpeg shows no rate line - the only difference is the tag
+/// set mkvmerge writes, `BPS` in particular).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OpusStats {
+    /// Program duration of the encoded track, seconds.
+    pub duration_secs: f64,
+    /// Opus packet count.
+    pub packets: u64,
+    /// Opus payload bytes: the raw `.opus` file size minus its 2-byte
+    /// per-packet length-prefix framing (never counts as stream bytes;
+    /// a whole movie track, this stays under 1 % of the size).
+    pub bytes: u64,
+}
+
+impl OpusStats {
+    /// Average bits per second, the `BPS` tag value (0 on a bad duration).
+    pub fn bps(&self) -> u64 {
+        if self.duration_secs <= 0.0 {
+            return 0;
+        }
+        (self.bytes as f64 * 8.0 / self.duration_secs).round() as u64
+    }
+
+    /// The per-track metadata values of mkvmerge's statistics block.
+    /// DURATION is listed but not written here: the muxer already emits
+    /// that track tag itself. Empty when nothing was measured.
+    pub fn mux_metadata_args(&self) -> Vec<String> {
+        if self.duration_secs <= 0.0 || self.packets == 0 || self.bytes == 0 {
+            return Vec::new();
+        }
+        vec![
+            "_STATISTICS_TAGS=BPS DURATION NUMBER_OF_FRAMES NUMBER_OF_BYTES".to_string(),
+            format!("BPS={}", self.bps()),
+            format!("NUMBER_OF_FRAMES={}", self.packets),
+            format!("NUMBER_OF_BYTES={}", self.bytes),
+        ]
+    }
+}
+
+/// Parses the ffprobe JSON over a finished Opus cache file:
+/// `ffprobe -v error -count_packets -select_streams a:0
+///          -show_entries stream=nb_read_packets
+///          -show_entries format=duration,size -print_format json`
+/// `format.size` is the file size, so the raw `.opus` framing (2 bytes
+/// per packet) is subtracted to get the stream payload.
+pub fn parse_opus_stats(json: &str) -> Option<OpusStats> {
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    let num_str = |v: &serde_json::Value| -> Option<f64> {
+        match v {
+            serde_json::Value::String(s) => s.parse().ok(),
+            serde_json::Value::Number(n) => n.as_f64(),
+            _ => None,
+        }
+    };
+    let format = value.get("format")?;
+    let duration_secs = num_str(format.get("duration")?)?;
+    let size = num_str(format.get("size")?)? as u64;
+    let packets = value
+        .get("streams")?
+        .as_array()?
+        .first()?
+        .get("nb_read_packets")
+        .and_then(num_str)? as u64;
+    let bytes = size.saturating_sub(2 * packets);
+    Some(OpusStats {
+        duration_secs,
+        packets,
+        bytes,
+    })
 }
 
 /// Builds the ffmpeg copy-mux arguments that combine the freshly encoded
@@ -1383,7 +1462,12 @@ pub fn build_mux_args(
                     args.extend([stream.clone(), format!("language={lang}")]);
                 }
                 if let Some(title) = m.title {
-                    args.extend([stream, format!("title={title}")]);
+                    args.extend([stream.clone(), format!("title={title}")]);
+                }
+                // MediaInfo shows the Opus bitrate only through these
+                // per-track statistics tags (see `OpusStats`).
+                for tag in m.stats.into_iter().flat_map(|s| s.mux_metadata_args()) {
+                    args.extend([stream.clone(), tag]);
                 }
             }
         }
@@ -1518,6 +1602,22 @@ pub fn parse_loudnorm_summary(text: &str) -> Option<LoudnormMeasured> {
     })
 }
 
+/// The filters of the gain-normalized decode the FLAC step (and the
+/// direct fallback) run: the measured loudnorm applied when a find-gain
+/// pass ran, then the `-ac` downmix when one was chosen.
+fn audio_filter_args(measured: Option<LoudnormMeasured>, downmix: OpusDownmix) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(m) = measured {
+        args.extend(["-af".to_string(), loudnorm_af(Some(m))]);
+    }
+    match downmix {
+        OpusDownmix::Original => {}
+        OpusDownmix::Mono => args.extend(["-ac".to_string(), "1".to_string()]),
+        OpusDownmix::Stereo => args.extend(["-ac".to_string(), "2".to_string()]),
+    }
+    args
+}
+
 /// Step 2 of the StaxRip method ("Convert to FLAC"): decode the chosen
 /// track to FLAC, applying the measured loudnorm when normalize ran and
 /// the `-ac` downmix when one was chosen - the sample rate is left
@@ -1538,14 +1638,7 @@ pub fn opus_flac_args(
         "-map".to_string(),
         format!("0:{stream_index}"),
     ];
-    if let Some(m) = measured {
-        args.extend(["-af".to_string(), loudnorm_af(Some(m))]);
-    }
-    match downmix {
-        OpusDownmix::Original => {}
-        OpusDownmix::Mono => args.extend(["-ac".to_string(), "1".to_string()]),
-        OpusDownmix::Stereo => args.extend(["-ac".to_string(), "2".to_string()]),
-    }
+    args.extend(audio_filter_args(measured, downmix));
     args.extend([
         "-c:a".to_string(),
         "flac".to_string(),
@@ -1554,38 +1647,14 @@ pub fn opus_flac_args(
     args
 }
 
-/// Step 3 of the StaxRip method ("FLAC to Opus") with ffmpeg's libopus -
-/// the encoder StaxRip itself migrated its new Opus profiles to. Option
-/// mapping verified against the bundled `ffmpeg -h encoder=libopus`;
-/// the codec fixes complexity at 10 ("best", StaxRip's default too), so
-/// StaxRip's Quality/Complexity fields have no counterpart and none is
-/// needed. Frame duration and application are always explicit: the
-/// Encode-page command preview then mirrors the UI one-for-one.
-///
-/// Surround (3..8 channels) gets an explicit canonical `channel_layout`:
-/// Opus encodes multichannel through its mapping family 1, and ffmpeg's
-/// libopus rejects non-canonical layouts (measured with the bundled
-/// build: a TrueHD 5.1 decodes as `5.1(side)`, which fails
-/// "Invalid channel layout 5.1(side) for specified mapping family 1").
-/// Naming the canonical layout lets ffmpeg reorder the channels itself;
-/// a more-than-7.1 source has no Opus counterpart and is left to fail
-/// loudly (the Audio page downmix is the escape hatch).
-pub fn opus_encode_args(
-    flac: &std::path::Path,
-    out_opus: &std::path::Path,
-    s: &OpusSettings,
-    channels: Option<u32>,
-) -> Vec<String> {
-    let eff_channels = opus_effective_channels(s, channels);
+/// The libopus encoder options shared by step 3 and the direct fallback
+/// (see [`opus_encode_args`] for what each one is).
+fn libopus_args(s: &OpusSettings, eff_channels: u32) -> Vec<String> {
     let mut args = vec![
-        "-y".to_string(),
-        "-hide_banner".to_string(),
-        "-i".to_string(),
-        flac.display().to_string(),
         "-c:a".to_string(),
         "libopus".to_string(),
         "-b:a".to_string(),
-        format!("{}k", opus_bitrate_kbps(s, channels)),
+        format!("{}k", opus_bitrate_kbps(s, Some(eff_channels))),
         "-vbr".to_string(),
         match s.mode {
             OpusRateMode::Vbr => "on",
@@ -1625,8 +1694,75 @@ pub fn opus_encode_args(
     if !s.phase_inversion {
         args.extend(["-apply_phase_inv".to_string(), "false".to_string()]);
     }
+    args
+}
+
+/// Step 3 of the StaxRip method ("FLAC to Opus") with ffmpeg's libopus -
+/// the encoder StaxRip itself migrated its new Opus profiles to. Option
+/// mapping verified against the bundled `ffmpeg -h encoder=libopus`;
+/// the codec fixes complexity at 10 ("best", StaxRip's default too), so
+/// StaxRip's Quality/Complexity fields have no counterpart and none is
+/// needed. Frame duration and application are always explicit: the
+/// Encode-page command preview then mirrors the UI one-for-one.
+///
+/// Surround (3..8 channels) gets an explicit canonical `channel_layout`:
+/// Opus encodes multichannel through its mapping family 1, and ffmpeg's
+/// libopus rejects non-canonical layouts (measured with the bundled
+/// build: a TrueHD 5.1 decodes as `5.1(side)`, which fails
+/// "Invalid channel layout 5.1(side) for specified mapping family 1").
+/// Naming the canonical layout lets ffmpeg reorder the channels itself;
+/// a more-than-7.1 source has no Opus counterpart and is left to fail
+/// loudly (the Audio page downmix is the escape hatch).
+pub fn opus_encode_args(
+    flac: &std::path::Path,
+    out_opus: &std::path::Path,
+    s: &OpusSettings,
+    channels: Option<u32>,
+) -> Vec<String> {
+    let eff_channels = opus_effective_channels(s, channels);
+    let mut args = vec![
+        "-y".to_string(),
+        "-hide_banner".to_string(),
+        "-i".to_string(),
+        flac.display().to_string(),
+    ];
+    args.extend(libopus_args(s, eff_channels));
     // Explicit muxer: the caller writes into a staged cache name
     // (`opus-<hash>.opus.tmp-<pid>`) whose extension ffmpeg cannot guess.
+    args.extend(["-f".to_string(), "opus".to_string()]);
+    args.push(out_opus.display().to_string());
+    args
+}
+
+/// The fallback path when the FLAC step cannot write its file (the
+/// "Result too large" field report, 2026-12-13, a machine-specific
+/// volume refusal still unidentified): the same source, the same
+/// measured loudnorm and downmix, and exactly the [`opus_encode_args`]
+/// libopus settings - one ffmpeg run, straight into the staged cache
+/// file. Only the FLAC roundtrip is gone, which is the point: no
+/// multi-GB intermediate is ever written (a whole-movie Opus is a few
+/// hundred MB) and the decoded PCM reaches libopus one integer
+/// quantization earlier, so the quality is not lower.
+pub fn opus_direct_args(
+    source: &std::path::Path,
+    stream_index: u32,
+    measured: Option<LoudnormMeasured>,
+    s: &OpusSettings,
+    channels: Option<u32>,
+    out_opus: &std::path::Path,
+) -> Vec<String> {
+    let eff_channels = opus_effective_channels(s, channels);
+    let mut args = vec![
+        "-y".to_string(),
+        "-hide_banner".to_string(),
+        "-i".to_string(),
+        source.display().to_string(),
+        "-map".to_string(),
+        format!("0:{stream_index}"),
+    ];
+    args.extend(audio_filter_args(measured, s.downmix));
+    args.extend(libopus_args(s, eff_channels));
+    // Same staged-cache-name rule as the Opus step: explicit muxer.
     args.extend(["-f".to_string(), "opus".to_string()]);
     args.push(out_opus.display().to_string());
     args
@@ -1830,12 +1966,14 @@ mod tests {
                 path: p("C:\\cache\\a.opus"),
                 language: Some("eng"),
                 title: Some(" surround 5.1 "),
+                stats: None,
             },
             OpusMount {
                 stream_index: 5,
                 path: p("C:\\cache\\b.opus"),
                 language: None,
                 title: None,
+                stats: None,
             },
         ];
         let args = build_mux_args(v, s, o, &sel, &[], &opus).join(" ");
@@ -1889,6 +2027,169 @@ mod tests {
             .expect("the ENCODER_SETTINGS strip must be in every mux");
         assert_eq!(args[i + 1], "ENCODER_SETTINGS=");
         assert_eq!(args.last().unwrap(), "C:\\out.mkv");
+    }
+
+    #[test]
+    fn opus_stats_tags_land_on_the_mounted_track() {
+        // MediaInfo shows "Bit rate"/"Stream size" for a Matroska Opus
+        // track only through mkvmerge's statistics tags (measured
+        // 2026-12-14); the mux writes them onto exactly the replaced
+        // track, and a track without measured stats stays as before.
+        let p = std::path::Path::new;
+        let sel = AudioSettings {
+            mode: AudioMode::Select,
+            tracks: vec![
+                AudioTrack {
+                    stream_index: 1,
+                    delay_ms: 0,
+                },
+                AudioTrack {
+                    stream_index: 2,
+                    delay_ms: 0,
+                },
+            ],
+            opus: Default::default(),
+        };
+        let opus = [OpusMount {
+            stream_index: 1,
+            path: p("C:\\cache\\a.opus"),
+            language: None,
+            title: None,
+            stats: Some(OpusStats {
+                duration_secs: 6507.5,
+                packets: 325_375,
+                bytes: 162_687_500,
+            }),
+        }];
+        let args = build_mux_args(
+            p("v.webm"),
+            p("C:\\src.mkv"),
+            p("C:\\out.mkv"),
+            &sel,
+            &[],
+            &opus,
+        )
+        .join(" ");
+        assert!(
+            args.contains(
+                "-metadata:s:1 _STATISTICS_TAGS=BPS DURATION NUMBER_OF_FRAMES NUMBER_OF_BYTES"
+            ),
+            "{args}"
+        );
+        // 162687500 B * 8 / 6507.5 s = 200000 b/s.
+        assert!(args.contains("-metadata:s:1 BPS=200000"), "{args}");
+        assert!(
+            args.contains("-metadata:s:1 NUMBER_OF_FRAMES=325375"),
+            "{args}"
+        );
+        assert!(
+            args.contains("-metadata:s:1 NUMBER_OF_BYTES=162687500"),
+            "{args}"
+        );
+        // The copied track gets nothing.
+        assert!(!args.contains("-metadata:s:2"), "{args}");
+        // And with stats unset the command keeps its old shape.
+        let plain = OpusMount {
+            stats: None,
+            ..opus[0]
+        };
+        let args = build_mux_args(
+            p("v.webm"),
+            p("C:\\src.mkv"),
+            p("C:\\out.mkv"),
+            &sel,
+            &[],
+            &[plain],
+        )
+        .join(" ");
+        assert!(!args.contains("_STATISTICS_TAGS"), "{args}");
+    }
+
+    #[test]
+    fn opus_stats_parse_and_bps() {
+        // Real shape of the ffprobe call the worker makes over a cache
+        // file (values are strings; format.size counts the 2-byte
+        // per-packet raw-opus framing, which is not stream payload).
+        let json = r#"{
+            "programs": [], "stream_groups": [], "streams": [
+                { "nb_read_packets": "251" }
+            ],
+            "format": { "size": "129432", "duration": "5.006500" }
+        }"#;
+        let st = parse_opus_stats(json).expect("parses");
+        assert_eq!((st.packets, st.bytes), (251, 128930)); // 129432 - 2*251
+        assert_eq!(st.bps(), 206020); // 128930 * 8 / 5.0065
+                                      // A stats block that was never measured produces no tags.
+        assert!(OpusStats {
+            duration_secs: 0.0,
+            packets: 10,
+            bytes: 100
+        }
+        .mux_metadata_args()
+        .is_empty());
+        assert!(parse_opus_stats("not json").is_none());
+        assert!(parse_opus_stats(r#"{"format": {}, "streams": []}"#).is_none());
+    }
+
+    #[test]
+    fn opus_direct_fallback_mirrors_the_flac_pair_in_one_run() {
+        // The rescue path (user report 2026-12-13): same source map,
+        // measured loudnorm and downmix as the FLAC step, same libopus
+        // settings (including the canonical surround layout) as step 3,
+        // same explicit `-f opus` for the staged name - and no FLAC.
+        let p = std::path::Path::new;
+        let measured = LoudnormMeasured {
+            input_i: -20.5,
+            input_tp: -1.2,
+            input_lra: 6.4,
+            input_thresh: -30.5,
+        };
+        let s = crate::encode::OpusSettings {
+            reencode: true,
+            ..Default::default()
+        };
+        let args = opus_direct_args(
+            p("C:\\movie.mkv"),
+            4,
+            Some(measured),
+            &s,
+            Some(6),
+            p("C:\\cache\\opus-abc.opus.tmp-999"),
+        )
+        .join(" ");
+        assert!(args.contains("-i C:\\movie.mkv -map 0:4"), "{args}");
+        assert!(args.contains("-af loudnorm"), "{args}");
+        assert!(args.contains("measured_I=-20.5"), "{args}");
+        assert!(args.contains("measured_TP=-1.2"), "{args}");
+        assert!(
+            args.contains("-c:a libopus -b:a 250k -vbr on -application audio"),
+            "{args}"
+        );
+        assert!(args.contains("-channel_layout 5.1"), "{args}");
+        assert!(
+            args.contains("-f opus C:\\cache\\opus-abc.opus.tmp-999"),
+            "{args}"
+        );
+        assert!(!args.contains("flac"), "{args}");
+        // A mono downmix (the setting, as in every call site) replaces
+        // the layout and the auto bitrate.
+        let s_mono = crate::encode::OpusSettings {
+            reencode: true,
+            downmix: OpusDownmix::Mono,
+            ..Default::default()
+        };
+        let args = opus_direct_args(
+            p("C:\\movie.mkv"),
+            4,
+            None,
+            &s_mono,
+            Some(6),
+            p("C:\\cache\\opus-abc.opus.tmp-999"),
+        )
+        .join(" ");
+        assert!(args.contains("-ac 1 -c:a libopus -b:a 96k"), "{args}");
+        assert!(!args.contains("-channel_layout"), "{args}");
+        assert!(!args.contains("loudnorm"), "{args}");
     }
 
     #[test]

@@ -133,23 +133,62 @@ pub(crate) fn probe_ffprobe(ffprobe: &Path, source: &Path) -> Result<VideoInfo, 
             .stream_index
             .map(|i| i.to_string())
             .unwrap_or_else(|| "v:0".to_string());
-        if let Ok(out) = essencoder_runner::run_capture(Command::new(ffprobe).args([
-            "-v",
-            "error",
-            "-select_streams",
-            stream_sel.as_str(),
-            "-read_intervals",
-            "%+#1",
-            "-show_frames",
-            "-show_entries",
-            "frame=side_data_list",
-            "-print_format",
-            "json",
-            source.to_string_lossy().as_ref(),
-        ])) {
-            let frame = essencoder_core::probe::parse_first_frame_side_data(
-                &String::from_utf8_lossy(&out.stdout),
-            );
+        let source_txt = source.to_string_lossy();
+        let probe_at = |ss: Option<f64>| -> Option<essencoder_core::probe::FrameHdr> {
+            let ss_txt = ss.map(|t| format!("{t:.3}"));
+            let mut args: Vec<&str> = vec!["-v", "error"];
+            if let Some(t) = &ss_txt {
+                args.extend(["-ss", t]);
+            }
+            args.extend([
+                "-select_streams",
+                stream_sel.as_str(),
+                "-read_intervals",
+                "%+#1",
+                "-show_frames",
+                "-show_entries",
+                "frame=side_data_list",
+                "-print_format",
+                "json",
+                source_txt.as_ref(),
+            ]);
+            essencoder_runner::run_capture(Command::new(ffprobe).args(&args))
+                .ok()
+                .map(|out| {
+                    essencoder_core::probe::parse_first_frame_side_data(&String::from_utf8_lossy(
+                        &out.stdout,
+                    ))
+                })
+        };
+        if let Some(mut frame) = probe_at(None) {
+            // Static-metadata recovery (user report 2026-12-13): streams
+            // can open with a "nothing configured" mastering/CLL
+            // placeholder, and the real block comes later - which is what
+            // MediaInfo reads. For an HDR source, read deeper (half the
+            // movie, then a quarter) until both blocks are in. The booleans
+            // always merge, never overwrite.
+            let hdr_like =
+                info.hdr.hdr10 || info.hdr.hlg || frame.hdr10_plus || frame.dovi_rpu_present;
+            if hdr_like
+                && (frame.mastering.is_none() || frame.light.is_none())
+                && info.duration_secs > 0.0
+            {
+                for frac in [0.5, 0.25] {
+                    if let Some(deeper) = probe_at(Some(info.duration_secs * frac)) {
+                        if frame.mastering.is_none() {
+                            frame.mastering = deeper.mastering;
+                        }
+                        if frame.light.is_none() {
+                            frame.light = deeper.light;
+                        }
+                        frame.hdr10_plus |= deeper.hdr10_plus;
+                        frame.dovi_rpu_present |= deeper.dovi_rpu_present;
+                    }
+                    if frame.mastering.is_some() && frame.light.is_some() {
+                        break;
+                    }
+                }
+            }
             info.hdr.mastering = frame.mastering;
             if let Some((max_cll, max_fall)) = frame.light {
                 info.hdr.max_cll = max_cll;

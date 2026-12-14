@@ -6,7 +6,10 @@
 //! Per chosen track: **find gain** (loudnorm summary over the source,
 //! measured exactly once, before any conversion - verified in StaxRip's
 //! `Audio.vb`), **convert to FLAC** (the measured values applied, optional
-//! `-ac` downmix), **FLAC to Opus** (ffmpeg's libopus). Finished files
+//! `-ac` downmix), **FLAC to Opus** (ffmpeg's libopus). A failed FLAC step
+//! relays the track to one direct `source -> loudnorm -> Opus` run
+//! instead (no multi-GB file involved - the 2026-12-13 field report).
+//! Finished files
 //! live in `data/opuscache/` (see `essencoder_core::opuscache`): the
 //! cache key is source + ffmpeg + encode settings + track - never the
 //! video CRF, never the delay - so a new encode of the same movie reuses
@@ -138,25 +141,77 @@ impl AudioSlot {
     }
 }
 
-/// One ffmpeg failure's stderr tail, enough to tell "no such stream" from
-/// "cannot write" (the autofit probe's helper, same shape).
+/// One ffmpeg failure's stderr tail: the last ten non-empty lines. The
+/// one-line version used to hide the real reason behind ffmpeg's generic
+/// final message ("Error opening output files: Result too large" printed
+/// only that; the stream/size context sat above it), so the whole tail
+/// goes into the log now.
 fn stderr_tail(stderr: &[u8]) -> String {
     let text = String::from_utf8_lossy(stderr);
     let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-    let start = lines
-        .iter()
-        .rposition(|l| {
-            let low = l.to_ascii_lowercase();
-            low.contains("error") || low.contains("invalid") || low.contains("failed")
-        })
-        .unwrap_or_else(|| lines.len().saturating_sub(1));
+    let start = lines.len().saturating_sub(10);
     let tail = lines[start..].join(" | ");
-    const MAX: usize = 400;
+    const MAX: usize = 1000;
     if tail.len() > MAX {
-        format!("...{}", &tail[tail.len() - MAX..])
+        let mut cut = tail.len() - MAX;
+        while !tail.is_char_boundary(cut) {
+            cut += 1;
+        }
+        format!("...{}", &tail[cut..])
     } else {
         tail
     }
+}
+
+/// What the field can say about an audio write failure the moment it
+/// happens (the 2026-12-13 report: "Result too large" on one machine only,
+/// cause unidentified): ffmpeg's version line and the cache volume's
+/// filesystem + free space, so the log answers it without a repro.
+/// Never fails, never aborts (a Cancel here just weakens the report).
+fn failure_context(ffmpeg: &Path, prep: &Prep, cache_dir: &Path) -> String {
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(["-version"]);
+    let version = run_prep_tool(&mut cmd, prep)
+        .ok()
+        .flatten()
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .next()
+                .map(|l| l.trim().to_string())
+        })
+        .unwrap_or_else(|| "ffmpeg version unknown".to_string());
+    let volume = match essencoder_runner::volume_info(cache_dir) {
+        Some((fs, free)) => format!(
+            "cache volume: {fs}, {:.1} GiB free",
+            free as f64 / (1u64 << 30) as f64
+        ),
+        None => "cache volume: unknown".to_string(),
+    };
+    format!("{version}, {volume}")
+}
+
+/// ffprobe once over a finished cache file (duration, packets, size):
+/// what lets the mux write the per-track statistics tags MediaInfo reads
+/// for the bitrate and stream size. None on any trouble - the mux then
+/// just omits the tags, exactly like the Encode-page preview.
+pub(crate) fn opus_file_stats(ffprobe: &Path, file: &Path) -> Option<encode::OpusStats> {
+    let out = essencoder_runner::run_capture(Command::new(ffprobe).args([
+        "-v",
+        "error",
+        "-count_packets",
+        "-select_streams",
+        "a:0",
+        "-show_entries",
+        "stream=nb_read_packets",
+        "-show_entries",
+        "format=duration,size",
+        "-print_format",
+        "json",
+        file.to_string_lossy().as_ref(),
+    ]))
+    .ok()?;
+    encode::parse_opus_stats(&String::from_utf8_lossy(&out.stdout))
 }
 
 /// Deletes staged files (`opus-<hash>.opus.tmp-<pid>[.flac]`) left by a
@@ -272,7 +327,12 @@ pub(crate) fn run(
         } else {
             None
         };
-        // 2. Convert to FLAC (measured loudnorm applied, optional downmix).
+        // 2. Convert to FLAC (measured loudnorm applied, optional
+        //    downmix) - with a relay (user report 2026-12-13: FLAC
+        //    refused "Result too large" writing a movie-length 5.1
+        //    stream on one machine, volume-side cause unidentified): a
+        //    failed FLAC step does not sink the track, the Opus is
+        //    re-tried directly from the source right away.
         step("converting to FLAC", &mut done);
         let mut cmd = Command::new(&req.ffmpeg);
         cmd.args(encode::opus_flac_args(
@@ -288,21 +348,50 @@ pub(crate) fn run(
                 let _ = std::fs::remove_file(&flac);
                 "cancelled".to_string()
             })?;
-        if !out.status.success() {
+        let flac_why = if out.status.success() {
+            None
+        } else {
+            let why = stderr_tail(&out.stderr);
+            // What the FLAC step managed to write before it died, the
+            // single most telling number for a volume-side write refusal.
+            let partial = std::fs::metadata(&flac).map(|m| m.len()).unwrap_or(0);
             let _ = std::fs::remove_file(&flac);
-            return Err(format!(
-                "the FLAC conversion failed on track {} ({})",
+            send(WorkerEvent::EncodeLine(format!(
+                "audio: the FLAC conversion failed on track {} after writing {} MiB ({}) - retrying that track straight to Opus; {}",
                 t.stream_index,
-                stderr_tail(&out.stderr)
+                partial / (1u64 << 20),
+                why,
+                failure_context(&req.ffmpeg, &prep, &req.cache_dir)
+            )));
+            Some(why)
+        };
+        // 3. Encode Opus: from the FLAC when that step worked, directly
+        //    from the source (same measurement, same libopus settings)
+        //    after a relay - one ffmpeg run that never writes a
+        //    multi-GB file.
+        step(
+            if flac_why.is_some() {
+                "encoding Opus (direct, no FLAC)"
+            } else {
+                "encoding Opus"
+            },
+            &mut done,
+        );
+        let mut cmd = Command::new(&req.ffmpeg);
+        if flac_why.is_some() {
+            cmd.args(encode::opus_direct_args(
+                &req.source,
+                t.stream_index,
+                measured,
+                &req.opus,
+                t.channels,
+                &staged,
+            ));
+        } else {
+            cmd.args(encode::opus_encode_args(
+                &flac, &staged, &req.opus, t.channels,
             ));
         }
-        // 3. FLAC to Opus (ffmpeg's libopus, straight into the staged
-        //    cache file - then commit renames it and writes the stamp).
-        step("encoding Opus", &mut done);
-        let mut cmd = Command::new(&req.ffmpeg);
-        cmd.args(encode::opus_encode_args(
-            &flac, &staged, &req.opus, t.channels,
-        ));
         let out = run_prep_tool(&mut cmd, &prep)
             .map_err(|e| format!("starting the Opus encoder: {e}"))?
             .ok_or_else(|| {
@@ -312,6 +401,12 @@ pub(crate) fn run(
         let committed = if out.status.success() {
             opuscache::commit(&req.cache_dir, &req.source, &req.ffmpeg, &sig, &staged)
                 .map_err(|e| format!("writing the cache entry: {e}"))
+        } else if let Some(why) = flac_why {
+            Err(format!(
+                "the FLAC conversion and the direct Opus retry both failed on track {} ({why} / {})",
+                t.stream_index,
+                stderr_tail(&out.stderr)
+            ))
         } else {
             Err(format!(
                 "the Opus encode failed on track {} ({})",
@@ -332,7 +427,9 @@ pub(crate) fn run(
 /// Builds the mux replacements: the finished Opus files of the chosen
 /// tracks, each carrying the source track's language and title (an
 /// `.opus` file has none of its own). `available` may be a subset -
-/// tracks without a file simply keep the copy path.
+/// tracks without a file simply keep the copy path. The stats stay None
+/// here: the worker measures them with one ffprobe per file at mux time
+/// (the Encode-page preview shows the command without those tags).
 pub(crate) fn opus_mounts<'a>(
     settings: &AudioSettings,
     info: Option<&'a VideoInfo>,
@@ -349,6 +446,7 @@ pub(crate) fn opus_mounts<'a>(
             path: &fin.path,
             language: src.and_then(|s| s.language.as_deref()),
             title: src.and_then(|s| s.title.as_deref()),
+            stats: None,
         });
     }
     out
