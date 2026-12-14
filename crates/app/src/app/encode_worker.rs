@@ -242,7 +242,7 @@ pub(crate) fn spawn_worker(
                             send(WorkerEvent::AudioStarted);
                             send(WorkerEvent::EncodeLine(format!(
                                 "audio: encoding {} track(s) to Opus beside the video \
-                                 (find gain -> FLAC -> libopus)",
+                                 (FLAC -> gain -> libopus, tracks at once)",
                                 req.tracks.len()
                             )));
                             let (txa, rxa) = std::sync::mpsc::channel();

@@ -45,8 +45,8 @@ pub(crate) fn grain_progress_ui(ui: &mut egui::Ui, p: EncodeProgress, width: Opt
 }
 
 /// The audio lane's bar: the standalone Opus encode (Audio page) or the
-/// one a video job runs beside the encoder. Steps are the per-track
-/// stages (find gain / FLAC / Opus), so the label carries the track.
+/// one a video job runs beside the encoder. Steps are the per-track stages
+/// (FLAC / gain / Opus), so the label carries the track.
 pub(crate) fn audio_progress_ui(
     ui: &mut egui::Ui,
     done: usize,

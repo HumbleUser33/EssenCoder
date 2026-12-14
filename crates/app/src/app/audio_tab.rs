@@ -6,7 +6,8 @@
 
 use eframe::egui;
 use essencoder_core::encode::{
-    delay_from_name, AudioMode, AudioTrack, Container, OpusDownmix, OpusRateMode, OpusTune,
+    delay_from_name, AudioMode, AudioTrack, Container, OpusDownmix, OpusMeasure, OpusRateMode,
+    OpusTune,
 };
 
 use super::EssenCoderApp;
@@ -294,6 +295,35 @@ fn opus_section_ui(
                  Off keeps the source volume.",
                 );
             ui.end_row();
+            if o.normalize {
+                ui.label("Volume measure");
+                egui::ComboBox::from_id_salt("opus_measure_combo")
+                    .selected_text(match o.measure {
+                        OpusMeasure::Staxrip => "StaxRip",
+                        OpusMeasure::OfficialR128 => "Official R128",
+                    })
+                    .show_ui(ui, |ui| {
+                        for (label, value) in [
+                            ("StaxRip", OpusMeasure::Staxrip),
+                            ("Official R128", OpusMeasure::OfficialR128),
+                        ] {
+                            ui.selectable_value(&mut o.measure, value, label);
+                        }
+                    });
+                ui.weak(match o.measure {
+                    OpusMeasure::Staxrip => {
+                        "The numbers ffmpeg's own loudnorm reports - what StaxRip uses, so \
+                         files match StaxRip and EssenCoder before v0.3.13. On a 5.1 track \
+                         they can sit a few dB above the official reading."
+                    }
+                    OpusMeasure::OfficialR128 => {
+                        "The numbers an EBU R128 meter displays (ffmpeg's ebur128 scanner). \
+                         Measured while the FLAC is written, so no extra read of the track - \
+                         but a 5.1 film comes out 2-3 dB quieter than the StaxRip option."
+                    }
+                });
+                ui.end_row();
+            }
             ui.label("Phase inversion");
             ui.checkbox(&mut o.phase_inversion, "intensity-stereo phase inversion")
                 .on_hover_text(
@@ -317,7 +347,7 @@ fn opus_section_ui(
             if ui
                 .button("Encode to Opus now")
                 .on_hover_text(
-                    "Runs the encode for the chosen tracks right away (find gain -> FLAC \
+                    "Runs the encode for the chosen tracks right away (FLAC -> gain \
                      -> Opus),\nbeside whatever else you do on the pages. Already cached \
                      tracks are reused.\nA video encode started afterwards uses these \
                      files - or runs the same pass\nitself if you never click this button.",

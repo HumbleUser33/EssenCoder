@@ -1,10 +1,14 @@
 # EssenCoder - Opus audio encode end-to-end: the Audio page "Encode to
-# Opus" path run headless. A cold job encodes the chosen AAC track with
-# the StaxRip method (find gain -> FLAC -> libopus) beside the encoder and
-# the mux mounts the finished file with the source's language, title and
-# delay; a chosen track that already is Opus is copied, never re-encoded;
-# the loudness lands near the -24 LUFS target; a second job with the same
-# settings reuses the cached encode; the muxed Opus tracks carry the
+# Opus" path run headless. A cold job encodes the chosen tracks with the
+# StaxRip method (FLAC copy -> gain measurement -> libopus, the loudnorm and
+# the downmix applied on the way in, all tracks cooking at the same time)
+# beside the encoder and the mux mounts the finished file with the source's
+# language, title and delay; a chosen track that already is Opus is copied,
+# never re-encoded; the loudness lands near the -24 LUFS target; a second job
+# with the same settings reuses the cached encode; the "Volume measure"
+# choice is a real second reference (Official R128 measures with ebur128
+# folded into the FLAC write and gets its own cache entry, the StaxRip
+# reference keeps its cached file); the muxed Opus tracks carry the
 # statistics tags MediaInfo reads for the bitrate (copies stay untouched);
 # the WebM stays video-only.
 #
@@ -126,7 +130,7 @@ $srcStreams = Probe-StreamsFull $src
 Check (@($srcStreams | Where-Object Codec -eq 'opus').Count -eq 1 -and @($srcStreams | Where-Object Codec -eq 'aac').Count -eq 3 -and @($srcStreams | Where-Object { $_.Codec -eq 'aac' -and $_.Channels -eq '6' }).Count -eq 1) 'source: tracks 1-2 AAC, track 3 Opus, track 4 AAC 6ch' ($srcStreams | Out-String)
 
 # --- E: cold run - the audio pass encodes beside the video ----------------
-Write-Host "`n-- E: cold job (find gain -> FLAC -> libopus, then mount)"
+Write-Host "`n-- E: cold job (FLAC -> gain -> libopus beside the video, then mount)"
 $outE = Join-Path $work 'cold.mkv'
 [IO.File]::WriteAllText((Join-Path $work 'e.json'), (New-AudioJob 911 $outE 'Mkv' (Opus-AudioJson)), $utf8NoBom)
 $runE = Run-Job 'e' (Join-Path $work 'e.json')
@@ -208,6 +212,72 @@ Check (@($stG | Where-Object { $_.Type -ne 'video' }).Count -eq 0) 'G: video onl
 $stamps2 = @(Get-ChildItem $cache -Filter '*.opus.json' -ErrorAction SilentlyContinue |
     Where-Object { (Get-Content $_.FullName -Raw) -match 'audio-encode-test' })
 Check ($stamps2.Count -eq 2) 'G: the WebM job encoded no audio at all' "count=$($stamps2.Count)"
+
+# --- H: the loudness reference, and both tracks at once -------------------
+# The Audio page's "Volume measure" choice: `StaxRip` (the default, ffmpeg's
+# own loudnorm numbers, a separate measurement pass over the FLAC) vs
+# `OfficialR128` (the ebur128 scanner, folded into the FLAC write - no
+# measurement pass at all). Each option gets its own cache entry.
+Write-Host "`n-- H: official R128 reference (measurement folded into the FLAC write)"
+
+function Measure-OfficialLufs([string]$path, [string]$map) {
+    $txt = (cmd /c "`"$ffmpeg`" -hide_banner -i `"$path`" -map $map -af ebur128=peak=true:framelog=quiet -f null NUL 2>&1") -join "`n"
+    # Greedy prefix: the LAST summary is the one for the whole stream, and
+    # the number sits under its "Integrated loudness:" sub-heading.
+    if ($txt -match '(?s).*Integrated loudness:\s+I:\s*(-?[\d.]+)') { return [double]$Matches[1] }
+    $null
+}
+
+$opusTrack1 = ', "audio": { "mode": "Select", "tracks": [ { "stream_index": 1, "delay_ms": 0 } ], "opus": { "reencode": true'
+$jsonH1 = $opusTrack1 + ', "measure": "OfficialR128" } }'
+$outH1 = Join-Path $work 'official.mkv'
+[IO.File]::WriteAllText((Join-Path $work 'h1.json'), (New-AudioJob 914 $outH1 'Mkv' $jsonH1), $utf8NoBom)
+$runH1 = Run-Job 'h1' (Join-Path $work 'h1.json')
+Check ($script:exitCode -eq 0) 'H1: official-referenced job ok' "exit=$script:exitCode"
+$linesH1 = $runH1 -split "`n"
+Check (($linesH1 | Where-Object { $_ -match 'audio: track 1 FLAC' }).Count -eq 1) 'H1: the FLAC write ran' ($linesH1 | Select-String 'audio' | Out-String)
+Check ($runH1 -match 'gain measured with the FLAC write \(ebur128\)') 'H1: the measure rode on the FLAC write (no extra pass)' ($linesH1 | Select-String 'audio' | Out-String)
+Check ($runH1 -notmatch 'gain measured in') 'H1: no separate gain pass ran at all' ($linesH1 | Select-String 'audio' | Out-String)
+Check ($runH1 -match 'audio: track 1 Opus written') 'H1: the Opus encode ran' ($linesH1 | Select-String 'audio' | Out-String)
+Check ($runH1 -notmatch 'reused from the Opus cache') 'H1: the other reference is never served' ($linesH1 | Select-String 'audio' | Out-String)
+$off = Measure-OfficialLufs $outH1 '0:a:0'
+Check ($null -ne $off -and [Math]::Abs($off + 24.0) -le 1.5) "H1: at the target BY THE OFFICIAL METER (measured $off LUFS)" ''
+
+# H2: the same track with the shipped reference is still the E entry - the
+# two references sit side by side in the cache, never over each other.
+$jsonH2 = $opusTrack1 + ' } }'
+$outH2 = Join-Path $work 'staxrip-again.mkv'
+[IO.File]::WriteAllText((Join-Path $work 'h2.json'), (New-AudioJob 915 $outH2 'Mkv' $jsonH2), $utf8NoBom)
+$runH2 = Run-Job 'h2' (Join-Path $work 'h2.json')
+Check ($script:exitCode -eq 0) 'H2: default-referenced job ok' "exit=$script:exitCode"
+Check ($runH2 -match 'audio: 1 track\(s\) reused from the Opus cache') 'H2: the default reference reuses E encode (no re-encode)' ($runH2 -split "`n" | Select-String 'audio' | Out-String)
+# (the pass always announces itself; what must be absent is the stage lines)
+Check ($runH2 -notmatch 'track \d+ FLAC') 'H2: no stage ran at all for the reused track' ($runH2 -split "`n" | Select-String 'audio' | Out-String)
+
+# H3: the official option answers from its own entry too.
+$outH3 = Join-Path $work 'official-again.mkv'
+[IO.File]::WriteAllText((Join-Path $work 'h3.json'), (New-AudioJob 916 $outH3 'Mkv' $jsonH1), $utf8NoBom)
+$runH3 = Run-Job 'h3' (Join-Path $work 'h3.json')
+Check ($runH3 -match 'audio: 1 track\(s\) reused from the Opus cache') 'H3: the official entry is cached too' ($runH3 -split "`n" | Select-String 'audio' | Out-String)
+$stampsH = @(Get-ChildItem $cache -Filter '*.opus.json' -ErrorAction SilentlyContinue |
+    Where-Object { (Get-Content $_.FullName -Raw) -match 'audio-encode-test' })
+Check ($stampsH.Count -eq 3) 'H: three cache entries (E x2 default + 1 official)' "count=$($stampsH.Count)"
+
+# H4: the cold E run had two tracks to encode and cooked them at the same
+# time: with the old sequential pass, every line of track 1 would come
+# before track 4's first one.
+$linesE = (Get-Content (Join-Path $work 'e.out.txt') -ErrorAction SilentlyContinue)
+$iTrack4Flac = [Array]::IndexOf($linesE, ($linesE | Where-Object { $_ -match 'audio: track 4 FLAC' } | Select-Object -First 1))
+$iTrack1Opus = [Array]::IndexOf($linesE, ($linesE | Where-Object { $_ -match 'audio: track 1 Opus written' } | Select-Object -First 1))
+Check ($iTrack4Flac -ge 0 -and $iTrack1Opus -ge 0 -and $iTrack4Flac -lt $iTrack1Opus) 'H4: the tracks overlap (track 4 while track 1 still encodes)' "track4flac=$iTrack4Flac track1opus=$iTrack1Opus"
+# Every stage records its own duration: that is what diagnoses a slow field
+# machine without a repro.
+Check (@($linesE | Where-Object { $_ -match 'audio: track \d+ (FLAC|gain measured|Opus written).* in \d+(\.\d+)? s' }).Count -ge 5) 'H4: every audio stage logs its duration' (($linesE | Select-String 'audio: track') -join ' | ')
+
+# The reference gap on this synthetic 5.1 track, for the record only (real
+# surrounds differ by 2.7 LU, synthetic tones less).
+$staxOff = Measure-OfficialLufs $outE '0:a:0'
+Write-Host "  (info) E track measured by the official meter: $staxOff LUFS / by loudnorm: -24 (its own reference)"
 
 # --- leftovers -------------------------------------------------------------
 $leftover = @(Get-ChildItem $work -Filter '*.mux-temp.*' -ErrorAction SilentlyContinue)

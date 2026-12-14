@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::encode::OpusSettings;
+use crate::encode::{OpusMeasure, OpusSettings};
 use crate::hdrcache::{fnv1a64, stamp_of, stamp_path};
 
 /// The encode side of the cache key: everything the finished `.opus`
@@ -28,11 +28,21 @@ use crate::hdrcache::{fnv1a64, stamp_of, stamp_path};
 /// tracks of one source apart; the video settings and the delay are
 /// deliberately absent (the item 17 logic for audio: a different final
 /// CRF reuses the encode).
+///
+/// The loudness reference ([`OpusSettings::measure`]) IS in it: the two
+/// options aim the same target at two different measurements and their
+/// files must never be served for each other. A default (Staxrip)
+/// signature keeps the exact string of the versions before the option
+/// existed, so already-encoded movies stay valid.
 pub fn settings_signature(s: &OpusSettings, stream_index: u32) -> String {
+    let measure = match s.measure {
+        OpusMeasure::Staxrip => String::new(),
+        m => format!(";measure={m:?}"),
+    };
     format!(
-        "opus-v1;idx={stream_index};br={};mode={:?};tune={:?};frame={};loss={};downmix={:?};norm={};phase={}",
+        "opus-v1;idx={stream_index};br={};mode={:?};tune={:?};frame={};loss={};downmix={:?};norm={};phase={}{}",
         s.bitrate_kbps, s.mode, s.tune, s.frame_ms, s.packet_loss, s.downmix, s.normalize,
-        s.phase_inversion
+        s.phase_inversion, measure
     )
 }
 
@@ -283,6 +293,41 @@ mod tests {
         let mut s = settings();
         s.mode = crate::encode::OpusRateMode::Cbr;
         assert!(lookup(&f.cache, &f.source, &f.ffmpeg, &settings_signature(&s, 1)).is_none());
+    }
+
+    #[test]
+    fn the_two_loudness_references_never_serve_each_other() {
+        // The shipped default keeps the EXACT signature string of the
+        // versions before the option existed (movies encoded then stay
+        // findable); only the non-default reference adds a suffix.
+        let f = fixture("measure");
+        let default = settings_signature(&settings(), 1);
+        assert!(
+            !default.contains("measure"),
+            "the default signature must not change: {default}"
+        );
+        let mut official = settings();
+        official.measure = crate::encode::OpusMeasure::OfficialR128;
+        let official_sig = settings_signature(&official, 1);
+        assert!(
+            official_sig.contains(";measure=OfficialR128"),
+            "{official_sig}"
+        );
+        assert_ne!(default, official_sig);
+        // A stored default encode is never handed to an official request
+        // (they aim at the same target with different numbers), nor the
+        // other way around.
+        produce(&f, &default, b"opus staxrip");
+        assert!(lookup(&f.cache, &f.source, &f.ffmpeg, &official_sig).is_none());
+        produce(&f, &official_sig, b"opus official");
+        assert_eq!(
+            std::fs::read(lookup(&f.cache, &f.source, &f.ffmpeg, &default).unwrap()).unwrap(),
+            b"opus staxrip"
+        );
+        assert_eq!(
+            std::fs::read(lookup(&f.cache, &f.source, &f.ffmpeg, &official_sig).unwrap()).unwrap(),
+            b"opus official"
+        );
     }
 
     #[test]
