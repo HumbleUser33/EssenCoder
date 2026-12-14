@@ -93,8 +93,9 @@ impl CacheKind {
                  of the same film answer the Auto denoise button instantly"
             }
             CacheKind::Opus => {
-                "re-encoded Opus audio tracks (the FLAC + loudness measure + Opus pipeline), kept so a \
-                 new video encode of the same movie with the same audio settings reuses them"
+                "re-encoded Opus audio tracks (FLAC -> loudness measure -> Opus), kept so a new \
+                 video encode of the same movie with the same audio settings reuses them; files \
+                 made before v0.3.14 use another method and are never served - clearing frees them"
             }
             CacheKind::Index => {
                 "VapourSynth source indexes (.lwi) kept out of the video folders and reused \
