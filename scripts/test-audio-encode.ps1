@@ -232,14 +232,35 @@ Check ($LASTEXITCODE -eq 0) 'test source built (5 AAC + 1 Opus, one silent, one 
 $srcStreams = Probe-StreamsFull $src
 Check (@($srcStreams | Where-Object Codec -eq 'opus').Count -eq 1 -and @($srcStreams | Where-Object Codec -eq 'aac').Count -eq 5 -and @($srcStreams | Where-Object { $_.Codec -eq 'aac' -and $_.Channels -eq '6' }).Count -eq 1) 'source: track 3 Opus, track 4 AAC 6ch, the rest AAC' ($srcStreams | Out-String)
 
-# The witness readings the checks below are computed from.
+# The app's own diagnostic mode, run over the source: it measures every
+# track with the real code path and prints what each volume choice would
+# apply. The script ALSO reads ffmpeg itself, and the two must agree - that
+# is what proves the app's parser takes the whole-track block.
+$appGain = (cmd /c "`"$exe`" --audio-gain `"$src`"") -join "`n"
+$agLines = @($appGain -split "`n" | Where-Object { $_ -match '^AUDIOGAIN ' })
+function App-GainLine([string]$text, [int]$idx) {
+    @($text -split "`n" | Where-Object { $_ -match "^AUDIOGAIN stream=$idx .* I=" } | Select-Object -First 1)
+}
 $w1 = Measure-Loudness $src '0:1'
 $w4 = Measure-Loudness $src '0:4'
 $w5 = Measure-Loudness $src '0:5'
-$w6 = Measure-Loudness $src '0:6'
 Check ($null -ne $w1.I -and $null -ne $w4.I -and $null -ne $w5.I) 'witness: the loud tracks measure' "t1=$($w1.I) t4=$($w4.I) t5=$($w5.I)"
-Check ($w6.IRaw -ne '' -and ($null -eq $w6.I -or [double]$w6.IRaw -le -65 -or $w6.TpRaw -eq '-inf')) "witness: the silent track gives nothing usable (I $($w6.IRaw) / peak $($w6.TpRaw))" ''
-Write-Host "  (info) source: t1 $($w1.I) LUFS peak $($w1.TpRaw) | t4 $($w4.I) | t5 $($w5.I) | t6 I $($w6.IRaw) peak $($w6.TpRaw)"
+Write-Host "  (info) source: t1 $($w1.I) LUFS peak $($w1.TpRaw) | t4 $($w4.I) | t5 $($w5.I)"
+
+Write-Host "`n-- D: the --audio-gain diagnostic mode (no encode)"
+Check (@($agLines -match ' I=').Count -eq 5) 'D: one measurement line per measurable track' ($agLines -join "`n")
+Check (@($agLines | Where-Object { $_ -match '^AUDIOGAIN stream=6 .* none$' }).Count -eq 1) 'D: the silent track answers "none"' ($agLines -join "`n")
+foreach ($pair in @(@(1, $w1), @(4, $w4), @(5, $w5))) {
+    $line = App-GainLine $appGain $pair[0]
+    $i = if ($line -match ' I=(-?[\d.]+)') { [double]$Matches[1] } else { $null }
+    $tp = if ($line -match ' TP=(-?[\d.]+)') { [double]$Matches[1] } else { $null }
+    Check ($null -ne $i -and [Math]::Abs($i - $pair[1].I) -le 0.05 -and $null -ne $tp -and [Math]::Abs($tp - $pair[1].Tp) -le 0.05) "D: track $($pair[0]) reads the same as ffmpeg itself ($i LUFS / $tp dBTP)" "$line"
+}
+$t20 = if ((App-GainLine $appGain 1) -match ' t20=([+-][\d.]+)') { [double]$Matches[1] } else { $null }
+$want1 = Expect-Gain $w1 -20.0 $true
+Check ($null -ne $t20 -and $null -ne $want1 -and [Math]::Abs($t20 - $want1) -le 0.05) "D: the printed gain follows the documented rule ($t20 vs $want1 dB)" ''
+Check ((App-GainLine $appGain 5) -match ' t20=\+0\.0/AtOrAboveTarget') 'D: a hot track prints the reason, not just 0' (App-GainLine $appGain 5)
+Check (@($agLines | Where-Object { $_ -match 'floor=off' }).Count -ge 1) 'D: the floor-off line appears when the floor hides a reduction' ($agLines -join "`n")
 
 # --- E: cold run - the audio pass encodes beside the video ----------------
 Write-Host "`n-- E: cold job (FLAC -> measure -> libopus beside the video, then mount)"

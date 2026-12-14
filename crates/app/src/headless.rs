@@ -353,3 +353,214 @@ pub(crate) fn run_crop_detect(source: &Path, at: Option<f64>) -> i32 {
     }
     0
 }
+
+/// `--audio-gain <source> [--audio-gain-at <stream index>]`: run the Audio
+/// page's own loudness measurement over one track (or every audio track) and
+/// print what each of its volume choices would apply - **without encoding
+/// anything**.
+///
+/// The point is the field check: "what would EssenCoder do to track 4 of this
+/// film?" is a question that otherwise costs a full encode. The numbers come
+/// from the same code the encode uses
+/// ([`essencoder_core::encode::loudness_measure_args`],
+/// [`essencoder_core::encode::parse_loudness`] and
+/// [`essencoder_core::encode::loudness_gain_db`]), so the answer is exactly
+/// what an encode would do - and unlike an encode, a wrong answer here costs
+/// nothing. Note the measurement reads the source file directly (there is no
+/// FLAC yet), which is the case that prints two summary blocks on a surround
+/// track: the pass keeps the whole-track one, see
+/// `docs/loudness-measure-pitfall.md`.
+///
+/// Output per track: one human line (what the user reads), a compact
+/// `AUDIOGAIN` line (what a script greps), and a second `AUDIOGAIN` line with
+/// `floor=off` when turning the volume floor off would change anything.
+/// Exit code: 0 every track answered, 1 ffmpeg gave nothing for a requested
+/// track, 2 setup error.
+pub(crate) fn run_audio_gain(source: &Path, only: Option<u32>) -> i32 {
+    use essencoder_core::encode::{loudness_measure_args, parse_loudness};
+    let manifest =
+        match essencoder_core::ToolManifest::load(&essencoder_tools::paths::manifest_path()) {
+            Ok(manifest) => manifest,
+            Err(err) => {
+                eprintln!("error: loading the tool manifest: {err}");
+                return 2;
+            }
+        };
+    let tools_dir = essencoder_tools::paths::tools_dir();
+    let bin = |id: &str, sub: &str| essencoder_tools::binary_path(&manifest, &tools_dir, id, sub);
+    let (Some(ffprobe), Some(ffmpeg)) = (
+        bin("ffmpeg", "bin/ffprobe.exe"),
+        bin("ffmpeg", "bin/ffmpeg.exe"),
+    ) else {
+        eprintln!("error: ffmpeg is not installed (Tools page)");
+        return 2;
+    };
+    let info = match crate::app::probe_ffprobe(&ffprobe, source) {
+        Ok(info) => info,
+        Err(err) => {
+            eprintln!("error: probing {}: {err}", source.display());
+            return 1;
+        }
+    };
+    let tracks: Vec<_> = info
+        .audio
+        .iter()
+        .filter(|t| only.is_none_or(|want| t.index == want))
+        .collect();
+    if tracks.is_empty() {
+        eprintln!(
+            "error: no audio track{} in {}",
+            match only {
+                Some(i) => format!(" {i}"),
+                None => String::new(),
+            },
+            source.display()
+        );
+        return 1;
+    }
+    let mut missing = 0usize;
+    for t in tracks {
+        // Minutes per track on a film: the user needs to see it is working.
+        println!("measuring track {} ({})...", t.index, t.describe());
+        let mut cmd = std::process::Command::new(&ffmpeg);
+        cmd.args(loudness_measure_args(source, t.index));
+        let out = match essencoder_runner::run_capture(&mut cmd) {
+            Ok(out) => out,
+            Err(err) => {
+                eprintln!("error: running ffmpeg on track {}: {err}", t.index);
+                return 1;
+            }
+        };
+        let text = String::from_utf8_lossy(&out.stderr);
+        let Some(l) = parse_loudness(&text) else {
+            // The same policy as the encode: nothing usable, so no gain.
+            println!(
+                "track {} ({}) - ffmpeg reported no usable loudness value: the encode would keep the source volume",
+                t.index,
+                t.language.clone().unwrap_or_else(|| "no language".to_string())
+            );
+            println!(
+                "AUDIOGAIN stream={} codec={} channels={} lang={} none",
+                t.index,
+                t.codec,
+                t.channels.unwrap_or(0),
+                t.language.clone().unwrap_or_default()
+            );
+            missing += 1;
+            continue;
+        };
+        print_audio_gain(&l, t);
+        // The machine line: the reading, then the four choices with the
+        // shipped floor. A second line with `floor=off` follows only when
+        // that floor is what hides a reduction (the one thing it does).
+        println!(
+            "AUDIOGAIN stream={} codec={} channels={} lang={} I={:.1} LRA={:.1} TP={:.1} SP={} blocks={} {}",
+            t.index,
+            t.codec,
+            t.channels.unwrap_or(0),
+            t.language.clone().unwrap_or_default(),
+            l.integrated,
+            l.lra,
+            l.true_peak,
+            l.sample_peak
+                .map(|p| format!("{p:.1}"))
+                .unwrap_or_else(|| "nan".to_string()),
+            l.blocks,
+            gains_words(&l, true)
+        );
+        let open = gains_words(&l, false);
+        if open != gains_words(&l, true) {
+            println!("AUDIOGAIN stream={} floor=off {open}", t.index);
+        }
+    }
+    if missing > 0 && only.is_some() {
+        return 1;
+    }
+    0
+}
+
+/// The four choices of the Audio page as `t20=+0.3 t24=+0.0/AlreadyAtTarget
+/// ...`, the gains [`loudness_gain_db`] gives for that volume floor.
+fn gains_words(l: &essencoder_core::encode::Loudness, never_reduce: bool) -> String {
+    use essencoder_core::encode::{loudness_gain_db, OpusTarget};
+    [
+        ("t20", OpusTarget::Lufs20),
+        ("t24", OpusTarget::Lufs24),
+        ("t17", OpusTarget::Lufs17),
+        ("tp", OpusTarget::Peak),
+    ]
+    .into_iter()
+    .map(|(name, target)| {
+        let plan = loudness_gain_db(l, target, never_reduce);
+        let limit = match plan.limit {
+            essencoder_core::encode::GainLimit::None => String::new(),
+            other => format!("/{}", enum_word(other)),
+        };
+        format!("{name}={:+.1}{limit}", plan.gain_db)
+    })
+    .collect::<Vec<_>>()
+    .join(" ")
+}
+
+/// `GainLimit` as one word for the machine line (its log wording is a
+/// sentence, which would not survive a script's field split).
+fn enum_word(limit: essencoder_core::encode::GainLimit) -> &'static str {
+    use essencoder_core::encode::GainLimit;
+    match limit {
+        GainLimit::None => "Target",
+        GainLimit::TruePeak => "TruePeak",
+        GainLimit::AlreadyAtTarget => "AtOrAboveTarget",
+        GainLimit::RaiseCap => "RaiseCap",
+        GainLimit::ReduceCap => "ReduceCap",
+    }
+}
+
+/// The human line: the measurement, then each choice with the reason a
+/// target was not reached (the same words the encode log prints).
+fn print_audio_gain(l: &essencoder_core::encode::Loudness, t: &essencoder_core::probe::Track) {
+    use essencoder_core::encode::{loudness_gain_db, OpusTarget};
+    let name = match (&t.language, &t.title) {
+        (Some(lang), Some(title)) => format!("track {} ({lang} \"{title}\")", t.index),
+        (Some(lang), None) => format!("track {} ({lang})", t.index),
+        (None, Some(title)) => format!("track {} (\"{title}\")", t.index),
+        (None, None) => format!("track {}", t.index),
+    };
+    let blocks = if l.blocks > 1 {
+        format!(" ({} summary blocks, the whole-track one)", l.blocks)
+    } else {
+        String::new()
+    };
+    println!(
+        "{name} [{}{}]: I {:.1} LUFS, LRA {:.1} LU, true peak {:.1} dBTP, sample peak {}{blocks}",
+        t.codec,
+        match t.channels {
+            Some(ch) => format!(" {ch} ch"),
+            None => String::new(),
+        },
+        l.integrated,
+        l.lra,
+        l.true_peak,
+        l.sample_peak
+            .map(|p| format!("{p:.1} dBFS"))
+            .unwrap_or_else(|| "unknown".to_string()),
+    );
+    let mut parts = Vec::new();
+    for target in [
+        OpusTarget::Lufs20,
+        OpusTarget::Lufs24,
+        OpusTarget::Lufs17,
+        OpusTarget::Peak,
+    ] {
+        let plan = loudness_gain_db(l, target, true);
+        let words = match target.lufs() {
+            Some(t) => format!("{t} LUFS"),
+            None => "full scale".to_string(),
+        };
+        parts.push(format!(
+            "{words}: {:+.1} dB{}",
+            plan.gain_db,
+            plan.limit.explain()
+        ));
+    }
+    println!("   {}", parts.join("  |  "));
+}

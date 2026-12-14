@@ -98,6 +98,22 @@ fn main() -> eframe::Result {
         std::process::exit(headless::run_crop_detect(Path::new(path), at));
     }
 
+    // `--audio-gain <source> [--audio-gain-at <stream index>]`: measure the
+    // audio track(s) with the Audio page's own chain and print what each
+    // volume choice would apply - no encode (see check-audio-gain.ps1).
+    if let Some(pos) = args.iter().position(|arg| arg == "--audio-gain") {
+        let Some(path) = args.get(pos + 1) else {
+            eprintln!("usage: EssenCoder --audio-gain <source> [--audio-gain-at <stream index>]");
+            std::process::exit(2);
+        };
+        let only = args
+            .iter()
+            .position(|arg| arg == "--audio-gain-at")
+            .and_then(|p| args.get(p + 1))
+            .and_then(|v| v.parse::<u32>().ok());
+        std::process::exit(headless::run_audio_gain(Path::new(path), only));
+    }
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1100.0, 760.0])
