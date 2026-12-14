@@ -93,7 +93,7 @@ impl CacheKind {
                  of the same film answer the Auto denoise button instantly"
             }
             CacheKind::Opus => {
-                "re-encoded Opus audio tracks (the loudnorm + FLAC + Opus pipeline), kept so a \
+                "re-encoded Opus audio tracks (the FLAC + loudness measure + Opus pipeline), kept so a \
                  new video encode of the same movie with the same audio settings reuses them"
             }
             CacheKind::Index => {

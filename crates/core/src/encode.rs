@@ -2043,11 +2043,11 @@ fn libopus_args(s: &OpusSettings, eff_channels: u32) -> Vec<String> {
 /// Frame duration and application are always explicit: the Encode-page
 /// command preview then mirrors the UI one-for-one.
 ///
-/// The measured loudnorm and the downmix are applied HERE (v0.3.13 - they
-/// used to be baked into the FLAC): the same filters, in the same order,
-/// reading a bit-exact copy of what they read before. One fewer
-/// quantization: the old path stored the loudnorm result through a 24-bit
-/// FLAC and read it back, this one hands it to the encoder directly.
+/// The one static gain and the downmix are applied HERE (v0.3.14: the FLAC is
+/// a bit-exact copy, so the filter chain lives in this step - the same place
+/// the downmix has had since v0.3.13). One fewer quantization: the old path
+/// stored its volume change through a 24-bit FLAC and read it back, this one
+/// hands the samples to the encoder untouched and only moves them by the gain.
 ///
 /// Surround (3..8 channels) gets an explicit canonical `channel_layout`:
 /// Opus encodes multichannel through its mapping family 1, and ffmpeg's

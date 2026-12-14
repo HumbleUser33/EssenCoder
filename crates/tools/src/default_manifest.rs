@@ -30,7 +30,7 @@ pub const DEFAULT_MANIFEST_JSON: &str = r#"{
       "version_args": ["--version"]
     },
     "ffmpeg": {
-      "display_name": "FFmpeg / ffprobe (mux + audio encode: Opus, FLAC, loudnorm)",
+      "display_name": "FFmpeg / ffprobe (mux + audio encode: Opus, FLAC, R128 gain)",
       "repo": "BtbN/FFmpeg-Builds",
       "binaries": ["bin/ffmpeg.exe", "bin/ffprobe.exe"],
       "optional": false,
