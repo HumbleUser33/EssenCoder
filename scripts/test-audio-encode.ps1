@@ -1,16 +1,29 @@
 # EssenCoder - Opus audio encode end-to-end: the Audio page "Encode to
-# Opus" path run headless. A cold job encodes the chosen tracks with the
-# StaxRip method (FLAC copy -> gain measurement -> libopus, the loudnorm and
-# the downmix applied on the way in, all tracks cooking at the same time)
-# beside the encoder and the mux mounts the finished file with the source's
-# language, title and delay; a chosen track that already is Opus is copied,
-# never re-encoded; the loudness lands near the -24 LUFS target; a second job
-# with the same settings reuses the cached encode; the "Volume measure"
-# choice is a real second reference (Official R128 measures with ebur128
-# folded into the FLAC write and gets its own cache entry, the StaxRip
-# reference keeps its cached file); the muxed Opus tracks carry the
-# statistics tags MediaInfo reads for the bitrate (copies stay untouched);
-# the WebM stays video-only.
+# Opus" path run headless.
+#
+# The method under test (v0.3.14): per chosen track the pass writes a FLAC
+# copy with NO filter on it, measures that copy (`volumedetect` + `ebur128`,
+# its own pass), computes ONE static gain from the reading and encodes the
+# FLAC to Opus with that gain (plus the optional `-ac` downmix). All tracks
+# cook at the same time; the mux then mounts the finished files with the
+# source's language, title and delay.
+#
+# What the sections pin:
+#   E  cold job: a quiet track is brought to the shipped -20 LUFS target, the
+#      gain equals an independent measurement of the same track, a track
+#      already above the target is left alone (the volume floor), a silent
+#      track nothing can measure is still encoded at its own volume, a
+#      5.1(side) source comes out 6-channel Opus, a track that already IS
+#      Opus is copied, and nothing in the log carries `-inf`.
+#   F  warm job: same settings -> everything comes from the cache, no stage.
+#   G  WebM stays video-only.
+#   H  the volume choices are real: "never lower the volume" off brings a hot
+#      track DOWN to the target, the Peak target aims at full scale, each
+#      choice is its own cache entry and none of them evicts the default one.
+#   I  the measurement is the WHOLE track: on a source that starts silent and
+#      turns loud, the gain still comes from the full reading and lands at the
+#      target (reading a fragment is what made v0.3.13 clip - and what made
+#      StaxRip apply +23.3 dB to this user's film).
 #
 # Usage: powershell -ExecutionPolicy Bypass -File scripts\test-audio-encode.ps1
 #            -Keep   keep Test-samples\bench\audio-encode-test for inspection
@@ -69,13 +82,58 @@ function Probe-StreamsFull([string]$path) {
     })
 }
 
-# The Opus settings of this test: Select tracks 1 (+17 ms), 3 (already
-# Opus -> copy) and 4 (5.1), the re-encode on, everything else at the
-# shipped defaults (auto bitrate, normalize -24 LUFS).
-function Opus-AudioJson {
-    ', "audio": { "mode": "Select", "tracks": [ { "stream_index": 1, "delay_ms": 17 }, { "stream_index": 3, "delay_ms": 0 }, { "stream_index": 4, "delay_ms": 0 } ], "opus": { "reencode": true } }'
+# The app's own measurement chain, run by the script as an independent
+# witness: same filters as `encode::loudness_measure_af`, the same rule as
+# `encode::parse_loudness` (the LAST valid ebur128 Summary block, the
+# volumedetect group that saw the most samples, `-inf` refused).
+function Measure-Loudness([string]$file, [string]$map) {
+    $txt = (cmd /c "`"$ffmpeg`" -hide_banner -nostats -i `"$file`" -map $map -sn -vn -af `"volumedetect,ebur128=peak=true:framelog=quiet`" -f null NUL 2>&1") -join "`n"
+    $num = '(-?\d+(?:\.\d+)?|-inf)'
+    # Greedy prefix: the LAST summary block is the one that saw the whole
+    # track (the same rule `encode::parse_loudness` applies).
+    $iRaw = if ($txt -match "(?s).*Integrated loudness:\s+I:\s*$num") { $Matches[1] } else { '' }
+    $lraRaw = if ($txt -match "(?s).*\n\s*LRA:\s*$num") { $Matches[1] } else { '' }
+    $tpRaw = if ($txt -match "(?s).*True peak:\s+Peak:\s*$num") { $Matches[1] } else { '' }
+    $blocks = ([regex]::Matches($txt, 'Summary:')).Count
+    $mvRaw = ''
+    $cur = 0.0
+    $best = -1.0
+    foreach ($line in ($txt -split "`n")) {
+        if ($line -match 'n_samples:\s*(\d+)') { $cur = [double]$Matches[1] }
+        elseif ($line -match "max_volume:\s*$num") {
+            if ($cur -ge $best) { $best = $cur; $mvRaw = $Matches[1] }
+        }
+    }
+    $asNum = { param($s) if ($s -match '^-?\d+(\.\d+)?$') { [double]$s } else { $null } }
+    [pscustomobject]@{
+        I     = & $asNum $iRaw
+        Lra   = & $asNum $lraRaw
+        Tp    = & $asNum $tpRaw
+        MaxVol = & $asNum $mvRaw
+        IRaw  = $iRaw
+        TpRaw = $tpRaw
+        Blocks = $blocks
+        Text  = $txt
+    }
 }
 
+# What the app SHOULD apply to a track measured at $l: the same arithmetic as
+# `encode::loudness_gain_db` (target minus loudness, the true-peak ceiling
+# holding a boost back, the shipped floor, tenths of a dB).
+function Expect-Gain($l, [double]$targetLufs, [bool]$neverReduce) {
+    if ($null -eq $l.I -or $null -eq $l.Tp) { return $null }
+    $gain = $targetLufs - $l.I
+    $room = -1.0 - $l.Tp
+    if ($room -lt $gain) { $gain = $room }
+    if ($gain -gt 20) { $gain = 20 }
+    if ($gain -lt -20) { $gain = -20 }
+    $gain = [Math]::Round($gain * 10) / 10
+    if ($gain -gt 0 -and $gain -gt $room) { $gain = [Math]::Round(($room - 0.1) * 10) / 10 }
+    if ($gain -lt 0 -and $neverReduce) { return 0.0 }
+    $gain
+}
+
+# One headless job: the source above, the given container and audio block.
 function New-AudioJob([int]$id, [string]$outPath, [string]$container, [string]$audioJson) {
     $escS = $src.Replace('\', '\\')
     $escO = $outPath.Replace('\', '\\')
@@ -101,12 +159,52 @@ function New-AudioJob([int]$id, [string]$outPath, [string]$container, [string]$a
 "@
 }
 
+# Same for the trap source of section I (its own path, same shape).
+function New-TrapJob([int]$id, [string]$outPath) {
+    $escS = $trapSrc.Replace('\', '\\')
+    $escO = $outPath.Replace('\', '\\')
+    @"
+{
+  "schema_version": 1,
+  "jobs": [
+    {
+      "id": $id,
+      "source": "$escS",
+      "output": "$escO",
+      "settings": {
+        "speed": "Faster",
+        "container": "Mkv",
+        "rate_control": "Crf",
+        "crf": 32.0,
+        "filters": {}, "audio": { "mode": "Select", "tracks": [ { "stream_index": 1, "delay_ms": 0 } ], "opus": { "reencode": true } }
+      },
+      "state": { "state": "queued" }
+    }
+  ]
+}
+"@
+}
+
 function Run-Job([string]$tag, [string]$jobPath) {
     $outF = Join-Path $work "$tag.out.txt"
     $errF = Join-Path $work "$tag.err.txt"
     cmd /c "`"$exe`" --headless `"$jobPath`"" 1> $outF 2> $errF
     $script:exitCode = $LASTEXITCODE
     (Get-Content $outF -ErrorAction SilentlyContinue) -join "`n"
+}
+
+# The gain the app applied to a track, read back from its log line (the
+# track may be named with a language and a title between the index and the
+# measurement, so the name part is skipped as a whole).
+function App-Gain([string]$text, [int]$idx) {
+    $re = "audio: track $idx(?: \([^\)]*\)| `"[^\`"]*`")* measured in [^>]*-> gain ([+-]\d+\.\d) dB"
+    if ($text -match $re) { return [double]$Matches[1] }
+    $null
+}
+
+function By-Lang($list, [string]$lang) {
+    $a = @($list | Where-Object Lang -eq $lang)
+    if ($a.Count) { $a[0] } else { $null }
 }
 
 Write-Host "== EssenCoder Opus audio encode test =="
@@ -117,73 +215,117 @@ Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Path $work | Out-Null
 Clear-TestOpusCache
 
-# --- the source: 320x240 video + four audio tracks -----------------------
-# Track 1 AAC eng with a title carrying "17ms", track 2 AAC fre (NOT chosen),
-# track 3 already Opus jpn (chosen: must be copied, never re-encoded),
-# track 4 AAC 5.1(side) spa - the channel layout of real 5.1 sources
-# (TrueHD/DTS decode as side-surround), the case libopus rejects without
-# the canonical layout argument.
+# --- the source: 320x240 video + six audio tracks -------------------------
+# 1 eng AAC quiet (volume 0.3, needs a boost) with a title carrying "17ms",
+# 2 fre AAC mid (NOT chosen here - the Peak-target section picks it),
+# 3 jpn Opus (chosen: must be copied, never re-encoded),
+# 4 spa AAC 5.1(side) quiet - the channel layout of real 5.1 sources
+#   (TrueHD/DTS decode as side-surround), the case libopus rejects without
+#   the canonical layout argument,
+# 5 por AAC LOUD (volume 4, -9.9 LUFS measured): above the -20 target, the
+#   volume-floor case,
+# 6 dit AAC digital silence: ebur128 prints -inf for its true peak, so the
+#   app must find nothing usable and encode it untouched.
 $src = Join-Path $work 'src.mkv'
-cmd /c "`"$ffmpeg`" -y -hide_banner -loglevel error -f lavfi -i testsrc=size=320x240:rate=24:duration=3 -f lavfi -i sine=frequency=440:duration=3 -f lavfi -i sine=frequency=880:duration=3 -f lavfi -i sine=frequency=1320:duration=3 -f lavfi -i `"aevalsrc=0.4*sin(2*PI*330*t)|0.4*sin(2*PI*330*t)|0.3*sin(2*PI*990*t)|0.2*sin(2*PI*60*t)|0.3*sin(2*PI*1320*t)|0.3*sin(2*PI*1320*t):c=5.1(side):d=3`" -map 0:v -map 1:a -map 2:a -map 3:a -map 4:a -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a:0 aac -c:a:1 aac -c:a:2 libopus -b:a:2 96k -c:a:3 aac -b:a:3 320k -metadata:s:a:0 language=eng -metadata:s:a:0 title=Commentary-768Kbps-17ms -metadata:s:a:1 language=fre -metadata:s:a:2 language=jpn -metadata:s:a:3 language=spa `"$src`""
-Check ($LASTEXITCODE -eq 0) 'test source built (AAC eng + AAC fre + Opus jpn + AAC 5.1 spa)' "exit=$LASTEXITCODE"
+cmd /c "`"$ffmpeg`" -y -hide_banner -loglevel error -f lavfi -i testsrc=size=320x240:rate=24:duration=3 -f lavfi -i `"sine=frequency=440:duration=3,volume=0.3`" -f lavfi -i `"sine=frequency=880:duration=3`" -f lavfi -i `"sine=frequency=1320:duration=3`" -f lavfi -i `"aevalsrc=0.04*sin(2*PI*330*t)|0.04*sin(2*PI*330*t)|0.03*sin(2*PI*990*t)|0.02*sin(2*PI*60*t)|0.03*sin(2*PI*1320*t)|0.03*sin(2*PI*1320*t):c=5.1(side):d=3`" -f lavfi -i `"sine=frequency=220:duration=3,volume=4`" -f lavfi -i `"anullsrc=r=48000:cl=stereo:d=3`" -map 0:v -map 1:a -map 2:a -map 3:a -map 4:a -map 5:a -map 6:a -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a:0 aac -c:a:1 aac -c:a:2 libopus -b:a:2 96k -c:a:3 aac -b:a:3 320k -c:a:4 aac -c:a:5 aac -metadata:s:a:0 language=eng -metadata:s:a:0 title=Commentary-768Kbps-17ms -metadata:s:a:1 language=fre -metadata:s:a:2 language=jpn -metadata:s:a:3 language=spa -metadata:s:a:4 language=por -metadata:s:a:5 language=dit `"$src`""
+Check ($LASTEXITCODE -eq 0) 'test source built (5 AAC + 1 Opus, one silent, one 5.1)' "exit=$LASTEXITCODE"
 $srcStreams = Probe-StreamsFull $src
-Check (@($srcStreams | Where-Object Codec -eq 'opus').Count -eq 1 -and @($srcStreams | Where-Object Codec -eq 'aac').Count -eq 3 -and @($srcStreams | Where-Object { $_.Codec -eq 'aac' -and $_.Channels -eq '6' }).Count -eq 1) 'source: tracks 1-2 AAC, track 3 Opus, track 4 AAC 6ch' ($srcStreams | Out-String)
+Check (@($srcStreams | Where-Object Codec -eq 'opus').Count -eq 1 -and @($srcStreams | Where-Object Codec -eq 'aac').Count -eq 5 -and @($srcStreams | Where-Object { $_.Codec -eq 'aac' -and $_.Channels -eq '6' }).Count -eq 1) 'source: track 3 Opus, track 4 AAC 6ch, the rest AAC' ($srcStreams | Out-String)
+
+# The witness readings the checks below are computed from.
+$w1 = Measure-Loudness $src '0:1'
+$w4 = Measure-Loudness $src '0:4'
+$w5 = Measure-Loudness $src '0:5'
+$w6 = Measure-Loudness $src '0:6'
+Check ($null -ne $w1.I -and $null -ne $w4.I -and $null -ne $w5.I) 'witness: the loud tracks measure' "t1=$($w1.I) t4=$($w4.I) t5=$($w5.I)"
+Check ($w6.IRaw -ne '' -and ($null -eq $w6.I -or [double]$w6.IRaw -le -65 -or $w6.TpRaw -eq '-inf')) "witness: the silent track gives nothing usable (I $($w6.IRaw) / peak $($w6.TpRaw))" ''
+Write-Host "  (info) source: t1 $($w1.I) LUFS peak $($w1.TpRaw) | t4 $($w4.I) | t5 $($w5.I) | t6 I $($w6.IRaw) peak $($w6.TpRaw)"
 
 # --- E: cold run - the audio pass encodes beside the video ----------------
-Write-Host "`n-- E: cold job (FLAC -> gain -> libopus beside the video, then mount)"
+Write-Host "`n-- E: cold job (FLAC -> measure -> libopus beside the video, then mount)"
 $outE = Join-Path $work 'cold.mkv'
-[IO.File]::WriteAllText((Join-Path $work 'e.json'), (New-AudioJob 911 $outE 'Mkv' (Opus-AudioJson)), $utf8NoBom)
+$audioE = ', "audio": { "mode": "Select", "tracks": [ { "stream_index": 1, "delay_ms": 17 }, { "stream_index": 3, "delay_ms": 0 }, { "stream_index": 4, "delay_ms": 0 }, { "stream_index": 5, "delay_ms": 0 }, { "stream_index": 6, "delay_ms": 0 } ], "opus": { "reencode": true } }'
+[IO.File]::WriteAllText((Join-Path $work 'e.json'), (New-AudioJob 911 $outE 'Mkv' $audioE), $utf8NoBom)
 $runE = Run-Job 'e' (Join-Path $work 'e.json')
 Check ($script:exitCode -eq 0) 'E: job ok' "exit=$script:exitCode"
-Check ($runE -match 'audio: encoding 2 track\(s\) to Opus beside the video') 'E: pass started for the two encodable tracks' ($runE -split "`n" | Select-String 'audio' | Out-String)
-Check ($runE -match 'audio: 2 track\(s\) ready for the mux') 'E: finished files reported to the mux' ($runE -split "`n" | Select-String 'audio' | Out-String)
-Check ($runE -match 'mux: 2 track\(s\) mounted from the finished Opus files') 'E: mux mounted the Opus files' ($runE -split "`n" | Select-String 'mux' | Out-String)
+Check ($runE -match 'audio: encoding 4 track\(s\) to Opus beside the video') 'E: pass started for the four encodable tracks' ($runE -split "`n" | Select-String 'audio' | Out-String)
+Check ($runE -match 'audio: 4 track\(s\) ready for the mux') 'E: finished files reported to the mux' ($runE -split "`n" | Select-String 'audio' | Out-String)
+Check ($runE -match 'mux: 4 track\(s\) mounted from the finished Opus files') 'E: mux mounted the Opus files' ($runE -split "`n" | Select-String 'mux' | Out-String)
 Check ($runE -notmatch 'reused from the Opus cache') 'E: cold run re-encodes (nothing reused)' ''
 Check ($runE -match 'FINAL ok=true') 'E: FINAL ok=true' ''
+Check ($runE -notmatch '-inf' -and $runE -notmatch 'Result too large') 'E: no -inf and no "Result too large" anywhere' (($runE -split "`n" | Select-String 'inf|too large') -join ' | ')
+
+$linesE = $runE -split "`n"
+# The measurement line names the track the way the Audio page does.
+Check (@($linesE | Where-Object { $_ -match 'audio: track 1 \(eng\) "Commentary-768Kbps-17ms" measured in \d+(\.\d+)? s: I -\d+\.\d LUFS' }).Count -eq 1) 'E: the measure line names the track (index, language, title)' (($linesE | Select-String 'measured') -join ' | ')
+# ... and the gain is exactly what an independent reading of the same track
+# implies (this is the number the whole v0.3.14 work is about).
+$g1 = App-Gain $runE 1
+$g4 = App-Gain $runE 4
+$e1 = Expect-Gain $w1 -20.0 $true
+$e4 = Expect-Gain $w4 -20.0 $true
+Check ($null -ne $g1 -and $null -ne $e1 -and [Math]::Abs($g1 - $e1) -le 0.25) "E: quiet track gain matches the independent reading (app $g1 vs witness $e1 dB)" ''
+Check ($null -ne $g4 -and $null -ne $e4 -and [Math]::Abs($g4 - $e4) -le 0.25) "E: 5.1 track gain matches the independent reading (app $g4 vs witness $e4 dB)" ''
+# The volume floor: a track already above the target keeps its own volume.
+Check ($runE -match 'audio: track 5 .*-> gain \+0\.0 dB to -20 LUFS \(already at or above the target\)') 'E: the hot track is left alone (floor on)' (($linesE | Select-String 'track 5') -join ' | ')
+# The unmeasurable track: encoded, untouched, with the reason in the log.
+Check ($runE -match 'audio: track 6 \(dit\) measured in .*no usable loudness value - encoding at the source volume') 'E: the silent track is encoded at source volume, with a log line' (($linesE | Select-String 'track 6') -join ' | ')
+Check ($runE -match 'audio: track 6 Opus written in') 'E: the silent track still reaches the mux' (($linesE | Select-String 'track 6') -join ' | ')
 
 $stE = Probe-StreamsFull $outE
 $audE = @($stE | Where-Object Type -eq 'audio')
 Check (@($stE | Where-Object Type -eq 'video').Count -eq 1) 'E: one video stream' ($stE | Out-String)
-Check ($audE.Count -eq 3) 'E: exactly the three chosen audio tracks' ($stE | Out-String)
+Check ($audE.Count -eq 5) 'E: exactly the five chosen audio tracks' ($stE | Out-String)
 Check (@($audE | Where-Object Lang -eq 'fre').Count -eq 0) 'E: the unchosen fre track is gone' ($audE | Out-String)
-Check (@($audE | Where-Object Codec -eq 'opus').Count -eq 3) 'E: all three audio tracks are Opus (2 encoded + 1 copied)' ($audE | Out-String)
-Check (@($audE | Where-Object Rate -eq '48000').Count -eq 3) 'E: all three at the codec 48 kHz' ($audE | Out-String)
+Check (@($audE | Where-Object Codec -eq 'opus').Count -eq 5) 'E: all five audio tracks are Opus (4 encoded + 1 copied)' ($audE | Out-String)
+Check (@($audE | Where-Object Rate -eq '48000').Count -eq 5) 'E: all five at the codec 48 kHz' ($audE | Out-String)
 Check (@($audE | Where-Object { $_.Codec -eq 'opus' -and $_.Channels -eq '6' }).Count -eq 1) 'E: the 5.1(side) track came out 6-channel Opus' ($audE | Out-String)
-$eng = @($audE | Where-Object Lang -eq 'eng')
-$jpn = @($audE | Where-Object Lang -eq 'jpn')
-$spa = @($audE | Where-Object Lang -eq 'spa')
-Check ($eng.Count -eq 1 -and $jpn.Count -eq 1 -and $spa.Count -eq 1) 'E: languages carried over (eng + jpn + spa)' ($audE | Out-String)
-Check ($eng[0].Title -match '768Kbps') 'E: track title carried over' "title=$($eng[0].Title)"
-Check ([Math]::Abs($eng[0].Start - 0.017) -le 0.03) 'E: +17 ms delay lands on the Opus track (start_time 0.017)' ($audE | Out-String)
+$eng = By-Lang $audE 'eng'
+$jpn = By-Lang $audE 'jpn'
+$spa = By-Lang $audE 'spa'
+$por = By-Lang $audE 'por'
+$dit = By-Lang $audE 'dit'
+Check ($eng.Lang -and $jpn.Lang -and $spa.Lang -and $por.Lang -and $dit.Lang) 'E: languages carried over (eng + jpn + spa + por + dit)' ($audE | Out-String)
+Check ($eng.Title -match '768Kbps') 'E: track title carried over' "title=$($eng.Title)"
+Check ([Math]::Abs($eng.Start - 0.017) -le 0.03) 'E: +17 ms delay lands on the Opus track (start_time 0.017)' ($audE | Out-String)
 # The delay applied here is +17 ms, so the zero-delay check must be
 # tighter than that (measured: untouched tracks land on exactly 0).
-Check (@($audE | Where-Object { [Math]::Abs($_.Start) -lt 0.008 }).Count -eq 2) 'E: the untouched tracks keep start 0' ($audE | Out-String)
+Check (@($audE | Where-Object { [Math]::Abs($_.Start) -lt 0.008 }).Count -eq 4) 'E: the untouched tracks keep start 0' ($audE | Out-String)
 # MediaInfo shows a Matroska Opus track's bitrate / stream size only
 # through mkvmerge's statistics tags (measured 2026-12-14): the mux must
 # write them from the ffprobe over each finished cache file...
 foreach ($lang in 'eng', 'spa') {
-    $t = @($audE | Where-Object Lang -eq $lang)[0]
+    $t = By-Lang $audE $lang
     Check ($t.Stats -match 'BPS .*NUMBER_OF_FRAMES NUMBER_OF_BYTES') "E: $lang track has the statistics tag set" "stats=$($t.Stats)"
     Check ($t.Bps -match '^\d+$' -and [double]$t.Bps -gt 50000) "E: $lang track carries a measured BPS" "bps=$($t.Bps)"
 }
 # ... and never fabricate one on the track that was only copied (its
 # ffmpeg-made source file has no statistics tags of its own).
-Check ($jpn[0].Stats -eq '' -and $jpn[0].Bps -eq '') 'E: the copied Opus track keeps its tagless source' "stats=$($jpn[0].Stats) bps=$($jpn[0].Bps)"
+Check ($jpn.Stats -eq '' -and $jpn.Bps -eq '') 'E: the copied Opus track keeps its tagless source' "stats=$($jpn.Stats) bps=$($jpn.Bps)"
 
-# Loudness of the re-encoded track (a:0, the first mapped audio): the
-# two-pass loudnorm should sit near the -24 LUFS target.
-$lufsTxt = (cmd /c "`"$ffmpeg`" -hide_banner -i `"$outE`" -map 0:a:0 -af loudnorm=print_format=summary -f null NUL 2>&1") -join "`n"
-if ($lufsTxt -match 'Input Integrated:\s*(-?[\d.]+)') {
-    $i = [double]$Matches[1]
-    Check ([Math]::Abs($i + 24.0) -le 1.5) "E: loudness normalized (measured $i LUFS, target -24)" ""
-} else {
-    Check $false 'E: loudness measurable on the re-encoded track' $lufsTxt
+# What the listener gets, measured by the official meter on the finished file.
+$oEng = Measure-Loudness $outE '0:a:0'
+$oSpa = Measure-Loudness $outE '0:a:2'
+$oPor = Measure-Loudness $outE '0:a:3'
+$oDit = Measure-Loudness $outE '0:a:4'
+Check ($null -ne $oEng.I -and [Math]::Abs($oEng.I + 20.0) -le 1.0) "E: quiet track lands at -20 LUFS (measured $($oEng.I))" ''
+Check ($null -ne $oSpa.I -and [Math]::Abs($oSpa.I + 20.0) -le 1.5) "E: 5.1 track lands at -20 LUFS (measured $($oSpa.I))" ''
+Check ($null -ne $oPor.I -and [Math]::Abs($oPor.I - $w5.I) -le 1.2) "E: the hot track keeps its source loudness ($($oPor.I) vs $($w5.I))" ''
+Check ($oDit.IRaw -ne '' -and ($oDit.IRaw -eq '-inf' -or [double]$oDit.IRaw -le -60)) "E: the silent track is still silent (I '$($oDit.IRaw)')" ''
+# No clipping anywhere: the ceiling is what stops a boost, so nothing may
+# come out at or above full scale (v0.3.13 wrote +8.7 dBFS - the film this
+# whole change exists for).
+foreach ($m in @(@('eng', $oEng), @('spa', $oSpa), @('por', $oPor))) {
+    $tp = $m[1].Tp
+    Check ($null -ne $tp -and $tp -le -0.9) "E: $($m[0]) track stays under the -1 dBTP ceiling (measured $($m[1].TpRaw))" ''
 }
 
-# Cache accounting: exactly one entry for this source, no intermediate.
+# Cache accounting: exactly the four encoded tracks, no intermediate.
 $stamps = @(Get-ChildItem $cache -Filter '*.opus.json' -ErrorAction SilentlyContinue |
     Where-Object { (Get-Content $_.FullName -Raw) -match 'audio-encode-test' })
-Check ($stamps.Count -eq 2) 'E: two Opus tracks cached in data/opuscache' "count=$($stamps.Count)"
+Check ($stamps.Count -eq 4) 'E: four Opus tracks cached in data/opuscache' "count=$($stamps.Count)"
+Check (@($stamps | Where-Object { (Get-Content $_.FullName -Raw) -match 'opus-v2' }).Count -eq 4) 'E: every entry is stamped with the v0.3.14 method' ($stamps.Name -join ', ')
+Check (@($stamps | Where-Object { (Get-Content $_.FullName -Raw) -match 'target=Lufs20' -and (Get-Content $_.FullName -Raw) -match 'floor=true' }).Count -eq 4) 'E: the shipped choice is in the key (Lufs20 + never lower)' ($stamps.Name -join ', ')
 $flacLeft = @(Get-ChildItem $cache -Filter '*.flac' -ErrorAction SilentlyContinue)
 Check ($flacLeft.Count -eq 0) 'E: no FLAC intermediate left in the cache' ($flacLeft.Name -join ', ')
 $tmpLeft = @(Get-ChildItem $cache -Filter '*.tmp-*' -ErrorAction SilentlyContinue)
@@ -192,92 +334,99 @@ Check ($tmpLeft.Count -eq 0) 'E: no staged leftover in the cache' ($tmpLeft.Name
 # --- F: warm run - same settings, the cache answers ------------------------
 Write-Host "`n-- F: warm job (same settings, cached encode)"
 $outF2 = Join-Path $work 'warm.mkv'
-[IO.File]::WriteAllText((Join-Path $work 'f.json'), (New-AudioJob 912 $outF2 'Mkv' (Opus-AudioJson)), $utf8NoBom)
+[IO.File]::WriteAllText((Join-Path $work 'f.json'), (New-AudioJob 912 $outF2 'Mkv' $audioE), $utf8NoBom)
 $runF = Run-Job 'f' (Join-Path $work 'f.json')
 Check ($script:exitCode -eq 0) 'F: job ok' "exit=$script:exitCode"
-Check ($runF -match 'audio: 2 track\(s\) reused from the Opus cache') 'F: cached encode reused' ($runF -split "`n" | Select-String 'audio' | Out-String)
-Check ($runF -match 'mux: 2 track\(s\) mounted from the finished Opus files') 'F: warm mux mounts the cached files' ($runF -split "`n" | Select-String 'mux' | Out-String)
+Check ($runF -match 'audio: 4 track\(s\) reused from the Opus cache') 'F: cached encode reused' ($runF -split "`n" | Select-String 'audio' | Out-String)
+Check ($runF -match 'mux: 4 track\(s\) mounted from the finished Opus files') 'F: warm mux mounts the cached files' ($runF -split "`n" | Select-String 'mux' | Out-String)
+Check ($runF -notmatch 'track \d+ FLAC' -and $runF -notmatch 'measured in') 'F: no stage ran at all for the reused tracks' ($runF -split "`n" | Select-String 'audio' | Out-String)
 $stF = Probe-StreamsFull $outF2
 $audF = @($stF | Where-Object Type -eq 'audio')
-Check ($audF.Count -eq 3 -and @($audF | Where-Object { $_.Codec -eq 'opus' -and $_.Channels -eq '6' }).Count -eq 1) 'F: warm output carries the same three tracks' ($stF | Out-String)
+Check ($audF.Count -eq 5 -and @($audF | Where-Object { $_.Codec -eq 'opus' -and $_.Channels -eq '6' }).Count -eq 1) 'F: warm output carries the same five tracks' ($stF | Out-String)
 
 # --- G: WebM cannot carry audio, whatever the Audio page says -------------
 Write-Host "`n-- G: WebM stays video-only"
 $outG = Join-Path $work 'webm-out.webm'
-[IO.File]::WriteAllText((Join-Path $work 'g.json'), (New-AudioJob 913 $outG 'WebM' (Opus-AudioJson)), $utf8NoBom)
+[IO.File]::WriteAllText((Join-Path $work 'g.json'), (New-AudioJob 913 $outG 'WebM' $audioE), $utf8NoBom)
 $runG = Run-Job 'g' (Join-Path $work 'g.json')
 Check ($script:exitCode -eq 0) 'G: job ok' "exit=$script:exitCode"
 $stG = Probe-StreamsFull $outG
 Check (@($stG | Where-Object { $_.Type -ne 'video' }).Count -eq 0) 'G: video only in the WebM' ($stG | Out-String)
 $stamps2 = @(Get-ChildItem $cache -Filter '*.opus.json' -ErrorAction SilentlyContinue |
     Where-Object { (Get-Content $_.FullName -Raw) -match 'audio-encode-test' })
-Check ($stamps2.Count -eq 2) 'G: the WebM job encoded no audio at all' "count=$($stamps2.Count)"
+Check ($stamps2.Count -eq 4) 'G: the WebM job encoded no audio at all' "count=$($stamps2.Count)"
 
-# --- H: the loudness reference, and both tracks at once -------------------
-# The Audio page's "Volume measure" choice: `StaxRip` (the default, ffmpeg's
-# own loudnorm numbers, a separate measurement pass over the FLAC) vs
-# `OfficialR128` (the ebur128 scanner, folded into the FLAC write - no
-# measurement pass at all). Each option gets its own cache entry.
-Write-Host "`n-- H: official R128 reference (measurement folded into the FLAC write)"
-
-function Measure-OfficialLufs([string]$path, [string]$map) {
-    $txt = (cmd /c "`"$ffmpeg`" -hide_banner -i `"$path`" -map $map -af ebur128=peak=true:framelog=quiet -f null NUL 2>&1") -join "`n"
-    # Greedy prefix: the LAST summary is the one for the whole stream, and
-    # the number sits under its "Integrated loudness:" sub-heading.
-    if ($txt -match '(?s).*Integrated loudness:\s+I:\s*(-?[\d.]+)') { return [double]$Matches[1] }
-    $null
-}
-
-$opusTrack1 = ', "audio": { "mode": "Select", "tracks": [ { "stream_index": 1, "delay_ms": 0 } ], "opus": { "reencode": true'
-$jsonH1 = $opusTrack1 + ', "measure": "OfficialR128" } }'
-$outH1 = Join-Path $work 'official.mkv'
+# --- H: the volume choices are separate, and so are their cache entries ----
+Write-Host "`n-- H1: 'never lower the volume' off brings a hot track down"
+$one = ', "audio": { "mode": "Select", "tracks": [ { "stream_index": 5, "delay_ms": 0 } ], "opus": { "reencode": true'
+$jsonH1 = $one + ', "never_reduce": false } }'
+$outH1 = Join-Path $work 'floor-off.mkv'
 [IO.File]::WriteAllText((Join-Path $work 'h1.json'), (New-AudioJob 914 $outH1 'Mkv' $jsonH1), $utf8NoBom)
 $runH1 = Run-Job 'h1' (Join-Path $work 'h1.json')
-Check ($script:exitCode -eq 0) 'H1: official-referenced job ok' "exit=$script:exitCode"
-$linesH1 = $runH1 -split "`n"
-Check (($linesH1 | Where-Object { $_ -match 'audio: track 1 FLAC' }).Count -eq 1) 'H1: the FLAC write ran' ($linesH1 | Select-String 'audio' | Out-String)
-Check ($runH1 -match 'gain measured with the FLAC write \(ebur128\)') 'H1: the measure rode on the FLAC write (no extra pass)' ($linesH1 | Select-String 'audio' | Out-String)
-Check ($runH1 -notmatch 'gain measured in') 'H1: no separate gain pass ran at all' ($linesH1 | Select-String 'audio' | Out-String)
-Check ($runH1 -match 'audio: track 1 Opus written') 'H1: the Opus encode ran' ($linesH1 | Select-String 'audio' | Out-String)
-Check ($runH1 -notmatch 'reused from the Opus cache') 'H1: the other reference is never served' ($linesH1 | Select-String 'audio' | Out-String)
-$off = Measure-OfficialLufs $outH1 '0:a:0'
-Check ($null -ne $off -and [Math]::Abs($off + 24.0) -le 1.5) "H1: at the target BY THE OFFICIAL METER (measured $off LUFS)" ''
+Check ($script:exitCode -eq 0) 'H1: job ok' "exit=$script:exitCode"
+Check ($runH1 -notmatch 'reused from the Opus cache') 'H1: a different choice is never served from the default entry' ($runH1 -split "`n" | Select-String 'audio' | Out-String)
+$gH1 = App-Gain $runH1 5
+$eH1 = Expect-Gain $w5 -20.0 $false
+Check ($null -ne $gH1 -and $gH1 -lt 0 -and $null -ne $eH1 -and [Math]::Abs($gH1 - $eH1) -le 0.25) "H1: the hot track comes DOWN to the target (app $gH1 vs witness $eH1 dB)" (($runH1 -split "`n" | Select-String 'track 5') -join ' | ')
+$oH1 = Measure-Loudness $outH1 '0:a:0'
+Check ($null -ne $oH1.I -and [Math]::Abs($oH1.I + 20.0) -le 1.0) "H1: the floor-off output sits at -20 LUFS (measured $($oH1.I))" ''
 
-# H2: the same track with the shipped reference is still the E entry - the
-# two references sit side by side in the cache, never over each other.
-$jsonH2 = $opusTrack1 + ' } }'
-$outH2 = Join-Path $work 'staxrip-again.mkv'
+Write-Host "`n-- H2: the Peak target aims at full scale instead"
+$jsonH2 = $one.Replace('"stream_index": 5', '"stream_index": 2') + ', "target": "Peak" } }'
+$outH2 = Join-Path $work 'peak.mkv'
 [IO.File]::WriteAllText((Join-Path $work 'h2.json'), (New-AudioJob 915 $outH2 'Mkv' $jsonH2), $utf8NoBom)
 $runH2 = Run-Job 'h2' (Join-Path $work 'h2.json')
-Check ($script:exitCode -eq 0) 'H2: default-referenced job ok' "exit=$script:exitCode"
-Check ($runH2 -match 'audio: 1 track\(s\) reused from the Opus cache') 'H2: the default reference reuses E encode (no re-encode)' ($runH2 -split "`n" | Select-String 'audio' | Out-String)
-# (the pass always announces itself; what must be absent is the stage lines)
-Check ($runH2 -notmatch 'track \d+ FLAC') 'H2: no stage ran at all for the reused track' ($runH2 -split "`n" | Select-String 'audio' | Out-String)
-
-# H3: the official option answers from its own entry too.
-$outH3 = Join-Path $work 'official-again.mkv'
-[IO.File]::WriteAllText((Join-Path $work 'h3.json'), (New-AudioJob 916 $outH3 'Mkv' $jsonH1), $utf8NoBom)
-$runH3 = Run-Job 'h3' (Join-Path $work 'h3.json')
-Check ($runH3 -match 'audio: 1 track\(s\) reused from the Opus cache') 'H3: the official entry is cached too' ($runH3 -split "`n" | Select-String 'audio' | Out-String)
+Check ($script:exitCode -eq 0) 'H2: job ok' "exit=$script:exitCode"
+Check ($runH2 -match 'audio: track 2 \(fre\) measured in .*-> gain \+\d+\.\d dB to full scale') 'H2: the gain aims at full scale, and the log says so' (($runH2 -split "`n" | Select-String 'track 2') -join ' | ')
+Check ($runH2 -notmatch 'to -20 LUFS') 'H2: no LUFS target in a Peak run' ($runH2 -split "`n" | Select-String 'measured' | Out-String)
+$w2 = Measure-Loudness $src '0:2'
+$gH2 = App-Gain $runH2 2
+$peakGain = [Math]::Round((0.0 - $w2.Tp) * 10) / 10
+Check ($null -ne $gH2 -and [Math]::Abs($gH2 - $peakGain) -le 0.25) "H2: the Peak gain is the true-peak headroom (app $gH2 vs witness $peakGain dB)" "src peak $($w2.TpRaw)"
 $stampsH = @(Get-ChildItem $cache -Filter '*.opus.json' -ErrorAction SilentlyContinue |
     Where-Object { (Get-Content $_.FullName -Raw) -match 'audio-encode-test' })
-Check ($stampsH.Count -eq 3) 'H: three cache entries (E x2 default + 1 official)' "count=$($stampsH.Count)"
+Check ($stampsH.Count -eq 6) 'H: two extra entries (floor-off + Peak), the default ones kept' "count=$($stampsH.Count)"
+Check (@($stampsH | Where-Object { (Get-Content $_.FullName -Raw) -match 'target=Peak' }).Count -eq 1) 'H: the Peak entry is marked as such' ($stampsH.Name -join ', ')
+Check (@($stampsH | Where-Object { (Get-Content $_.FullName -Raw) -match 'floor=false' }).Count -eq 1) 'H: the floor-off entry is marked as such' ($stampsH.Name -join ', ')
 
-# H4: the cold E run had two tracks to encode and cooked them at the same
+Write-Host "`n-- H3: the shipped choice still answers from its own entries"
+$outH3 = Join-Path $work 'default-again.mkv'
+[IO.File]::WriteAllText((Join-Path $work 'h3.json'), (New-AudioJob 916 $outH3 'Mkv' $audioE), $utf8NoBom)
+$runH3 = Run-Job 'h3' (Join-Path $work 'h3.json')
+Check ($runH3 -match 'audio: 4 track\(s\) reused from the Opus cache') 'H3: the default entries are untouched by the other choices' ($runH3 -split "`n" | Select-String 'audio' | Out-String)
+Check ($runH3 -notmatch 'measured in') 'H3: no stage ran for them' ($runH3 -split "`n" | Select-String 'audio' | Out-String)
+
+# H4: the cold E run had four tracks to encode and cooked them at the same
 # time: with the old sequential pass, every line of track 1 would come
 # before track 4's first one.
-$linesE = (Get-Content (Join-Path $work 'e.out.txt') -ErrorAction SilentlyContinue)
 $iTrack4Flac = [Array]::IndexOf($linesE, ($linesE | Where-Object { $_ -match 'audio: track 4 FLAC' } | Select-Object -First 1))
 $iTrack1Opus = [Array]::IndexOf($linesE, ($linesE | Where-Object { $_ -match 'audio: track 1 Opus written' } | Select-Object -First 1))
 Check ($iTrack4Flac -ge 0 -and $iTrack1Opus -ge 0 -and $iTrack4Flac -lt $iTrack1Opus) 'H4: the tracks overlap (track 4 while track 1 still encodes)' "track4flac=$iTrack4Flac track1opus=$iTrack1Opus"
 # Every stage records its own duration: that is what diagnoses a slow field
-# machine without a repro.
-Check (@($linesE | Where-Object { $_ -match 'audio: track \d+ (FLAC|gain measured|Opus written).* in \d+(\.\d+)? s' }).Count -ge 5) 'H4: every audio stage logs its duration' (($linesE | Select-String 'audio: track') -join ' | ')
+# machine without a repro (four tracks x FLAC + measure + Opus = 12 lines).
+Check (@($linesE | Where-Object { $_ -match 'audio: track \d+ [^\r\n]*(FLAC .* in \d|measured in \d|Opus written in \d)' }).Count -ge 12) 'H4: every audio stage logs its duration' (($linesE | Select-String 'audio: track') -join ' | ')
 
-# The reference gap on this synthetic 5.1 track, for the record only (real
-# surrounds differ by 2.7 LU, synthetic tones less).
-$staxOff = Measure-OfficialLufs $outE '0:a:0'
-Write-Host "  (info) E track measured by the official meter: $staxOff LUFS / by loudnorm: -24 (its own reference)"
+# --- I: the measurement is the WHOLE track --------------------------------
+# A source that opens on 2 s of silence and turns loud: a measurement reading
+# the first summary block sees silence (the -inf that killed a track, or a
+# plausible-but-wrong fragment like StaxRip's -23.3 dB of a -20.3 film) and
+# the gain goes wild. The pass must use the whole-track reading.
+Write-Host "`n-- I: silent opening, loud body (the fragment trap)"
+$trapSrc = Join-Path $work 'trap.mkv'
+cmd /c "`"$ffmpeg`" -y -hide_banner -loglevel error -f lavfi -i testsrc=size=320x240:rate=24:duration=3 -f lavfi -i `"anullsrc=r=48000:cl=stereo:d=2`" -f lavfi -i `"sine=frequency=440:duration=1,volume=0.3`" -filter_complex `"[1:a][2:a]concat=n=2:v=0:a=1[a]`" -map 0:v -map `"[a]`" -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a aac -metadata:s:a:0 language=eng `"$trapSrc`""
+Check ($LASTEXITCODE -eq 0) 'I: trap source built (2 s silence + 1 s tone)' "exit=$LASTEXITCODE"
+$wT = Measure-Loudness $trapSrc '0:1'
+Write-Host "  (info) trap track: whole file $($wT.I) LUFS (first 2 s are silence), peak $($wT.TpRaw)"
+$outI = Join-Path $work 'trap-out.mkv'
+[IO.File]::WriteAllText((Join-Path $work 'i.json'), (New-TrapJob 917 $outI), $utf8NoBom)
+$runI = Run-Job 'i' (Join-Path $work 'i.json')
+Check ($script:exitCode -eq 0) 'I: job ok' "exit=$script:exitCode"
+$gI = App-Gain $runI 1
+$eI = Expect-Gain $wT -20.0 $true
+Check ($null -ne $gI -and $null -ne $eI -and [Math]::Abs($gI - $eI) -le 0.25) "I: the gain comes from the whole track (app $gI vs witness $eI dB)" (($runI -split "`n" | Select-String 'track 1') -join ' | ')
+$oI = Measure-Loudness $outI '0:a:0'
+Check ($null -ne $oI.I -and [Math]::Abs($oI.I + 20.0) -le 1.5) "I: the loud body lands at the target (measured $($oI.I))" ''
+Check ($null -ne $oI.Tp -and $oI.Tp -le -0.9) "I: and still under the ceiling (measured $($oI.TpRaw) dBTP)" ''
 
 # --- leftovers -------------------------------------------------------------
 $leftover = @(Get-ChildItem $work -Filter '*.mux-temp.*' -ErrorAction SilentlyContinue)

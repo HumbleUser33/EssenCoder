@@ -58,7 +58,7 @@ pub(crate) struct AudioPassTrack {
 }
 
 impl AudioPassTrack {
-    /// `4 (kor "BTM DDP5.1")` - the track the way the Audio page lists it,
+    /// `4 (kor) "BTM DDP5.1"` - the track the way the Audio page lists it,
     /// so a log line says which of a movie's six tracks it is about.
     fn words(&self) -> String {
         let mut s = self.stream_index.to_string();
@@ -555,8 +555,16 @@ fn encode_track(
             Some(l) => {
                 let plan = encode::loudness_gain_db(&l, req.opus.target, req.opus.never_reduce);
                 gain_db = (plan.gain_db != 0.0).then_some(plan.gain_db);
+                // Worth a line only when it happened: two summaries mean ffmpeg
+                // rebuilt the filter graph, and the first one is a fragment
+                // (the v0.3.13 failure - `docs/loudness-measure-pitfall.md`).
+                let blocks = if l.blocks > 1 {
+                    format!(" ({} summary blocks, the whole-track one)", l.blocks)
+                } else {
+                    String::new()
+                };
                 send(WorkerEvent::EncodeLine(format!(
-                    "audio: track {} measured in {:.1} s: I {:.1} LUFS, sample peak {}, true peak {:.1} dBTP, LRA {:.1} LU ({} summary block(s), the whole-track one) -> gain {:+.1} dB to {}{}",
+                    "audio: track {} measured in {:.1} s: I {:.1} LUFS, sample peak {}, true peak {:.1} dBTP, LRA {:.1} LU{blocks} -> gain {:+.1} dB to {}{}",
                     t.words(),
                     started.elapsed().as_secs_f64(),
                     l.integrated,
@@ -565,7 +573,6 @@ fn encode_track(
                         .unwrap_or_else(|| "unknown".to_string()),
                     l.true_peak,
                     l.lra,
-                    l.blocks,
                     plan.gain_db,
                     target_words(req.opus.target),
                     plan.limit.explain()
@@ -576,7 +583,8 @@ fn encode_track(
             // losing the movie is worse than both.
             None => {
                 send(WorkerEvent::EncodeLine(format!(
-                    "audio: track {idx} measured in {:.1} s but ffmpeg reported no usable loudness value - encoding at the source volume",
+                    "audio: track {} measured in {:.1} s but ffmpeg reported no usable loudness value - encoding at the source volume",
+                    t.words(),
                     started.elapsed().as_secs_f64()
                 )));
             }
