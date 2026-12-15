@@ -243,12 +243,29 @@ fn video_card(ui: &mut egui::Ui, info: &VideoInfo) {
                 );
                 ui.end_row();
 
+                // The siting is a separate fact from the subsampling: where a
+                // chroma sample sits for the pixels it covers. Shown when the
+                // file states it, because it is the one metadata our output
+                // cannot repeat - AV1 leaves the field "unknown" (see
+                // docs/chroma-siting.md, and the hover text says so).
+                let siting = info
+                    .chroma_siting_label()
+                    .map(|s| format!(" - siting {s}"))
+                    .unwrap_or_default();
                 ui.label(format!(
-                    "{} - {}-bit - {}",
+                    "{} - {}-bit - {}{siting}",
                     info.chroma(),
                     info.bit_depth,
                     info.pix_fmt
-                ));
+                ))
+                .on_hover_text(
+                    "\"siting\" is where the chroma sample sits for the pixels it\n\
+                                     covers - a label, not a resampling: nothing in the encode moves\n\
+                                     it. AV1 has the same idea (`chroma_sample_position`) and\n\
+                                     SVT-AV1 leaves it \"unknown\", so the output file will not\n\
+                                     repeat what the source says. Harmless for progressive video;\n\
+                                     docs/chroma-siting.md has the measurements.",
+                );
                 ui.label(
                     info.field_order
                         .as_deref()

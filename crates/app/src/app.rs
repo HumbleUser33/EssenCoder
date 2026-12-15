@@ -916,6 +916,7 @@ mod tests {
             profile: Some("Main 10@L5.1@High".to_string()),
             field_order: Some("progressive".to_string()),
             sample_aspect_ratio: Some("1:1".to_string()),
+            chroma_location: Some("topleft".to_string()),
             audio: vec![Track {
                 index: 1,
                 codec: "dts".to_string(),

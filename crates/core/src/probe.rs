@@ -33,6 +33,13 @@ pub struct VideoInfo {
     pub color_matrix: Option<String>,
     /// "tv" or "pc".
     pub color_range: Option<String>,
+    /// ffprobe `chroma_location` of the main video ("topleft", "left",
+    /// "center"...). Where the chroma sample of a subsampled line sits - the
+    /// only place a 4:2:0 file states it, and the reason our AV1 output and
+    /// its source can disagree without a single pixel moving: AV1 has a
+    /// `chroma_sample_position` field and SVT-AV1 leaves it "unknown"
+    /// (`docs/chroma-siting.md`).
+    pub chroma_location: Option<String>,
     pub hdr: HdrInfo,
     pub audio_streams: usize,
     /// ffprobe index of the main video stream (used to select it again for
@@ -233,6 +240,14 @@ impl VideoInfo {
         chroma_subsampling(&self.pix_fmt)
     }
 
+    /// Where the chroma sample sits, in words ("co-sited (top left)") - the
+    /// `chroma_location` of the source, nothing to do with the subsampling.
+    /// `None` when the file does not state it: the page then shows no claim
+    /// rather than ffmpeg's internal guess.
+    pub fn chroma_siting_label(&self) -> Option<&'static str> {
+        chroma_siting_label(self.chroma_location.as_deref()?)
+    }
+
     /// Display aspect ratio (pixels scaled by the sample aspect ratio),
     /// reduced to small numbers: "4:3" for anamorphic DVD, "16:9" for a
     /// normal file. The exact fraction - never snapped to a nearby standard
@@ -288,6 +303,25 @@ pub(crate) fn chroma_subsampling(pix_fmt: &str) -> &'static str {
     }
 }
 
+/// ffprobe's `chroma_location` value -> words. ffmpeg names the sample
+/// position after whichever of the two conventions the container follows:
+/// "left" is MPEG-2 style (co-sited horizontally, mid-row), "topleft" JPEG
+/// style (co-sited on both axes). Anything ffmpeg did not read from the
+/// stream yields `None`, so the UI never states a position the file does not.
+pub(crate) fn chroma_siting_label(value: &str) -> Option<&'static str> {
+    Some(match value {
+        "topleft" | "top_left" => "co-sited (top left)",
+        "left" => "left (MPEG-2)",
+        "top" => "top",
+        "bottom" => "bottom",
+        "center" => "centered",
+        "center_guessed" => "centered (guessed)",
+        "bicentric" => "bicentric",
+        "bicentric_guessed" => "bicentric (guessed)",
+        _ => return None,
+    })
+}
+
 // ---- raw ffprobe shapes -------------------------------------------------
 
 #[derive(Debug, Deserialize, Default)]
@@ -318,6 +352,8 @@ struct RawStream {
     r_frame_rate: Option<String>,
     field_order: Option<String>,
     sample_aspect_ratio: Option<String>,
+    /// "topleft", "left", "center"... Absent when the container says nothing.
+    chroma_location: Option<String>,
     channels: Option<u64>,
     sample_rate: Option<String>,
     bit_rate: Option<String>,
@@ -536,6 +572,7 @@ pub fn parse_ffprobe_json(text: &str) -> Result<VideoInfo> {
         profile: non_empty(video.profile.clone()),
         field_order: non_empty(video.field_order.clone()),
         sample_aspect_ratio: non_empty(video.sample_aspect_ratio.clone()),
+        chroma_location: non_empty(video.chroma_location.clone()),
         audio,
         subtitles,
         chapters,
@@ -1222,5 +1259,44 @@ mod tests {
         assert!(out.mastering.is_none());
         assert!(out.light.is_none());
         assert!(out.skipped_placeholder);
+    }
+
+    #[test]
+    fn chroma_siting_is_read_and_named() {
+        // A stream that declares its sample position (the 4K HEVC cuts do:
+        // ffprobe answers "topleft") and one that says nothing at all.
+        let json = r#"{
+            "streams": [
+                { "index": 0, "codec_name": "hevc", "codec_type": "video",
+                  "width": 3840, "height": 2160, "pix_fmt": "yuv420p10le",
+                  "chroma_location": "topleft" },
+                { "index": 1, "codec_name": "aac", "codec_type": "audio" }
+            ]
+        }"#;
+        let info = parse_ffprobe_json(json).unwrap();
+        assert_eq!(info.chroma_location.as_deref(), Some("topleft"));
+        assert_eq!(
+            info.chroma_siting_label(),
+            Some("co-sited (top left)"),
+            "the subsampling (4:2:0) and the siting are separate facts"
+        );
+        assert_eq!(info.chroma(), "4:2:0");
+        let silent = r#"{
+            "streams": [
+                { "index": 0, "codec_name": "av1", "codec_type": "video",
+                  "width": 1920, "height": 804, "pix_fmt": "yuv420p10le" }
+            ]
+        }"#;
+        let info = parse_ffprobe_json(silent).unwrap();
+        assert_eq!(info.chroma_location, None);
+        assert_eq!(
+            info.chroma_siting_label(),
+            None,
+            "no claim where the file states nothing (our own AV1 output)"
+        );
+        // ffmpeg's two naming families, and a value nobody maps: no words.
+        assert_eq!(chroma_siting_label("left"), Some("left (MPEG-2)"));
+        assert_eq!(chroma_siting_label("center"), Some("centered"));
+        assert_eq!(chroma_siting_label("unspecified"), None);
     }
 }
