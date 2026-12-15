@@ -20,12 +20,14 @@ x86-64 CPU. Everything the app writes stays inside its own folder.
 - **SVT-AV1-Essential**: quality/preset sliders plus the full option list,
   generated from the installed encoder (`--full-help`), so it always matches
   the version you run.
-- **Auto-Boost pipeline**: fast pass → per-frame SSIMULACRA2/XPSNR scoring
-  (multi-process, optional GPU metric) → per-scene CRF zones → final pass,
-  with resume and cancel at any point.
+- **Auto-Boost pipeline** (the Essential algorithm, v2.1): fast pass at the
+  authors' `--preset 10` → per-frame XPSNR scoring (multi-process) → per-scene
+  CRF zones → final pass, with resume, a cached analysis, and cancel at any
+  point.
 - **Film grain**: the encoder's own tools (`--photon-noise`, `--film-grain`,
-  `--adaptive-film-grain`) and the Essential grain-table pre-analysis, with an
-  option to run it *under* the Auto-Boost scoring to save a few seconds.
+  `--adaptive-film-grain`) and the Essential grain-table pre-analysis - which
+  runs when the pipeline denoises (it measures the grain FFT3D removes), with
+  an option to run it *under* the Auto-Boost scoring to save a few seconds.
 - **VapourSynth filters**: crop, resize and FFT3D GPU denoise through
   generated `.vpy` scripts, with reusable filter profiles.
 - **HDR aware**: HDR10/HDR10+ flags, Dolby Vision RPU handling with an

@@ -187,7 +187,11 @@ Key facts the implementation relies on:
     analysis does register (item 4's "no measurable effect" was measured on
     clean and synthetically-noised clips); the external table on an FFT3D
     encode 249,739 B / 73.5 (smaller because the film is denoised, grain
-    re-added on top).
+    re-added on top). The encoder's own grain warning (`It is recommended to
+    not use Film Grain for presets greater than 6 ...`, i.e. our "Faster"
+    speed) fires for a **manual** `--film-grain 20` only - measured on the
+    bundled v4.3.1-fast, `--film-grain -1` at preset 8 prints nothing - so
+    the Grain page keeps that amber warning on the Manual mode alone.
 
 App behavior: `GrainMode::Table` runs SCD + FG before the final pass when
 the pipeline denoises (otherwise the encoder analyses itself, item 11),
