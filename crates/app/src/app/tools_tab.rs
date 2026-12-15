@@ -88,15 +88,19 @@ impl EssenCoderApp {
         });
         ui.separator();
 
-        // What an install actually checks, so the confirm step below is never
-        // a surprise (and never the app's silent decision).
+        // What an install actually checks, so the confirm block below is never
+        // a surprise (and never the app's silent decision). One line: the
+        // Tools page is already tall, the full wording goes in the hover text.
         ui.label(
             egui::RichText::new(
-                "Every download is compared with a fingerprint shipped inside EssenCoder, or with \
-                 the checksum the project publishes itself. A file neither can vouch for is not \
-                 installed until you confirm its hash - the app runs what it installs.",
+                "Installs are fingerprint-checked: a file nothing can vouch for waits for you.",
             )
             .weak(),
+        )
+        .on_hover_text(
+            "Every download is compared with a fingerprint shipped inside EssenCoder, or with \
+             the checksum the project publishes itself. A file neither can vouch for is not \
+             installed until you confirm its hash - the app runs what it installs.",
         );
 
         // ---- an artifact nothing could vouch for -------------------------
