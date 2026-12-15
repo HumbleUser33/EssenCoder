@@ -10,7 +10,7 @@ use essencoder_runner::Cancel;
 
 use eframe::egui;
 use essencoder_core::encode::{
-    build_encode_args_with_zones_cfg, build_mux_args, custom_args_problem, parse_custom_args,
+    build_encode_args_with_zones_cfg, custom_args_problem, mkvmerge_mux_args, parse_custom_args,
     Container, SampleRange,
 };
 use essencoder_core::filters::render_vpy;
@@ -91,6 +91,10 @@ pub struct EncodeState {
     pub source: Option<PathBuf>,
     pub info: Option<VideoInfo>,
     pub probe_error: Option<String>,
+    /// mkvmerge's view of the current source (`--identify -J`, taken on
+    /// the probe thread): the mux preview needs its per-input track ids.
+    /// `None` until the scan lands or when mkvmerge is missing/failed.
+    pub mkv_tracks: Option<Vec<essencoder_core::encode::MkvTrack>>,
     pub settings: essencoder_core::encode::EncodeSettings,
     /// Editable output path (`.webm`).
     pub output: String,
@@ -547,13 +551,6 @@ impl EssenCoderApp {
         )
         .join(" ");
         if self.encode.settings.container == Container::Mkv {
-            // Mirror the worker's subtitle handling (mov_text -> SRT).
-            let sub_codecs: Vec<&str> = self
-                .encode
-                .info
-                .as_ref()
-                .map(|info| info.subtitles.iter().map(|t| t.codec.as_str()).collect())
-                .unwrap_or_default();
             // Finished Opus files mount from the cache when they exist
             // (a `stat` each); until then the preview shows the copy, as
             // the mux would with no audio pass run.
@@ -563,18 +560,48 @@ impl EssenCoderApp {
                 self.encode.info.as_ref(),
                 &opus_ready,
             );
-            preview.push_str("\nffmpeg ");
-            preview.push_str(
-                &build_mux_args(
-                    &encoder_out,
-                    source,
-                    final_out,
-                    &self.encode.settings.audio,
-                    &sub_codecs,
-                    &mounts,
-                )
-                .join(" "),
-            );
+            // The worker builds this command after scanning the source with
+            // mkvmerge --identify; the preview uses the same scan the probe
+            // thread ran (same ids), and says so while it is pending.
+            let mux_line = match &self.encode.mkv_tracks {
+                None => "mkvmerge (track scan pending: install mkvmerge and re-open the source)"
+                    .to_string(),
+                Some(tracks) => {
+                    let tids = |kind: &str| {
+                        tracks
+                            .iter()
+                            .filter(|t| t.kind == kind)
+                            .map(|t| t.tid)
+                            .collect::<Vec<_>>()
+                    };
+                    let probe_audio: Vec<_> = self
+                        .encode
+                        .info
+                        .as_ref()
+                        .map(|i| i.audio.clone())
+                        .unwrap_or_default();
+                    // The tags XML is written whenever the temp file
+                    // carries the encoder version (always, in practice).
+                    let tags = dyn_meta_temp_path(&encoder_out, "essencoder-tags.xml");
+                    match mkvmerge_mux_args(
+                        &encoder_out,
+                        source,
+                        final_out,
+                        &self.encode.settings.audio,
+                        &probe_audio,
+                        &tids("audio"),
+                        &tids("subtitles"),
+                        &mounts,
+                        Some(&tags),
+                        true,
+                    ) {
+                        Ok(args) => format!("mkvmerge {}", args.join(" ")),
+                        Err(w) => format!("mux: {w}"),
+                    }
+                }
+            };
+            preview.push('\n');
+            preview.push_str(&mux_line);
         }
         if filters {
             let vpy = vpy_path_for(Path::new(&self.encode.output));

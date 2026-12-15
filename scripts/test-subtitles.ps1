@@ -1,7 +1,8 @@
 # EssenCoder - subtitle mux end-to-end: an MKV job whose source carries
-# mov_text subtitles (the MP4 format Matroska rejects - it failed a 6 h
-# encode's mux in the field) must succeed, with those tracks re-encoded to
-# SRT, while copyable codecs (ass, subrip) pass through untouched.
+# mov_text subtitles (the MP4 format whose ffmpeg mux refused - it cost a
+# 6 h encode its mux in the field) must succeed. mkvmerge reads mov_text
+# natively and writes it as SRT (the 0.5.0 mux migration), while copyable
+# codecs (ass, subrip) pass through untouched.
 #
 # Builds two tiny sources with the bundled ffmpeg (an MP4 with two
 # mov_text tracks, an MKV with ass + srt), encodes them headless, and
@@ -123,8 +124,8 @@ $outA = Join-Path $work 'movtext-out.mkv'
 [IO.File]::WriteAllText((Join-Path $work 'a.json'), (New-SubJob 911 $srcMp4 $outA), $utf8NoBom)
 $runA = Run-Job 'a' (Join-Path $work 'a.json')
 Check ($script:exitCode -eq 0) 'A: job ok (the mux no longer dies on mov_text)' "exit=$script:exitCode"
-Check ($runA -match 're-encoded to SRT') 'A: log announces the SRT conversion' ($runA -split "`n" | Select-String 'mux' | Out-String)
-Check ($runA -match '-c copy -c:s:0 srt -c:s:1 srt') 'A: mux command overrides only the two subtitle tracks' ($runA -split "`n" | Select-String 'muxing' | Out-String)
+Check ($runA -match 'muxing audio/subtitle tracks\.\.\. mkvmerge') 'A: the mux runs through mkvmerge (reads mov_text natively)' ($runA -split "`n" | Select-String 'mux' | Out-String)
+Check ($runA -notmatch '-c copy') 'A: no ffmpeg codec override anywhere (pure copy mux)' ($runA -split "`n" | Select-String 'muxing' | Out-String)
 $subs = Probe-Subs $outA
 Check ($subs.Count -eq 2) 'A: both subtitle tracks are in the MKV' ($subs | Out-String)
 Check (@($subs | Where-Object Codec -eq 'subrip').Count -eq 2) 'A: both became subrip' ($subs | Out-String)

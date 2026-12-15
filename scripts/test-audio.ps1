@@ -127,7 +127,7 @@ $audioC = ', "audio": { "mode": "Select", "tracks": [ { "stream_index": 1, "dela
 [IO.File]::WriteAllText((Join-Path $work 'c.json'), (New-AudioJob 903 $outC 'Mkv' $audioC), $utf8NoBom)
 $runC = Run-Job 'c' (Join-Path $work 'c.json')
 Check ($script:exitCode -eq 0) 'C: job ok' "exit=$script:exitCode"
-Check ($runC -match '-itsoffset 0.250') 'C: mux command carries the delay' ($runC -split "`n" | Select-String 'muxing' | Out-String)
+Check ($runC -match '--sync \d+:250') 'C: mux command carries the delay' ($runC -split "`n" | Select-String 'muxing' | Out-String)
 $st = Probe-Streams $outC
 $audC = @($st | Where-Object Type -eq 'audio')
 Check ($audC.Count -eq 2) 'C: exactly the two chosen tracks' ($st | Out-String)

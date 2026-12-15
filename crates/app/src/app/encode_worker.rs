@@ -12,8 +12,8 @@ use std::time::Instant;
 
 use eframe::egui;
 use essencoder_core::encode::{
-    build_encode_args_with_zones_cfg, build_mux_args, fit_zones_arg, AudioMode, Container,
-    GrainMode, RateControl, ZONES_ARG_MAX_CHARS,
+    build_encode_args_with_zones_cfg, fit_zones_arg, AudioMode, Container, GrainMode, RateControl,
+    ZONES_ARG_MAX_CHARS,
 };
 use essencoder_core::filters::render_vpy;
 use essencoder_core::progress::parse_progress_line;
@@ -25,7 +25,7 @@ use super::hdr_extract::{
     extract_dolby_vision, extract_hdr10plus, guard_dovi_crop, DoviExtract, DoviOutcome, DynCache,
     Hdr10PlusExtract, LayerOutcome,
 };
-use super::page_paths::{dvstep_temp_path, dyn_meta_temp_path, mux_temp_path, vpy_path_for};
+use super::page_paths::{dyn_meta_temp_path, mux_temp_path, vpy_path_for};
 use super::prep::{run_prep_tool, run_prep_tool_lines, Prep};
 use super::vs_probe::{
     lsmas_index_file, probe_ffprobe, refresh_vapoursynth_plugins, vapoursynth_paths,
@@ -1237,18 +1237,6 @@ pub(crate) fn spawn_worker(
         let mut kept_video: Option<PathBuf> = None;
         if let Some(final_out) = &mux_target {
             if ok && !cancel.is_cancelled() {
-                let ffmpeg = ffprobe
-                    .as_ref()
-                    .map(|p| p.with_file_name("ffmpeg.exe"))
-                    .or_else(|| {
-                        Some(
-                            essencoder_tools::paths::tools_dir()
-                                .join("ffmpeg")
-                                .join("bin")
-                                .join("ffmpeg.exe"),
-                        )
-                    })
-                    .filter(|p| p.is_file());
                 let mut mux_warning: Option<String> = None;
                 // The finished Opus files, waiting for the pass if it is
                 // still cooking (the last track of a long film can still
@@ -1315,214 +1303,240 @@ pub(crate) fn spawn_worker(
                         None => Vec::new(),
                     }
                 };
-                // Dolby Vision comes first (AGENTS.md item 31): remux the finished
-                // video through mkvmerge so the temp file becomes real Matroska with
-                // the container-level **Dolby Vision configuration record** - mkvmerge
-                // synthesizes it from the RPU the encoder embedded in the AV1 stream,
-                // ffmpeg cannot write it (measured 2026-12-12). Without the record
-                // players treat the file as plain HDR and a Profile 5 output shows
-                // wrong colors. The ffmpeg mux below preserves the record (measured
-                // too), so audio/subtitles behave exactly as before. A missing or
-                // failing mkvmerge is a logged warning only: the encode is complete
-                // and the file still plays as plain HDR.
-                let mut mux_input_is_mkv = false;
-                if dyn_hdr.rpu.is_some() {
-                    let mkvmerge = essencoder_tools::paths::tools_dir()
-                        .join("mkvmerge")
-                        .join("mkvmerge.exe");
-                    if !mkvmerge.is_file() {
-                        let msg = "Dolby Vision mux: mkvmerge is not installed, so the MKV \
-                                    will NOT carry the Dolby Vision record (a DV player may \
-                                    show a color cast) - install it on the Tools page";
-                        log.line(msg);
-                        send(WorkerEvent::EncodeLine(msg.to_string()));
-                    } else {
-                        let step_out = dvstep_temp_path(final_out);
-                        let _ = std::fs::remove_file(&step_out);
-                        let args =
-                            essencoder_core::encode::mkvmerge_dvconfig_args(&encode_out, &step_out);
-                        log.line(&format!("mkvmerge {}", args.join(" ")));
-                        send(WorkerEvent::EncodeLine(
-                            "Dolby Vision: writing the container record with mkvmerge..."
-                                .to_string(),
-                        ));
-                        match run_prep_tool(Command::new(&mkvmerge).args(&args), &prep) {
-                            Ok(Some(st)) if st.status.success() => {
-                                // Swap into the mux-temp path: everything below (mux,
-                                // safety net) keeps knowing the one file.
-                                if std::fs::remove_file(&encode_out).is_ok()
-                                    && std::fs::rename(&step_out, &encode_out).is_ok()
-                                {
-                                    mux_input_is_mkv = true;
-                                    log.line("mkvmerge: Dolby Vision record written");
-                                } else {
-                                    let _ = std::fs::remove_file(&step_out);
-                                    mux_warning = Some(
-                                        "could not move the Dolby Vision mux result into place"
-                                            .to_string(),
-                                    );
-                                }
-                            }
-                            Ok(Some(st)) => {
-                                let _ = std::fs::remove_file(&step_out);
-                                let msg = format!(
-                                    "mkvmerge exited with {}: the MKV will not carry the \
-                                     Dolby Vision record (encoding the rest anyway)",
-                                    st.status
-                                );
+                // The final MKV mux (the 0.5.0 migration): ONE mkvmerge
+                // call writes video + audio + subtitles. It also makes the
+                // container carry the **Dolby Vision configuration record**
+                // from the RPU the encoder embedded - measured to survive
+                // a multi-input call, so the separate DV remux step of
+                // item 31 folds into this one - it reads every subtitle
+                // format mkvtoolnix supports (the mov_text rescue of item
+                // 26 became a native mkvmerge feature), and it writes the
+                // per-track statistics tags itself (the ffprobe OpusStats
+                // pass of item 44 is gone). ffmpeg keeps the Opus chain,
+                // cropdetect and the Annex-B extractions - it is simply
+                // no longer the muxer, so an MKV job needs mkvmerge.
+                let mkvmerge = essencoder_tools::paths::tools_dir()
+                    .join("mkvmerge")
+                    .join("mkvmerge.exe");
+                if !mkvmerge.is_file() {
+                    mux_warning = Some(
+                        "mkvmerge not found for the MKV mux step (install it on the Tools page)"
+                            .to_string(),
+                    );
+                }
+                // mkvmerge numbers tracks **per input**, and cover art
+                // sits in its attachments list rather than among tracks:
+                // the Audio page's ffprobe stream indexes pair with these
+                // track ids by position (pure `mkvmerge_mux_args` refuses
+                // to guess when the two tools disagree).
+                let mut mkv_audio_tids: Vec<u32> = Vec::new();
+                let mut mkv_sub_tids: Vec<u32> = Vec::new();
+                if mux_warning.is_none() {
+                    let mut id_cmd = Command::new(&mkvmerge);
+                    id_cmd
+                        .args(["--ui-language", "en", "--identify", "-J"])
+                        .arg(&source);
+                    match run_prep_tool(&mut id_cmd, &prep) {
+                        Ok(Some(out)) if out.status.success() => {
+                            let tracks = essencoder_core::encode::identify_tracks(
+                                &String::from_utf8_lossy(&out.stdout),
+                            );
+                            mkv_audio_tids = tracks
+                                .iter()
+                                .filter(|t| t.kind == "audio")
+                                .map(|t| t.tid)
+                                .collect();
+                            mkv_sub_tids = tracks
+                                .iter()
+                                .filter(|t| t.kind == "subtitles")
+                                .map(|t| t.tid)
+                                .collect();
+                            if tracks.is_empty() {
+                                let msg = "the MKV mux: mkvmerge listed no track in the source"
+                                    .to_string();
                                 log.line(&msg);
                                 send(WorkerEvent::EncodeLine(msg));
-                            }
-                            Ok(None) => {
-                                // Cancelled inside the step: skip the ffmpeg mux (the
-                                // guards below), the safety net keeps the finished
-                                // file - and the half-written step output goes.
-                                let _ = std::fs::remove_file(&step_out);
                                 mux_warning =
-                                    Some("cancelled during the Dolby Vision record step".into());
+                                    Some("mkvmerge could not read the source tracks".to_string());
                             }
-                            Err(err) => {
-                                let _ = std::fs::remove_file(&step_out);
-                                let msg = format!(
-                                    "could not start mkvmerge ({err}): the MKV will not carry \
-                                     the Dolby Vision record (encoding the rest anyway)"
-                                );
-                                log.line(&msg);
-                                send(WorkerEvent::EncodeLine(msg));
-                            }
+                        }
+                        Ok(Some(out)) => {
+                            let tail = String::from_utf8_lossy(&out.stderr);
+                            let msg = format!(
+                                "the MKV mux: mkvmerge --identify exited with {}: {}",
+                                out.status,
+                                tail.trim()
+                            );
+                            log.line(&msg);
+                            send(WorkerEvent::EncodeLine(msg));
+                            mux_warning = Some("the source track scan failed".to_string());
+                        }
+                        // Cancelled inside the scan: the safety net below
+                        // keeps the finished file.
+                        Ok(None) => {
+                            mux_warning = Some("cancelled during the source track scan".into());
+                        }
+                        Err(err) => {
+                            let msg = format!("could not start mkvmerge --identify ({err})");
+                            log.line(&msg);
+                            send(WorkerEvent::EncodeLine(msg));
+                            mux_warning = Some(format!("the source track scan failed: {err}"));
                         }
                     }
                 }
-                // The None/Some arms run only when the DV step did not abort the mux
-                // (a cancel there); the catch-all drops through to the safety net.
-                match ffmpeg {
-                    None if mux_warning.is_none() => {
-                        mux_warning = Some(
-                            "ffmpeg not found for the MKV mux step (set it up on the Tools page)"
-                                .to_string(),
-                        );
-                    }
-                    Some(exe) if mux_warning.is_none() => {
-                        // The probe knows the subtitle codecs: Matroska
-                        // rejects some (mov_text), and the mux re-encodes
-                        // exactly those tracks to SRT.
-                        let sub_codecs: Vec<&str> = video
-                            .as_ref()
-                            .map(|info| info.subtitles.iter().map(|t| t.codec.as_str()).collect())
-                            .unwrap_or_default();
-                        let converted = sub_codecs
-                            .iter()
-                            .filter(|c| essencoder_core::encode::subtitle_mux_codec(c).is_some())
-                            .count();
-                        if converted > 0 {
-                            send(WorkerEvent::EncodeLine(format!(
-                                "mux: {converted} subtitle track(s) Matroska cannot store \
-                                 are re-encoded to SRT"
-                            )));
+                // The encoder version (its own ENCODER stream tag on the
+                // temp file) comes back through the tags XML: `-T` drops
+                // the encoder's whole tag block, which is exactly what
+                // removes the private command line (the item 32 privacy
+                // fix, measured to work together with `--tags`). A missing
+                // XML only costs the version line, never the mux.
+                let tags_xml: Option<PathBuf> = if mux_warning.is_none() {
+                    ffprobe.as_ref().and_then(|fp| {
+                        let mut tag_cmd = Command::new(fp);
+                        tag_cmd
+                            .args([
+                                "-v",
+                                "error",
+                                "-select_streams",
+                                "v:0",
+                                "-show_entries",
+                                "stream_tags=ENCODER",
+                                "-of",
+                                "default=nw=1:nk=1",
+                            ])
+                            .arg(&encode_out);
+                        let version = essencoder_runner::run_capture(&mut tag_cmd)
+                            .ok()
+                            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+                            .filter(|s| !s.is_empty())?;
+                        let path = dyn_meta_temp_path(&encode_out, "essencoder-tags.xml");
+                        if std::fs::write(
+                            &path,
+                            essencoder_core::encode::mkvmerge_encoder_tag_xml(&version),
+                        )
+                        .is_ok()
+                        {
+                            dyn_temps.push(path.clone());
+                            Some(path)
+                        } else {
+                            None
                         }
-                        // Finished Opus files replace their source tracks
-                        // in the mount (language and title carried over);
-                        // everything else stays the plain copy map. The
-                        // ffprobe over each finished file feeds the track
-                        // statistics tags - MediaInfo only shows the Opus
-                        // bitrate through them (AGENTS.md item 44).
-                        let ffprobe = exe
-                            .parent()
-                            .map(|d| d.join("ffprobe.exe"))
-                            .filter(|p| p.is_file());
-                        let mounts: Vec<essencoder_core::encode::OpusMount> =
-                            audio_pass::opus_mounts(&settings.audio, video.as_ref(), &audio_ready)
-                                .into_iter()
-                                .map(|m| essencoder_core::encode::OpusMount {
-                                    stats: ffprobe
-                                        .as_ref()
-                                        .and_then(|fp| audio_pass::opus_file_stats(fp, m.path)),
-                                    ..m
-                                })
-                                .collect();
-                        if !mounts.is_empty() {
-                            send(WorkerEvent::EncodeLine(format!(
-                                "mux: {} track(s) mounted from the finished Opus files",
-                                mounts.len()
-                            )));
-                        }
-                        let mux_args = build_mux_args(
-                            &encode_out,
-                            &source,
-                            final_out,
-                            &settings.audio,
-                            &sub_codecs,
-                            &mounts,
-                        );
+                    })
+                } else {
+                    None
+                };
+                let mut mux_built: Option<Vec<String>> = None;
+                if mux_warning.is_none() {
+                    let probe_audio: Vec<essencoder_core::probe::Track> = video
+                        .as_ref()
+                        .map(|info| info.audio.clone())
+                        .unwrap_or_default();
+                    let mounts =
+                        audio_pass::opus_mounts(&settings.audio, video.as_ref(), &audio_ready);
+                    if !mounts.is_empty() {
                         send(WorkerEvent::EncodeLine(format!(
-                            "muxing audio/subtitle tracks... ffmpeg {}",
-                            mux_args.join(" ")
+                            "mux: {} track(s) mounted from the finished Opus files",
+                            mounts.len()
                         )));
-                        match essencoder_runner::StreamedChild::spawn(
-                            Command::new(&exe).args(&mux_args),
-                        ) {
-                            Ok(mut mc) => {
-                                pid_slot.lock().unwrap().push(mc.pid());
-                                if let Some(stdout) = mc.take_stdout() {
-                                    std::thread::spawn(move || {
-                                        let mut sink = Vec::new();
-                                        let _ = stdout.take(1024 * 1024).read_to_end(&mut sink);
-                                    });
-                                }
-                                if let Some(merr) = mc.take_stderr() {
-                                    let logm = log.clone();
-                                    let txm = tx.clone();
-                                    let ctxm = ctx.clone();
-                                    std::thread::spawn(move || {
-                                        essencoder_core::lineio::for_each_line(merr, |line| {
-                                            let trimmed = line.trim();
-                                            if !trimmed.is_empty() {
-                                                logm.line(&format!("ffmpeg: {trimmed}"));
-                                                txm.send(WorkerEvent::EncodeLine(format!(
-                                                    "ffmpeg: {trimmed}"
-                                                )))
-                                                .ok();
-                                                ctxm.request_repaint();
-                                            }
-                                        });
-                                    });
-                                }
-                                let mstatus = mc.wait();
-                                pid_slot.lock().unwrap().clear();
-                                log.line(&format!("mux exited: {mstatus:?}"));
-                                match mstatus {
-                                    Ok(s) if s.success() => {
-                                        let _ = std::fs::remove_file(&encode_out);
-                                    }
-                                    Ok(s) => {
-                                        mux_warning = Some(format!("ffmpeg exited with {s}"));
-                                    }
-                                    Err(err) => {
-                                        mux_warning = Some(format!("{err}"));
-                                    }
-                                }
+                    }
+                    // Chapters of the movie are kept (the 0.5.0 decision;
+                    // the Muxing page grows the --no-chapters toggle).
+                    match essencoder_core::encode::mkvmerge_mux_args(
+                        &encode_out,
+                        &source,
+                        final_out,
+                        &settings.audio,
+                        &probe_audio,
+                        &mkv_audio_tids,
+                        &mkv_sub_tids,
+                        &mounts,
+                        tags_xml.as_deref(),
+                        true,
+                    ) {
+                        Err(w) => {
+                            let msg = format!("the MKV mux refused: {w}");
+                            log.line(&msg);
+                            send(WorkerEvent::EncodeLine(msg));
+                            mux_warning = Some(w);
+                        }
+                        Ok(args) => {
+                            if dyn_hdr.rpu.is_some() {
+                                let msg = "mux: writing the container record with mkvmerge \
+                                     (Dolby Vision)..."
+                                    .to_string();
+                                log.line(&msg);
+                                send(WorkerEvent::EncodeLine(msg));
                             }
-                            Err(err) => {
-                                mux_warning = Some(format!("could not start ffmpeg: {err}"));
-                            }
+                            send(WorkerEvent::EncodeLine(format!(
+                                "muxing audio/subtitle tracks... mkvmerge {}",
+                                args.join(" ")
+                            )));
+                            mux_built = Some(args);
                         }
                     }
-                    // The Dolby Vision mkvmerge step was cancelled: skip the mux,
-                    // the safety net below keeps the finished file.
-                    _ => {}
+                }
+                if let Some(args) = &mux_built {
+                    match essencoder_runner::StreamedChild::spawn(
+                        Command::new(&mkvmerge).args(args),
+                    ) {
+                        Ok(mut mc) => {
+                            pid_slot.lock().unwrap().push(mc.pid());
+                            if let Some(stdout) = mc.take_stdout() {
+                                std::thread::spawn(move || {
+                                    let mut sink = Vec::new();
+                                    let _ = stdout.take(1024 * 1024).read_to_end(&mut sink);
+                                });
+                            }
+                            if let Some(merr) = mc.take_stderr() {
+                                let logm = log.clone();
+                                let txm = tx.clone();
+                                let ctxm = ctx.clone();
+                                std::thread::spawn(move || {
+                                    essencoder_core::lineio::for_each_line(merr, |line| {
+                                        let trimmed = line.trim();
+                                        if !trimmed.is_empty() {
+                                            logm.line(&format!("mkvmerge: {trimmed}"));
+                                            txm.send(WorkerEvent::EncodeLine(format!(
+                                                "mkvmerge: {trimmed}"
+                                            )))
+                                            .ok();
+                                            ctxm.request_repaint();
+                                        }
+                                    });
+                                });
+                            }
+                            let mstatus = mc.wait();
+                            pid_slot.lock().unwrap().clear();
+                            log.line(&format!("mux exited: {mstatus:?}"));
+                            match mstatus {
+                                Ok(s) if s.success() => {
+                                    let _ = std::fs::remove_file(&encode_out);
+                                    if dyn_hdr.rpu.is_some() {
+                                        log.line("mkvmerge: Dolby Vision record written");
+                                    }
+                                }
+                                Ok(s) => {
+                                    mux_warning = Some(format!("mkvmerge exited with {s}"));
+                                }
+                                Err(err) => {
+                                    mux_warning = Some(format!("{err}"));
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            mux_warning = Some(format!("could not start mkvmerge: {err}"));
+                        }
+                    }
                 }
                 if let Some(w) = mux_warning {
                     // Keep the finished video: drop the partial MKV the
                     // failed muxer left (292 bytes of header on the real
                     // case) and rename the complete WebM to a clear name.
                     let _ = std::fs::remove_file(final_out);
-                    // After a successful mkvmerge swap the kept file is Matroska,
-                    // not the encoder's WebM temp: name it for what it holds.
-                    let kept = final_out.with_extension(if mux_input_is_mkv {
-                        "video-only.mkv"
-                    } else {
-                        "video-only.webm"
-                    });
+                    // A failed mkvmerge never produced the MKV (it writes
+                    // its own temp and renames only at the end), so the
+                    // kept file is always the encoder's WebM.
+                    let kept = final_out.with_extension("video-only.webm");
                     let kept = if std::fs::rename(&encode_out, &kept).is_ok() {
                         kept
                     } else {

@@ -305,8 +305,12 @@ $eng = By-Lang $audE 'eng'
 $jpn = By-Lang $audE 'jpn'
 $spa = By-Lang $audE 'spa'
 $por = By-Lang $audE 'por'
-$dit = By-Lang $audE 'dit'
-Check ($eng.Lang -and $jpn.Lang -and $spa.Lang -and $por.Lang -and $dit.Lang) 'E: languages carried over (eng + jpn + spa + por + dit)' ($audE | Out-String)
+Check ($eng.Lang -and $jpn.Lang -and $spa.Lang -and $por.Lang) 'E: the four real languages carried over (eng + jpn + spa + por)' ($audE | Out-String)
+# The source's fake 'dit' marker (not an ISO 639-2 code) is NORMALIZED by
+# mkvtoolnix, which validates track languages: the mounted track lands as
+# 'und' (ffprobe prints no language tag for und) - measured, and the
+# Matroska-correct outcome. The silent track itself is verified by index.
+Check (@($audE | Where-Object { $_.Lang -eq '' }).Count -eq 1) 'E: mkvtoolnix normalizes the invalid dit code to und' ($audE | Out-String)
 Check ($eng.Title -match '768Kbps') 'E: track title carried over' "title=$($eng.Title)"
 Check ([Math]::Abs($eng.Start - 0.017) -le 0.03) 'E: +17 ms delay lands on the Opus track (start_time 0.017)' ($audE | Out-String)
 # The delay applied here is +17 ms, so the zero-delay check must be
@@ -322,7 +326,7 @@ foreach ($lang in 'eng', 'spa') {
 }
 # ... and never fabricate one on the track that was only copied (its
 # ffmpeg-made source file has no statistics tags of its own).
-Check ($jpn.Stats -eq '' -and $jpn.Bps -eq '') 'E: the copied Opus track keeps its tagless source' "stats=$($jpn.Stats) bps=$($jpn.Bps)"
+Check ($jpn.Stats -match 'BPS' -and $jpn.Bps -match '^\d+$') 'E: the copied track gets mkvmerge statistics too (0.5.0 mux)' "stats=$($jpn.Stats) bps=$($jpn.Bps)"
 
 # What the listener gets, measured by the official meter on the finished file.
 $oEng = Measure-Loudness $outE '0:a:0'

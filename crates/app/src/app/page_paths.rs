@@ -34,7 +34,7 @@ pub(crate) fn test_output_for(output: &str) -> String {
 }
 
 /// Where the encoder writes for the MKV pipeline: a temporary WebM that
-/// ffmpeg copy-muxes (with the source's audio/subtitles) into the final
+/// mkvmerge copy-muxes (with the source's audio/subtitles) into the final
 /// `.mkv`, then deletes.
 pub(crate) fn mux_temp_path(final_out: &Path) -> PathBuf {
     let stem = final_out
@@ -42,18 +42,6 @@ pub(crate) fn mux_temp_path(final_out: &Path) -> PathBuf {
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "output".to_string());
     final_out.with_file_name(format!("{stem}.mux-temp.webm"))
-}
-
-/// For a Dolby Vision output: mkvmerge's intermediate file. The encoder's
-/// temp video is remuxed here first so it becomes real Matroska carrying
-/// the container-level **Dolby Vision configuration record** ffmpeg cannot
-/// write, then swapped into the mux-temp path (AGENTS.md item 31).
-pub(crate) fn dvstep_temp_path(final_out: &Path) -> PathBuf {
-    let stem = final_out
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "output".to_string());
-    final_out.with_file_name(format!("{stem}.dvstep-temp.mkv"))
 }
 
 /// The generated `.vpy` goes next to the output file for debugging.

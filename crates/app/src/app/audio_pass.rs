@@ -217,29 +217,6 @@ fn failure_context(ffmpeg: &Path, prep: &Prep, cache_dir: &Path) -> String {
     format!("{version}, {volume}")
 }
 
-/// ffprobe once over a finished cache file (duration, packets, size):
-/// what lets the mux write the per-track statistics tags MediaInfo reads
-/// for the bitrate and stream size. None on any trouble - the mux then
-/// just omits the tags, exactly like the Encode-page preview.
-pub(crate) fn opus_file_stats(ffprobe: &Path, file: &Path) -> Option<encode::OpusStats> {
-    let out = essencoder_runner::run_capture(Command::new(ffprobe).args([
-        "-v",
-        "error",
-        "-count_packets",
-        "-select_streams",
-        "a:0",
-        "-show_entries",
-        "stream=nb_read_packets",
-        "-show_entries",
-        "format=duration,size",
-        "-print_format",
-        "json",
-        file.to_string_lossy().as_ref(),
-    ]))
-    .ok()?;
-    encode::parse_opus_stats(&String::from_utf8_lossy(&out.stdout))
-}
-
 /// Deletes staged files (`opus-<hash>.opus.tmp-<pid>[.flac]`) left by a
 /// killed run: a dead process cannot clean up, its pid says it is gone.
 fn sweep_stale(cache_dir: &Path) {
@@ -709,9 +686,8 @@ fn run_track_direct(
 /// Builds the mux replacements: the finished Opus files of the chosen
 /// tracks, each carrying the source track's language and title (an
 /// `.opus` file has none of its own). `available` may be a subset -
-/// tracks without a file simply keep the copy path. The stats stay None
-/// here: the worker measures them with one ffprobe per file at mux time
-/// (the Encode-page preview shows the command without those tags).
+/// tracks without a file simply keep the copy path. mkvmerge computes
+/// the track statistics tags itself, so nothing is measured here.
 pub(crate) fn opus_mounts<'a>(
     settings: &AudioSettings,
     info: Option<&'a VideoInfo>,
@@ -728,7 +704,6 @@ pub(crate) fn opus_mounts<'a>(
             path: &fin.path,
             language: src.and_then(|s| s.language.as_deref()),
             title: src.and_then(|s| s.title.as_deref()),
-            stats: None,
         });
     }
     out

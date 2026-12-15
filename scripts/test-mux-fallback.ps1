@@ -5,11 +5,11 @@
 # "<name>.video-only.webm" name, and report done-WITH-warning.
 #
 # The mux is failed on purpose: the Audio page selection references stream
-# index 999, which does not exist in the source, so ffmpeg dies on
-# "Stream map '1:999' matches no streams" AFTER the video finished encoding
-# - deterministic, no codec tricks, and it lands in the exact same failure
-# branch as the mov_text case. A second job muxes normally and must show no
-# warning at all (the net never fires on success).
+# index 999, which does not exist in the source, so the pure mux builder
+# refuses ("chosen audio track 999 is not in the source") BEFORE mkvmerge
+# ever starts - deterministic, no codec tricks, and it lands in the exact
+# same failure branch as any other mux failure. A second job muxes normally
+# and must show no warning at all (the net never fires on success).
 #
 # Usage: powershell -ExecutionPolicy Bypass -File scripts\test-mux-fallback.ps1
 #            -Keep   keep Test-samples\bench\mux-fallback for inspection
@@ -85,7 +85,7 @@ Check ($script:exitCode -eq 0) 'A: job exit 0 (a mux failure is NOT an encode fa
 Check ($runA -match 'FINAL ok=true') 'A: report says ok=true' ($runA -split "`n" | Select-String 'FINAL' | Out-String)
 Check ($runA -match 'FINAL warning: the MKV mux failed') 'A: report carries the mux warning' ($runA -split "`n" | Select-String 'warning' | Out-String)
 Check ($runA -match 'mux failed: the video is NOT lost') 'A: the keep message is on the job log' ($runA -split "`n" | Select-String 'kept' | Out-String)
-Check ($runA -match '-map 1:999') 'A: the mux command did map the missing stream (the trigger)' ($runA -split "`n" | Select-String 'muxing' | Out-String)
+Check ($runA -match 'chosen audio track 999 is not in the source') 'A: the mux builder refused the missing stream (the trigger)' ($runA -split "`n" | Select-String 'mux' | Out-String)
 $kept = Join-Path $work 'blocked-out.video-only.webm'
 Check (Test-Path $kept) 'A: the finished video was kept as blocked-out.video-only.webm' ''
 if (Test-Path $kept) {

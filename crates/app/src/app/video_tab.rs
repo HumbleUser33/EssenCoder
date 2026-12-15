@@ -128,6 +128,7 @@ impl EssenCoderApp {
         self.encode.crop.pan_y = 0.5;
         self.encode.source = Some(path.clone());
         self.encode.info = None;
+        self.encode.mkv_tracks = None;
         self.encode.probe_error = None;
         self.encode.done_msg = None;
         self.encode.output = default_output(&path, self.encode.settings.container);
@@ -152,6 +153,28 @@ impl EssenCoderApp {
         let path = path.to_path_buf();
         self.push_log("probing source...");
         std::thread::spawn(move || {
+            // mkvmerge numbers tracks per input and its ids are what the
+            // mux command must name: scan the source once here (same
+            // thread, quick) so the Encode-page preview mirrors the real
+            // mkvmerge call.
+            let mkvmerge = essencoder_tools::paths::tools_dir()
+                .join("mkvmerge")
+                .join("mkvmerge.exe");
+            if mkvmerge.is_file() {
+                if let Ok(out) = essencoder_runner::run_capture(
+                    std::process::Command::new(&mkvmerge)
+                        .args(["--ui-language", "en", "--identify", "-J"])
+                        .arg(&path),
+                ) {
+                    let tracks = essencoder_core::encode::identify_tracks(
+                        &String::from_utf8_lossy(&out.stdout),
+                    );
+                    if !tracks.is_empty() {
+                        tx.send(WorkerEvent::MkvIdentify(tracks)).ok();
+                        ctx.request_repaint();
+                    }
+                }
+            }
             let result = probe_ffprobe(&ffprobe, &path);
             let event = match result {
                 Ok(info) => WorkerEvent::Probe(Ok(Box::new(info))),

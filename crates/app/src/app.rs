@@ -76,6 +76,10 @@ pub enum WorkerEvent {
     /// Frame-count fallback for the progress bar (piped input).
     EncodeTotalHint(u64),
     EncodeDone(Box<EncodeDoneReport>),
+    /// mkvmerge's track list of the opened source (`--identify -J`, on the
+    /// probe thread): the mux preview (and later the Muxing page) needs the
+    /// track ids mkvmerge assigns per input.
+    MkvIdentify(Vec<essencoder_core::encode::MkvTrack>),
     /// One tool answered its version probe (background `tools/` scan):
     /// index into the placeholder rows, so the table fills in as they arrive.
     ToolProbeResult(usize, ToolStatus),
@@ -586,6 +590,7 @@ impl EssenCoderApp {
                     self.push_log("scanned tools/ folder");
                 }
                 WorkerEvent::Probe(result) => self.handle_probe(result),
+                WorkerEvent::MkvIdentify(tracks) => self.encode.mkv_tracks = Some(tracks),
                 WorkerEvent::CropDetect(result) => self.handle_crop_detect(result),
                 WorkerEvent::CropPreview(result) => self.handle_crop_preview(result),
                 WorkerEvent::AutofitProgress { done, total, label } => {
