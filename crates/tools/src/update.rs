@@ -239,7 +239,14 @@ pub fn plan_updates(
                 current_version: status.and_then(|s| s.version.clone()),
                 current_tag: installed.map(|i| i.tag),
                 latest_tag: release.tag_name.clone(),
-                asset_name: asset.name.clone(),
+                // A remote string used as a file name and as the sha256 lookup
+                // key: only its plain file name is kept.
+                asset_name: crate::install::safe_asset_name(&asset.name).with_context(|| {
+                    format!(
+                        "{id}: release asset {:?} is not a plain file name",
+                        asset.name
+                    )
+                })?,
                 url: asset.browser_download_url.clone(),
                 size: asset.size,
                 install_dir: info.install_dir.clone(),
