@@ -27,6 +27,14 @@ pub struct AppSettings {
     /// once and persists the flag, so a later deliberate 2/3 choice is
     /// honoured (and a manual 1/2 stored before it is never touched).
     pub sample_step_one_applied: bool,
+    /// One-time flip (v0.4.0): the shipped defaults became `--speed slower`
+    /// and CRF 28. An older `settings.json` stores the `Slow` and the `0.0`
+    /// that were simply the values back then - the derived default really was
+    /// CRF 0.0, i.e. a `--crf 0` nobody chose - which would outlive the
+    /// change. The first load after the upgrade applies the new pair once and
+    /// persists the flag, so a later deliberate `Slow` or CRF is honoured; a
+    /// stored CRF above 0 was typed by someone and is never touched.
+    pub slower_crf28_applied: bool,
     /// Last used settings (kept between runs).
     pub encode: crate::encode::EncodeSettings,
 }
@@ -69,6 +77,20 @@ impl AppSettings {
             // a stored 3 is the old default, not a choice.
             if s.encode.boost.sample_step == 3 {
                 s.encode.boost.sample_step = 1;
+            }
+            let _ = s.save(path);
+        }
+        if !s.slower_crf28_applied {
+            s.slower_crf28_applied = true;
+            // "Slow" in an old file is the value the app shipped with, not a
+            // decision (the AV1 page offers all five and remembers the last).
+            if s.encode.speed == crate::encode::Speed::Slow {
+                s.encode.speed = crate::encode::Speed::Slower;
+            }
+            // A CRF of 0 cannot come from the page (its slider starts at 14):
+            // it is the derived default an older build stored and never showed.
+            if s.encode.crf == 0.0 {
+                s.encode.crf = crate::encode::default_crf();
             }
             let _ = s.save(path);
         }
@@ -211,6 +233,38 @@ mod tests {
         std::fs::write(&path, r#"{ "encode": { "boost": { "sample_step": 2 } } }"#).unwrap();
         let two = AppSettings::load_or_default(&path);
         assert_eq!(two.encode.boost.sample_step, 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn migration_applies_the_slower_crf28_defaults_once() {
+        let dir = std::env::temp_dir().join("essencoder-test-settings6");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        // A settings.json from a release whose derived defaults were `Slow`
+        // and CRF 0.0 (measured: a real install stored "crf": 0.0).
+        std::fs::write(&path, r#"{ "encode": { "speed": "Slow", "crf": 0.0 } }"#).unwrap();
+        let s = AppSettings::load_or_default(&path);
+        assert_eq!(s.encode.speed, crate::encode::Speed::Slower);
+        assert_eq!(s.encode.crf, crate::encode::default_crf());
+        // Persisted: choices made after the upgrade are never touched again.
+        let mut again = AppSettings::load_or_default(&path);
+        assert!(again.slower_crf28_applied);
+        again.encode.speed = crate::encode::Speed::Slow;
+        again.encode.crf = 30.0;
+        again.save(&path).unwrap();
+        let kept = AppSettings::load_or_default(&path);
+        assert_eq!(
+            kept.encode.speed,
+            crate::encode::Speed::Slow,
+            "a post-upgrade Slow choice must survive"
+        );
+        assert_eq!(kept.encode.crf, 30.0);
+        // A CRF a person typed before the upgrade is not the old default.
+        std::fs::write(&path, r#"{ "encode": { "crf": 32.0 } }"#).unwrap();
+        let typed = AppSettings::load_or_default(&path);
+        assert_eq!(typed.encode.crf, 32.0, "a stored CRF above 0 is a choice");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

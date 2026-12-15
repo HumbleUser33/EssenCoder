@@ -11,9 +11,12 @@ use crate::filters::FilterSettings;
 /// `--speed` (overrides the numeric preset).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Speed {
-    Slower,
-    /// Encoder default.
+    /// The app's default: the trade-off the shipped settings were tuned with
+    /// (`AppSettings` migrates a stored `Slow`, which was only the old
+    /// default, once on the first load after the update).
     #[default]
+    Slower,
+    /// The encoder's own default when no `--speed` is given.
     Slow,
     Medium,
     Fast,
@@ -684,7 +687,7 @@ pub struct GainPlan {
 
 /// Everything the settings pages expose (AV1, Grain, Auto-Boost, filters,
 /// Audio).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EncodeSettings {
     pub speed: Speed,
@@ -717,6 +720,39 @@ pub struct EncodeSettings {
     /// encodes at 45), so a custom flag overrides whatever the app set.
     /// Quoted parts stay in one piece: `--film-grain "3 - 5"`.
     pub custom_args: String,
+}
+
+/// The shipped defaults, written out field by field on purpose: a derived
+/// `Default` gave `crf: 0.0` (a real `--crf 0` on a fresh install, and a
+/// stored `"crf": 0.0` in `data/settings.json` - measured 2026-12-15), and a
+/// future field must not be able to arrive at zero silently.
+impl Default for EncodeSettings {
+    fn default() -> Self {
+        Self {
+            // The app's own choice, not the encoder's: "slower" is what the
+            // shipped quality/size trade-off was tuned with here (the encoder
+            // would run "slow" if `--speed` were absent).
+            speed: Speed::Slower,
+            tune: Tune::default(),
+            container: Container::default(),
+            rate_control: RateControl::default(),
+            crf: default_crf(),
+            target_bitrate: 0,
+            max_bitrate: None,
+            two_pass: false,
+            zones: Vec::new(),
+            grain: GrainSettings::default(),
+            filters: FilterSettings::default(),
+            boost: crate::boost::AutoBoostSettings::default(),
+            audio: AudioSettings::default(),
+            custom_args: String::new(),
+        }
+    }
+}
+
+/// The CRF a fresh install starts at (see `EncodeSettings::default`).
+pub fn default_crf() -> f64 {
+    28.0
 }
 
 /// `--skip` / `--frames` for a short test encode of part of the source.
@@ -2240,6 +2276,30 @@ mod tests {
             boost: Default::default(),
             audio: Default::default(),
         }
+    }
+
+    #[test]
+    fn shipped_defaults_are_slower_and_crf_28() {
+        // A fresh install (no data/settings.json) starts here - and the old
+        // derived default was crf 0.0, i.e. a real `--crf 0`.
+        let d = EncodeSettings::default();
+        assert_eq!(d.speed, Speed::Slower);
+        assert_eq!(d.crf, 28.0);
+        assert_eq!(d.container, Container::Mkv);
+        assert_eq!(d.rate_control, RateControl::Crf);
+        let joined = build_encode_args(
+            &d,
+            std::path::Path::new("in.mkv"),
+            std::path::Path::new("out.mkv"),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .join(" ");
+        assert!(joined.contains("--speed slower"), "{joined}");
+        assert!(joined.contains("--crf 28"), "{joined}");
     }
 
     #[test]

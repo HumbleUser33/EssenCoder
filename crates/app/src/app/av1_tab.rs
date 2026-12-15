@@ -67,7 +67,11 @@ impl EssenCoderApp {
                     .num_columns(2)
                     .spacing([16.0, 6.0])
                     .show(ui, |ui| {
-                        ui.label("Speed");
+                        ui.label("Speed").on_hover_text(
+                            "--speed (it overrides the numeric preset). \"slower\" is\n\
+                                 this app's default - the trade-off its settings were tuned\n\
+                                 with; the encoder's own default would be \"slow\".",
+                        );
                         egui::ComboBox::from_id_salt("speed_combo")
                             .selected_text(self.encode.settings.speed.as_str())
                             .show_ui(ui, |ui| {
