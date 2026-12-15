@@ -32,7 +32,9 @@ use essencoder_core::boost::{
 };
 use essencoder_core::boostcache::{self, Analysis};
 use essencoder_core::caches::CacheKind;
-use essencoder_core::encode::{build_encode_args, ColorMeta, EncodeSettings, HdrMeta, Zone};
+use essencoder_core::encode::{
+    build_encode_args, use_fast_pass_preset, ColorMeta, EncodeSettings, HdrMeta, Zone,
+};
 use essencoder_core::filters::render_boost_vpy;
 use essencoder_core::ivf::concat_ivf_segments;
 use essencoder_core::progress::{parse_progress_line, EncodeProgress, ProgressStage};
@@ -156,7 +158,10 @@ fn vspipe_command(exe: &Path, vs_root: &Path) -> Command {
 fn run_fast_pass(ctx: &BoostContext, fastpass: &Path) -> Result<(), String> {
     let boost = ctx.settings.boost;
     let mut fast_settings = ctx.settings.clone();
-    fast_settings.speed = boost.fast_speed_clamped();
+    // The encoder rate control of this pass is set from `boost.fast_preset`
+    // when the args are built (upstream's `--preset 10` replaces our
+    // `--speed` word, see `use_fast_pass_preset`) - the job's own speed is
+    // irrelevant here and never reaches the encoder.
     fast_settings.zones.clear();
     fast_settings.two_pass = false;
     // Synthetic grain would only confuse the metric: the analysis pass
@@ -370,15 +375,18 @@ fn run_fast_pass_single(
             .crop
             .encoder_arg(ctx.dims.0, ctx.dims.1)
     };
-    let args = build_encode_args(
-        fast_settings,
-        &input,
-        fastpass,
-        None,
-        ctx.color.filter(|c| !c.is_empty()),
-        ctx.hdr.filter(|h| !h.is_empty()),
-        None, // the analysis pass needs no HDR metadata
-        crop.as_deref(),
+    let args = use_fast_pass_preset(
+        &build_encode_args(
+            fast_settings,
+            &input,
+            fastpass,
+            None,
+            ctx.color.filter(|c| !c.is_empty()),
+            ctx.hdr.filter(|h| !h.is_empty()),
+            None, // the analysis pass needs no HDR metadata
+            crop.as_deref(),
+        ),
+        fast_settings.boost.fast_preset_clamped(),
     );
     (ctx.send)(WorkerEvent::EncodeLine(args.join(" ")));
     let mut child = match essencoder_runner::StreamedChild::spawn_with_stdin(
@@ -566,15 +574,18 @@ fn run_fast_pass_segments(
                 });
             }));
         }
-        let args = build_encode_args(
-            fast_settings,
-            &PathBuf::from("-"),
-            seg,
-            None,
-            color,
-            hdr,
-            None,
-            None,
+        let args = use_fast_pass_preset(
+            &build_encode_args(
+                fast_settings,
+                &PathBuf::from("-"),
+                seg,
+                None,
+                color,
+                hdr,
+                None,
+                None,
+            ),
+            fast_settings.boost.fast_preset_clamped(),
         );
         let mut enc = match essencoder_runner::StreamedChild::spawn_with_stdin(
             Command::new(ctx.encoder).args(&args),
@@ -1261,8 +1272,8 @@ pub fn run_stages(
     if state.stage < 1 {
         let _ = std::fs::remove_file(&fastpass);
         (ctx.send)(WorkerEvent::EncodeLine(format!(
-            "Auto-Boost 1/4: fast pass ({} - analysis only, expect fast)",
-            boost.fast_speed_clamped().as_str()
+            "Auto-Boost 1/4: fast pass (--preset {} - analysis only, expect fast)",
+            boost.fast_preset_clamped()
         )));
         let started = std::time::Instant::now();
         run_fast_pass(ctx, &fastpass)?;

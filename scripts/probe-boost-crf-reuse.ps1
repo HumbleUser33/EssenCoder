@@ -203,7 +203,7 @@ foreach ($case in $caseList) {
         "container": "WebM",
         "rate_control": "Crf",
         "crf": $([double]$crf),
-        "boost": { "enabled": true, "fast_speed": "Faster", "aggressive": false, "unshackle": false }
+        "boost": { "enabled": true, "fast_preset": 10, "aggressive": false, "unshackle": false }
       },
       "state": { "state": "queued" }
     }

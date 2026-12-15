@@ -15,7 +15,7 @@ GPL LastBreeze portable package is never read or shipped.
 | plane cap | none (a lossless plane reported infinity) | every XPSNR plane capped at **60 dB** before weighting |
 | CRF bound | none | result clamped to the encoder's legal **1..=70** |
 | sampling | every 3rd frame (`clip[::3]`) | **every frame** |
-| fast pass | its own encode call with filters | `--preset 10`, direct FFMS2 input (upstream has no filter pipeline) |
+| fast pass | its own encode call with filters | `--preset 10`, direct FFMS2 input (upstream has no filter pipeline) - **adopted** 2026-12-15, see the decision below |
 | keyframes | ffprobe reads | parsed from the AV1 IVF itself (OBU walk) |
 
 ## What this port does (phase 1, the maths)
@@ -135,18 +135,36 @@ stays pinned to 3 - those old scores really were taken every 3rd frame.
 The combo on the Auto-Boost page lists 1 first, and
 `probe-boost-crf-reuse.ps1` now records "sample step: default (1)".
 
-## Open questions - to measure before anything else flips
+## Decided 2026-12-15 by the rule "the authors calibrated this" (no probe)
 
-Nothing below changes behaviour yet; each one gets a number, and the default
-follows the number (the same rule as the rest of the roadmap). The first two
-open questions of this list were measured on 2026-12-15 and answered above
-(the final CRF joins the cache signature; the scoring default became 1).
+The last two open questions were closed by decision, not by measurement: the
+user's rule for this transition is to ship v2.1's own settings. (The two
+earlier questions of this list WERE measured the same day and are answered
+above: the final CRF joined the cache signature, the scoring default became 1.)
 
-1. **Fast pass: `--speed faster` vs upstream's `--preset 10`** (preset 10 is
-   the slowest preset, "VOD"; `--speed` overrides the preset, so an option
-   must send `--preset` *instead of* `--speed`): scene count, per-frame
-   scores, time.
-2. **Does v2.1 actually flatten the per-scene quality?** A/B on one film:
-   constant CRF vs v2.0 zones vs v2.1 zones, measured as the standard
-   deviation of the per-scene XPSNR of the *final* encode - which is what
-   "quality consistency" claims to do, and the metric the author calibrated on.
+1. **The fast pass now sends `--preset 10`, exactly like upstream.** Its
+   `--fast-speed` knob has no default, and with no value the script emits
+   `--preset 10` (verified in the v2.1 source: `if fast_speed is None:
+   encoder_params += '--preset 10 '`); a `--speed` word appears only when the
+   user passes one. The Essential fork documents `--speed` as *overriding the
+   preset*, so the two cannot be sent together:
+   `encode::use_fast_pass_preset()` swaps the builder's own `--speed <word>`
+   pair for `--preset N` and leaves every other argument in place - including
+   a `--speed` the user put in the custom args, which stays later in the list
+   and keeps the encoder's last-wins priority (unit-tested).
+   `AutoBoostSettings::fast_preset` (**10**) replaces the old `fast_speed`
+   word: job / profile / settings files written before still load (serde
+   ignores the unknown key, unit-tested) and get 10. The Auto-Boost page
+   offers preset 8 / 10 / 12 with 10 labelled "(authors)" - a small extension
+   of upstream's knob (upstream: preset 10 or a speed word), never a slower
+   default.
+   `--full-help` of the shipped binary: *"Encoder preset ... Higher presets
+   means faster encodes, but with a quality tradeoff, default is 4 [-1-13]"* -
+   preset 10 is therefore a FAST preset; an earlier draft of this document
+   called it "the slowest preset, VOD", which was simply wrong.
+   Consequences, both intended: the analysis-cache signature now carries
+   `fast-preset=10`, so every cached analysis is re-run once after the update,
+   and an `.abtemp` left by an older build fails its signature check and is
+   re-analysed rather than resumed with old-preset scores.
+2. **No constant-CRF vs v2.0 vs v2.1 consistency A/B**: dropped by the same
+   rule. EssenCoder ships the v2.1 parameters as they are.

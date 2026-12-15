@@ -107,7 +107,7 @@ function New-BoostJob([string]$id, [string]$outPath, [bool]$boostOn,
         "container": "WebM",
         "rate_control": "Crf",
         "crf": $crf,
-        "boost": { "enabled": $on, "fast_speed": "Faster", "scoring_jobs": $jobs, "aggressive": false, "unshackle": false, "force_new": $frc },
+        "boost": { "enabled": $on, "fast_preset": 10, "scoring_jobs": $jobs, "aggressive": false, "unshackle": false, "force_new": $frc },
         "filters": { "denoise": { "enabled": $den } }
       },
       "state": { "state": "queued" }
@@ -127,6 +127,14 @@ $enc = if (Test-Path $encLog) { Get-Content $encLog } else { @() }
 $encText = $enc -join "`n"
 Check ($code -eq 0) 'exit code 0' "exit=$code"
 Check ($encText -match 'Auto-Boost 1/4: fast pass') 'fast pass stage logged'
+# Upstream runs the analysis at --preset 10, and this fork documents --speed
+# as OVERRIDING the preset: the fast pass command lines (every one writing a
+# fastpass*.ivf) must carry --preset 10 and no --speed word at all. The final
+# pass keeps the job's own speed word.
+$fastCmds = @($enc | Where-Object { $_ -match '-b [^ ]*fastpass[^ ]*\.ivf' })
+Check ($fastCmds.Count -ge 1) 'fast pass command line logged'
+Check (@($fastCmds | Where-Object { $_ -match '--speed' }).Count -eq 0) 'fast pass sends no --speed word' $fastCmds[0]
+Check (@($fastCmds | Where-Object { $_ -match '--preset 10' }).Count -eq $fastCmds.Count) 'fast pass uses the authors preset' $fastCmds[0]
 Check ($encText -match 'Auto-Boost 2/4: scoring with XPSNR') 'metrics stage logged'
 Check ($encText -match 'Auto-Boost 3/4: generating CRF zones') 'zone stage logged'
 Check ($encText -match 'Auto-Boost: \d+ scenes') 'zone summary logged'
@@ -337,7 +345,7 @@ $segJobJson = @"
         "container": "WebM",
         "rate_control": "Crf",
         "crf": 30.0,
-        "boost": { "enabled": true, "fast_speed": "Faster", "scoring_jobs": 0, "fastpass_parallel": true, "fastpass_workers": 0, "aggressive": false, "unshackle": false },
+        "boost": { "enabled": true, "fast_preset": 10, "scoring_jobs": 0, "fastpass_parallel": true, "fastpass_workers": 0, "aggressive": false, "unshackle": false },
         "filters": { "resize": { "enabled": true, "width": 256, "height": 192, "kernel": "Spline36", "keep_aspect": false } }
       },
       "state": { "state": "queued" }
@@ -385,7 +393,7 @@ $manJobJson = @"
         "container": "WebM",
         "rate_control": "Crf",
         "crf": 30.0,
-        "boost": { "enabled": true, "fast_speed": "Faster", "scoring_jobs": 0, "fastpass_parallel": true, "fastpass_workers": 3, "aggressive": false, "unshackle": false },
+        "boost": { "enabled": true, "fast_preset": 10, "scoring_jobs": 0, "fastpass_parallel": true, "fastpass_workers": 3, "aggressive": false, "unshackle": false },
         "filters": { "resize": { "enabled": true, "width": 256, "height": 192, "kernel": "Spline36", "keep_aspect": false } }
       },
       "state": { "state": "queued" }
@@ -437,7 +445,7 @@ if (-not (Test-Path $fgExe) -or -not (Test-Path $dvClip)) {
         "container": "WebM",
         "rate_control": "Crf",
         "crf": 30.0,
-        "boost": { "enabled": true, "fast_speed": "Faster", "scoring_jobs": 0, "aggressive": false, "unshackle": false },
+        "boost": { "enabled": true, "fast_preset": 10, "scoring_jobs": 0, "aggressive": false, "unshackle": false },
         "filters": { "resize": { "enabled": true, "width": 640, "height": 360, "kernel": "Spline36", "keep_aspect": false } },
         "grain": { "mode": "Table", "table_diff": false, "overlap_scoring": $ov }
       },
@@ -743,7 +751,7 @@ $jobC3Json = @"
         "container": "WebM",
         "rate_control": "Crf",
         "crf": 30.0,
-        "boost": { "enabled": true, "fast_speed": "Faster", "scoring_jobs": 0, "aggressive": false, "unshackle": false },
+        "boost": { "enabled": true, "fast_preset": 10, "scoring_jobs": 0, "aggressive": false, "unshackle": false },
         "filters": { "resize": { "enabled": true, "width": 288, "height": 216, "kernel": "Spline36", "keep_aspect": false } }
       },
       "state": { "state": "queued" }

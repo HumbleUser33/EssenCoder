@@ -1311,6 +1311,34 @@ pub fn build_encode_args(
     )
 }
 
+/// Rewrite a fast (analysis) pass argument list to the encoder's numeric
+/// `--preset` instead of the Essential `--speed` word: upstream
+/// Auto-Boost-Essential v2.1 runs its fast pass at `--preset 10`, and the
+/// fork documents `--speed` as *overriding the preset*, so sending both
+/// would ignore the preset. Only the first `--speed <word>` pair - the
+/// builder's own - is replaced; a `--speed`/`--preset` the user put in the
+/// custom args sits later in the list and keeps its usual last-wins
+/// priority at the encoder.
+pub fn use_fast_pass_preset(args: &[String], preset: u8) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len() + 1);
+    let mut it = args.iter();
+    let mut replaced = false;
+    while let Some(arg) = it.next() {
+        if !replaced && arg == "--speed" && it.next().is_some() {
+            out.push("--preset".to_string());
+            out.push(preset.to_string());
+            replaced = true;
+            continue;
+        }
+        out.push(arg.clone());
+    }
+    if !replaced {
+        out.push("--preset".to_string());
+        out.push(preset.to_string());
+    }
+    out
+}
+
 // One flat list per optional flag keeps the builder dead simple to read
 // and test; a per-flag struct here would only add ceremony.
 #[allow(clippy::too_many_arguments)]
@@ -3231,6 +3259,36 @@ mod tests {
         assert!(joined.contains("--crf 32"), "{joined}");
         assert!(joined.contains("--hide-banner 1"), "{joined}");
         assert!(!joined.contains("--mbr"), "{joined}");
+    }
+
+    #[test]
+    fn fast_pass_preset_replaces_the_speed_word() {
+        // The builder always emits `--speed <word>` in its header block;
+        // the fast pass swaps it for the numeric preset and keeps every
+        // other argument, order included.
+        let base = build_encode_args(
+            &settings(),
+            std::path::Path::new("in.mkv"),
+            std::path::Path::new("fast.ivf"),
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        let out = use_fast_pass_preset(&base, 10);
+        let joined = out.join(" ");
+        assert!(joined.contains("--preset 10"), "{joined}");
+        assert!(!joined.contains("--speed"), "{joined}");
+        assert!(joined.contains("--crf 32"), "{joined}");
+        // A user --speed sitting later in the list (custom args) must
+        // survive untouched: only the builder's own pair is swapped.
+        let mut with_custom = base.clone();
+        with_custom.extend(["--speed".to_string(), "faster".to_string()]);
+        let out = use_fast_pass_preset(&with_custom, 8);
+        let tail = out.join(" ");
+        assert!(tail.contains("--preset 8"), "{tail}");
+        assert!(tail.ends_with("--speed faster"), "{tail}");
     }
 
     #[test]

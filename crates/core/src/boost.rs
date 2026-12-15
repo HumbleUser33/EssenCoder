@@ -31,7 +31,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::encode::{format_quarter, Speed, Zone};
+use crate::encode::{format_quarter, Zone};
 
 /// Frames evaluated per metric sample (`clip[::N]`).
 ///
@@ -69,11 +69,13 @@ pub const GPU_SCORING_AUTO_WORKERS: usize = 1;
 #[serde(default)]
 pub struct AutoBoostSettings {
     pub enabled: bool,
-    /// Speed of the analysis encode (EssenCoder's own knob: upstream v2.1
-    /// runs its fast pass at `--preset 10`, which `--speed` would override,
-    /// so that variant needs its own option - see docs/auto-boost-v21.md).
-    /// Slower choices are clamped up: an analysis is never worth a slow pass.
-    pub fast_speed: Speed,
+    /// Encoder preset of the analysis encode (fast pass): **10**, what
+    /// upstream Auto-Boost-Essential v2.1 runs (`--preset 10`). The
+    /// Essential fork treats `--speed` as overriding the preset, so the
+    /// fast pass sends `--preset N` INSTEAD of the word
+    /// (`encode::use_fast_pass_preset`). Lower presets analyse slightly
+    /// better for a lot more time; values outside 2..=13 fall back to 10.
+    pub fast_preset: u8,
     /// Frames scored per metric sample (`clip[::N]`). Default 1 (every
     /// frame, upstream v2.1's choice - and the measured one, see
     /// `METRIC_SAMPLE_STEP`); 2 and 3 stay for shorter scoring passes.
@@ -122,7 +124,7 @@ impl Default for AutoBoostSettings {
     fn default() -> Self {
         Self {
             enabled: false,
-            fast_speed: Speed::Faster,
+            fast_preset: 10,
             sample_step: METRIC_SAMPLE_STEP as u32,
             scoring_jobs: 1,
             fastpass_parallel: false,
@@ -135,12 +137,14 @@ impl Default for AutoBoostSettings {
 }
 
 impl AutoBoostSettings {
-    /// The analysis pass never runs slower than medium (upstream rule).
-    pub fn fast_speed_clamped(self) -> Speed {
-        match self.fast_speed {
-            Speed::Slower | Speed::Slow | Speed::Medium => Speed::Medium,
-            Speed::Fast => Speed::Fast,
-            Speed::Faster => Speed::Faster,
+    /// The fast pass preset: a value outside the encoder's sane range
+    /// (2..=13; below 2 there is no reason for an analysis encode, above
+    /// 13 the encoder rejects it) or missing from an old file falls back
+    /// to upstream's 10.
+    pub fn fast_preset_clamped(self) -> u8 {
+        match self.fast_preset {
+            2..=13 => self.fast_preset,
+            _ => 10,
         }
     }
 
@@ -1143,18 +1147,31 @@ mod tests {
     }
 
     #[test]
-    fn fast_speed_is_clamped_to_medium_at_least() {
-        assert_eq!(
-            AutoBoostSettings::default().fast_speed_clamped(),
-            Speed::Faster
-        );
+    fn fast_preset_defaults_upstream_and_clamps() {
+        assert_eq!(AutoBoostSettings::default().fast_preset_clamped(), 10);
+        // A job/settings file written before this field existed (it stored
+        // the `fast_speed` word) still loads: serde ignores the unknown key
+        // and the struct default gives upstream's preset 10.
+        let old: AutoBoostSettings =
+            serde_json::from_str(r#"{"enabled": true, "fast_speed": "Faster"}"#).unwrap();
+        assert!(old.enabled);
+        assert_eq!(old.fast_preset_clamped(), 10);
         assert_eq!(
             AutoBoostSettings {
-                fast_speed: Speed::Slower,
+                fast_preset: 8,
                 ..Default::default()
             }
-            .fast_speed_clamped(),
-            Speed::Medium
+            .fast_preset_clamped(),
+            8
+        );
+        // An old edited file with an absurd value falls back to 10.
+        assert_eq!(
+            AutoBoostSettings {
+                fast_preset: 0,
+                ..Default::default()
+            }
+            .fast_preset_clamped(),
+            10
         );
     }
 

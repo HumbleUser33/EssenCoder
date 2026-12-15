@@ -2,7 +2,7 @@
 //! scoring, CRF zone generation) settings.
 
 use eframe::egui;
-use essencoder_core::encode::{RateControl, Speed};
+use essencoder_core::encode::RateControl;
 
 use super::EssenCoderApp;
 
@@ -100,19 +100,30 @@ impl EssenCoderApp {
                         .num_columns(2)
                         .spacing([16.0, 6.0])
                         .show(ui, |ui| {
-                            ui.label("Fast pass speed").on_hover_text(
+                            ui.label("Fast pass preset").on_hover_text(
                                 "The first analysis encode (scene detection + per-scene scores).\n\
                                  It does not affect final quality - it only sets how fast the\n\
-                                 analysis runs. Author's default: faster.",
+                                 analysis runs. Author's default: preset 10 (what the upstream\n\
+                                 Auto-Boost script sends). Lower presets analyse a little\n\
+                                 better for a lot more time; a preset above 10 risks dropping\n\
+                                 the weakest scenes.",
                             );
-                            egui::ComboBox::from_id_salt("boost_fast_speed_combo")
-                                .selected_text(self.encode.settings.boost.fast_speed.as_str())
+                            egui::ComboBox::from_id_salt("boost_fast_preset_combo")
+                                .selected_text(format!(
+                                    "preset {}{}",
+                                    self.encode.settings.boost.fast_preset,
+                                    if self.encode.settings.boost.fast_preset == 10 {
+                                        " (authors)"
+                                    } else {
+                                        ""
+                                    }
+                                ))
                                 .show_ui(ui, |ui| {
-                                    for speed in [Speed::Medium, Speed::Fast, Speed::Faster] {
+                                    for preset in [8u8, 10, 12] {
                                         ui.selectable_value(
-                                            &mut self.encode.settings.boost.fast_speed,
-                                            speed,
-                                            speed.as_str(),
+                                            &mut self.encode.settings.boost.fast_preset,
+                                            preset,
+                                            format!("preset {preset}"),
                                         );
                                     }
                                 });

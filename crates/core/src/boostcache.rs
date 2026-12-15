@@ -81,10 +81,10 @@ pub fn analysis_signature(
     // order - and any future filter is covered without touching this line.
     let filters = serde_json::to_string(&settings.filters).unwrap_or_default();
     format!(
-        "algo={ALGO_VERSION};crf={:.2};step={};fast={};feed={feed};tune={};mbr={};custom={};filters={filters}",
+        "algo={ALGO_VERSION};crf={:.2};step={};fast-preset={};feed={feed};tune={};mbr={};custom={};filters={filters}",
         settings.crf,
         boost.sample_step_clamped(),
-        boost.fast_speed_clamped().as_str(),
+        boost.fast_preset_clamped(),
         settings.tune.as_flag(),
         settings
             .max_bitrate
@@ -498,9 +498,7 @@ mod tests {
         let cases: Vec<Case> = vec![
             ("step", |s| s.boost.sample_step = 3),
             ("crf", |s| s.crf = 36.0),
-            ("fast speed", |s| {
-                s.boost.fast_speed = crate::encode::Speed::Medium
-            }),
+            ("fast preset", |s| s.boost.fast_preset = 8),
             ("tune", |s| s.tune = crate::encode::Tune::Vq),
             ("mbr", |s| s.max_bitrate = Some(4000)),
             ("custom", |s| {
