@@ -15,8 +15,12 @@ use super::EssenCoderApp;
 #[derive(Default)]
 pub struct MuxState {
     /// The language combo's search box (shared: one popup is open at a
-    /// time).
+    /// time). Cleared when no popup is drawn, so a new row lists all.
     pub lang_search: String,
+    /// Whether a language popup drew last frame: the frame a popup opens
+    /// is the first one that draws, and that is when the search box gets
+    /// the keyboard (no click before typing).
+    lang_popup_open: bool,
 }
 
 /// One displayed row of the track table.
@@ -24,7 +28,9 @@ struct MuxRow {
     /// What the choices bind to; `None` = a track the probe cannot name
     /// (copied fine, nothing to edit).
     target: Option<MuxTarget>,
-    kind: MuxKind,
+    /// Index in the movable list (the arrows' neighbour), `None` for the
+    /// video and for unnamed tracks.
+    mov_idx: Option<usize>,
     label: String,
     tooltip: String,
 }
@@ -34,16 +40,26 @@ impl EssenCoderApp {
         // Deferred actions (applied after the widgets, no borrow fights).
         let mut want_move: Option<(usize, isize)> = None;
         let mut movable_after: Option<Vec<MuxTarget>> = None;
+        // Whether a language popup drew this frame (drives the auto-focus
+        // and the query reset - see MuxState).
+        let mut popup_drawn = false;
+        // The plan's own (unmoved) order of the movable rows, to notice a
+        // move that undoes itself.
+        let mut default_after: Option<Vec<MuxTarget>> = None;
         egui::ScrollArea::vertical()
             .id_salt("muxing_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 if self.encode.settings.container == essencoder_core::encode::Container::WebM {
+                    // WebM is written by the encoder itself and carries
+                    // video only - no mkvmerge, no chapters, no tracks.
                     ui.colored_label(
                         egui::Color32::from_rgb(230, 140, 90),
-                        "The container is WebM: mkvmerge is not involved and the encode \
-                         carries video only. MKV on the AV1 page to use this page.",
+                        "The container is WebM: the encode carries video only and mkvmerge is \
+                         not involved.\nMKV on the AV1 page to use this page (the choices made \
+                         here are kept for it).",
                     );
+                    return;
                 }
                 ui.checkbox(
                     &mut self.encode.settings.mux.keep_chapters,
@@ -131,37 +147,38 @@ impl EssenCoderApp {
                 let mut movable: Vec<MuxTarget> = Vec::with_capacity(ordered.len());
                 for e in ordered {
                     let (label, tooltip) = row_label(e, info);
-                    if e.kind != MuxKind::Video {
-                        if let Some(t) = &e.target {
+                    // The arrows move a row only if the page can name it
+                    // to mkvmerge (the video keeps its first slot).
+                    let mov_idx = if e.kind != MuxKind::Video {
+                        e.target.as_ref().map(|t| {
                             movable.push(t.clone());
-                        }
-                    }
+                            movable.len() - 1
+                        })
+                    } else {
+                        None
+                    };
                     rows.push(MuxRow {
                         target: e.target.clone(),
-                        kind: e.kind,
+                        mov_idx,
                         label,
                         tooltip,
                     });
                 }
                 movable_after = Some(movable);
+                default_after = Some(
+                    plan[1..]
+                        .iter()
+                        .filter(|e| e.kind != MuxKind::Video)
+                        .filter_map(|e| e.target.clone())
+                        .collect(),
+                );
                 ui.add_space(4.0);
                 {
+                    let movable_rows = rows.iter().filter(|r| r.mov_idx.is_some()).count();
                     for (i, row) in rows.iter().enumerate() {
-                        let movable_i = if row.kind == MuxKind::Video {
-                            None
-                        } else {
-                            // Count movable rows above this one.
-                            let c = rows[..i]
-                                .iter()
-                                .filter(|r| r.kind != MuxKind::Video)
-                                .count();
-                            Some(c)
-                        };
                         ui.horizontal(|ui| {
-                            match movable_i {
+                            match row.mov_idx {
                                 Some(mi) => {
-                                    let movable_rows =
-                                        rows.iter().filter(|r| r.kind != MuxKind::Video).count();
                                     if ui
                                         .add_enabled(mi > 0, egui::Button::new("↑"))
                                         .on_hover_text("One slot earlier in the MKV")
@@ -179,7 +196,8 @@ impl EssenCoderApp {
                                 }
                                 None => {
                                     // The video always stays first: players
-                                    // and tools read it from that slot.
+                                    // and tools read it from that slot. An
+                                    // unnamed track has no reference either.
                                     ui.add_enabled(false, egui::Button::new("↑"));
                                     ui.add_enabled(false, egui::Button::new("↓"));
                                 }
@@ -229,9 +247,12 @@ impl EssenCoderApp {
                                     None => format!("lang: {c}"),
                                 },
                             };
+                            let focus_search = !self.encode.mux.lang_popup_open;
+                            let mut query = std::mem::take(&mut self.encode.mux.lang_search);
                             egui::ComboBox::from_id_salt(("mux_lang", i))
                                 .selected_text(egui::RichText::new(cur).weak())
                                 .show_ui(ui, |ui| {
+                                    popup_drawn = true;
                                     if ui
                                         .selectable_label(
                                             ov.language.is_none(),
@@ -241,13 +262,22 @@ impl EssenCoderApp {
                                     {
                                         ov.language = None;
                                     }
+                                    // ~1000 languages: the list is only
+                                    // usable with a filter, and opening
+                                    // the box lands the cursor in it.
+                                    let search_box = ui.add(
+                                        egui::TextEdit::singleline(&mut query)
+                                            .hint_text("search: french, fre, nl…")
+                                            .desired_width(190.0),
+                                    );
+                                    if focus_search {
+                                        search_box.request_focus();
+                                    }
                                     let mut picked: Option<&str> = None;
                                     egui::ScrollArea::vertical()
                                         .max_height(240.0)
                                         .show(ui, |ui| {
-                                            for l in essencoder_core::languages::search(
-                                                &self.encode.mux.lang_search,
-                                            ) {
+                                            for l in essencoder_core::languages::search(&query) {
                                                 if ui
                                                     .selectable_label(
                                                         ov.language.as_deref() == Some(l.code),
@@ -270,8 +300,11 @@ impl EssenCoderApp {
                                         });
                                     if let Some(code) = picked {
                                         ov.language = Some(code.to_string());
+                                        // A fresh list next time it opens.
+                                        query.clear();
                                     }
                                 });
+                            self.encode.mux.lang_search = query;
                             // Default / Forced
                             flag_combo(ui, ("mux_default", i), "default", &mut ov.default_flag);
                             flag_combo(ui, ("mux_forced", i), "forced", &mut ov.forced_flag);
@@ -287,12 +320,24 @@ impl EssenCoderApp {
                      here wins over the Opus track's inherited one.",
                 );
             });
+        // The language popup gets the keyboard on the frame it opens (the
+        // first frame that draws it) and its search word only lives while
+        // a popup is up, so another row starts from the full list.
+        self.encode.mux.lang_popup_open = popup_drawn;
+        if !popup_drawn {
+            self.encode.mux.lang_search.clear();
+        }
         // A move rewrites the whole list - that is also what the builder
         // reads, and stale entries of another movie are ignored there.
         if let (Some((mi, dir)), Some(mut list)) = (want_move, movable_after) {
             let to = mi.wrapping_add_signed(dir);
             if mi < list.len() && to < list.len() {
                 list.swap(mi, to);
+                // A move that lands back on the plan's own order is not a
+                // choice: the setting stays plain (no "reordered" profile).
+                if default_after.as_deref() == Some(list.as_slice()) {
+                    list.clear();
+                }
                 self.encode.settings.mux.order = list;
             }
         }
