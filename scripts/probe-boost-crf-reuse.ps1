@@ -3,15 +3,21 @@
 #
 #   .\scripts\probe-boost-crf-reuse.ps1
 #   .\scripts\probe-boost-crf-reuse.ps1 -Cases cyrano -Crfs "30,36"
-#   .\scripts\probe-boost-crf-reuse.ps1 -Metric Ssimulacra2Gpu
 #
 # WHY THIS EXISTS. The fast pass is encoded at the user's CRF
 # (`run_fast_pass` clones the settings and only changes speed / zones /
 # two-pass / grain), so the scene scores are taken at that operating point.
-# The zone formula only uses RATIOS (scene p15 / global average), so a
-# uniform shift of every score cancels out. An analysis cache that is shared
-# across CRFs is only correct while those ratios stay put - this measures
-# how much they move.
+# Auto-Boost v2.1 corrects each scene by `(global median - scene median) * 4`
+# CRF per dB, so a shift that hits every frame equally cancels in that
+# difference - only the NON-uniform part of a CRF effect can move a zone. An
+# analysis cache shared across CRFs is correct while those scene medians keep
+# their distance; this measures how much they move, with the current
+# multiplier in front (v2.1 is much steeper than the old ratio formula:
+# 4 CRF/dB against ~0.8 CRF/dB at XPSNR 25, so the same dB drift moves the
+# zones about five times as far).
+#
+# First measured 2026-12-11 under the v2.0 ratio maths (docs/boost-crf-
+# reuse.md); re-issued 2026-12-15 for the v2.1 port (docs/auto-boost-v21.md).
 #
 # MEASURED FACT THAT SHAPED THE PROTOCOL (2026-12-11): with HDR/PQ content
 # the Essential encoder prints "HDR content with PQ transfer detected,
@@ -28,7 +34,7 @@
 #      name each time, so every run does its own fast pass + scoring);
 #   3. compare, per CRF pair:
 #      - the per-FRAME score delta (mean + stdev): a uniform delta would
-#        leave every ratio untouched, the stdev is what moves them;
+#        leave every scene median gap untouched, the stdev is what moves them;
 #      - the per-SCENE boost decision, i.e. the adjustment
 #        (base CRF - zone CRF): median / p90 / max |delta| and the share of
 #        scenes moving by more than 0.25 / 0.5 CRF;
@@ -51,8 +57,6 @@ param(
     # binds array parameters as one joined value (it produced a nonsense
     # "CRF 243036" on the first run of this probe).
     [string]$Crfs = '24,30,36',
-    [ValidateSet('Xpsnr', 'Ssimulacra2', 'Ssimulacra2Gpu')]
-    [string]$Metric = 'Xpsnr',
     # Comma list of case keys, or 'all'.
     [string]$Cases = 'all'
 )
@@ -120,34 +124,25 @@ function Quantile([double[]]$sorted, [double]$p) {
     return $sorted[$lo] + $frac * ($sorted[$lo + 1] - $sorted[$lo])
 }
 
-# The per-frame scores the app actually aggregates: XPSNR combined from the
-# three planes in the MSE domain (boost.rs `weighted_xpsnr`), or the
-# SSIMULACRA2 property; an "identical frame" arrives as null and counts 100.
-function Get-FrameScores([string]$propsPath, [string]$metric) {
+# The per-frame scores the app aggregates: XPSNR (upstream v2.1 dropped the
+# other metrics), combined from the three planes by boost.rs
+# `weighted_xpsnr` - every plane capped at 60 dB first, then weighted
+# (4*Y + U + V) / 6 in the MSE domain and back to dB. vs-zip prints a
+# bit-identical plane as JSON null (real infinity); it becomes the cap.
+function Get-FrameScores([string]$propsPath) {
     $frames = [IO.File]::ReadAllText($propsPath) | ConvertFrom-Json
-    $prop = switch ($metric) {
-        'Xpsnr' { 'XPSNR_Y' }
-        'Ssimulacra2' { 'SSIMULACRA2' }
-        'Ssimulacra2Gpu' { '_SSIMULACRA2' }
-    }
-    if ($metric -ne 'Xpsnr') {
-        return @($frames | ForEach-Object {
-            $v = $_.PSObject.Properties[$prop].Value
-            if ($null -eq $v) { 100.0 } else { [double]$v }
-        })
-    }
+    $cap = { param($s) if ($null -eq $s) { 60.0 } else { [math]::Min([double]$s, 60.0) } }
     @($frames | ForEach-Object {
-        $y = $_.PSObject.Properties['XPSNR_Y'].Value
-        $u = $_.PSObject.Properties['XPSNR_U'].Value
-        $v = $_.PSObject.Properties['XPSNR_V'].Value
-        if ($null -eq $y -and $null -eq $u -and $null -eq $v) { return 100.0 }
-        $mse = { param($s) if ($null -eq $s) { 0.0 } else { [math]::Pow(255.0, 2) / [math]::Pow(10.0, ([double]$s) / 10.0) } }
+        $y = (& $cap $_.PSObject.Properties['XPSNR_Y'].Value)
+        $u = (& $cap $_.PSObject.Properties['XPSNR_U'].Value)
+        $v = (& $cap $_.PSObject.Properties['XPSNR_V'].Value)
+        $mse = { param($s) [math]::Pow(255.0, 2) / [math]::Pow(10.0, $s / 10.0) }
         $w = (4.0 * (& $mse $y) + (& $mse $u) + (& $mse $v)) / 6.0
-        if ($w -le 0) { 100.0 } else { 10.0 * [math]::Log10([math]::Pow(255.0, 2) / $w) }
+        10.0 * [math]::Log10([math]::Pow(255.0, 2) / $w)
     })
 }
 
-Log "# Auto-Boost CRF-reuse probe ($Metric, CRF $($crfList -join '/'))"
+Log "# Auto-Boost CRF-reuse probe (XPSNR, v2.1 median difference, CRF $($crfList -join '/'))"
 Log ""
 Log "- date: $(Get-Date -Format 'yyyy-MM-dd HH:mm'), encoder: bundled SVT-AV1-Essential, fast speed: Faster, sample step: default (3), no filters"
 Log ""
@@ -200,7 +195,7 @@ foreach ($case in $caseList) {
         "container": "WebM",
         "rate_control": "Crf",
         "crf": $([double]$crf),
-        "boost": { "enabled": true, "fast_speed": "Faster", "metric": "$Metric", "aggressive": false, "unshackle": false }
+        "boost": { "enabled": true, "fast_speed": "Faster", "aggressive": false, "unshackle": false }
       },
       "state": { "state": "queued" }
     }
@@ -223,10 +218,10 @@ foreach ($case in $caseList) {
         $stateFile = Join-Path $abtemp 'boost-state.json'
         if (-not (Test-Path $stateFile)) { throw "$($case.Key) CRF $crf left no $stateFile" }
         $state = Get-Content $stateFile -Raw | ConvertFrom-Json
-        $meanScore = if ($text -match '\(([\d.]+) mean score\)') { [double]$matches[1] } else { $null }
+        $medianScore = if ($text -match '\(([\d.]+) median score\)') { [double]$matches[1] } else { $null }
         $pq = [bool]($text -match 'PQ-optimized curve')
         $fastFps = if ($text -match 'fast pass finished \((\d+) frames, ([\d.]+) s, ([\d.]+) fps\)') { [double]$matches[3] } else { $null }
-        $scores = Get-FrameScores (Join-Path $abtemp 'props.json') $Metric
+        $scores = Get-FrameScores (Join-Path $abtemp 'props.json')
         $adj = @($state.zones | ForEach-Object { [math]::Round($crf - [double]$_.quality, 4) })
         $meanAdj = if ($adj.Count) { [math]::Round(($adj | Measure-Object -Average).Average, 2) } else { $null }
         $wallS = [int]$wall.TotalSeconds
@@ -235,14 +230,14 @@ foreach ($case in $caseList) {
             Scenes   = @($state.zones | ForEach-Object { "$($_.start)-$($_.end)" })
             Adj      = $adj
             Scores   = $scores
-            Mean     = $meanScore
+            Median   = $medianScore
             MeanAdj  = $meanAdj
             Nframes  = $state.nframes
             FastFps  = $fastFps
             Pq       = $pq
             Wall     = $wallS
         }
-        Log "- CRF $crf : $($state.zones.Count) scenes, $($state.nframes) frames, HDR curve: $(if ($pq) { 'yes' } else { 'no' }), mean score $meanScore, mean adjustment $meanAdj, fast pass $fastFps fps, wall $wallS s"
+        Log "- CRF $crf : $($state.zones.Count) scenes, $($state.nframes) frames, HDR curve: $(if ($pq) { 'yes' } else { 'no' }), global median score $medianScore, mean adjustment $meanAdj, fast pass $fastFps fps, wall $wallS s"
     }
 
     # ---- scene list stability ---------------------------------------------
@@ -333,7 +328,7 @@ else {
 }
 Log "- FINAL VERDICT: $final"
 Log ""
-Log "- reading the numbers: 'per-frame score delta mean' is the CRF effect itself, its stdev is the part that is NOT uniform and therefore the part that moves the scene ratios the zone formula uses. A stdev near 0 means the ratios cannot move."
+Log "- reading the numbers: 'per-frame score delta mean' is the CRF effect itself, its stdev is the part that is NOT uniform and therefore the part that moves the per-scene medians the zone formula compares. A stdev near 0 means the scene gaps cannot move."
 Log "- the fast pass speed is subject to the FFT3D / driver-state anomaly (docs/fft3dneocl-diagnostic.md); it changes pass duration, not the CRF dependence measured here."
 
 [IO.File]::WriteAllLines($reportPath, $script:lines, $utf8NoBom)

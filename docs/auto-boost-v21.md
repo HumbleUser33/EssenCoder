@@ -1,0 +1,101 @@
+# Auto-Boost-Essential v2.1 - what EssenCoder ports
+
+Upstream: <https://github.com/nekotrix/auto-boost-algorithm> (`Auto-Boost-Essential.py`,
+tag `v2.1`). MIT. The port is written from that source and its README - the
+GPL LastBreeze portable package is never read or shipped.
+
+## What upstream v2.1 changed
+
+| area | v2.0 (what EssenCoder shipped) | v2.1 |
+|---|---|---|
+| metric | XPSNR **or** SSIMULACRA2 (a user choice) | XPSNR only - SSIMULACRA2 dropped ("no real quality benefit over XPSNR, significantly slower") |
+| scene reference | 15th percentile of the scene scores vs the mean of all scores | **median** of the scene scores vs the **median** of all scores (median-of-medians) |
+| correction | `1 - scene/global`, scaled, ceil to quarters | **absolute dB difference** `(global median - scene median) * 4`, nearest quarter (Python ties-to-even) |
+| limits | +-5 CRF, +-10 unshackled | +-5, **+-8 aggressive** (multiplier 4 -> 5), +-10 unshackled |
+| plane cap | none (a lossless plane reported infinity) | every XPSNR plane capped at **60 dB** before weighting |
+| CRF bound | none | result clamped to the encoder's legal **1..=70** |
+| sampling | every 3rd frame (`clip[::3]`) | **every frame** |
+| fast pass | its own encode call with filters | `--preset 10`, direct FFMS2 input (upstream has no filter pipeline) |
+| keyframes | ffprobe reads | parsed from the AV1 IVF itself (OBU walk) |
+
+## What this port does (phase 1, the maths)
+
+`crates/core/src/boost.rs`:
+
+- `median()` replaces `exclusive_p15()`/`aggregate()` - Python
+  `statistics.median` semantics: sorts, averages the two middle values for an
+  even count.
+- `weighted_xpsnr()` clamps each plane to `XPSNR_PLANE_CAP` (60 dB) and is
+  otherwise the upstream expression
+  `(4*10^(-Y/10) + 10^(-U/10) + 10^(-V/10)) / 6`, back to dB. (The old
+  `255^2` MSE formulation gave the same number: the factor cancels; the
+  documented form is used so the two implementations can be compared digit for
+  digit.)
+- `quarter_round()` = `round(x * 4) / 4` with **ties to even** (`f64::round_ties_even`,
+  stable since Rust 1.77) - `ceil` (v2.0) and the common "away from zero"
+  round both drift a quarter on exact halves, which are frequent here because
+  the multiplier is an integer and scores are quantized.
+- `scene_crf(global_median, scene_median, base_crf, aggressive, unshackle)`
+  is the whole correction; `CRF_RANGE` (1.0..=70.0) is applied after it.
+- `generate_zones()` takes the median of the frames it slices.
+- `scores_from_props_json()` has no metric parameter any more (XPSNR only),
+  and a `null` plane - what vs-zip prints for a bit-identical frame, real
+  infinity - becomes the 60 dB cap, not the old fake 100.
+- `AutoBoostSettings` lost the `metric` field. Old job/profile/settings files
+  keep loading: serde ignores the unknown `metric` key (unit-tested), and the
+  profiles summary line now shows the sampling step instead.
+- `filters::render_boost_vpy()` lost the metric parameter: the scoring `.vpy`
+  always calls `core.vszip.XPSNR(clip[::step], rec[::step], temporal=False)`.
+- `boostcache::ALGO_VERSION` (`boost-v2.1`) is part of the analysis signature,
+  so an entry written by the v2.0 maths is **not** served to this one - it
+  misses and re-runs.
+
+The GPU scoring path (VShip `SSIMULACRA2`) was removed from Auto-Boost: the
+plugin stays in `tools/` because the Denoise page's "Analyze film" uses it for
+its detail check (`autofit.rs`), and the Tools page still installs it.
+
+## What EssenCoder keeps doing differently (on purpose)
+
+Upstream is a single-file script for one clip on one machine; the app is a
+queue with a GUI. These differences are deliberate and stay:
+
+1. **Filters.** Upstream removed its filter pipeline (it now pipes nothing and
+   encodes the source with FFMS2 directly, so a crop/denoise/resize job cannot
+   be analysed). EssenCoder's fast pass and scoring both run through the same
+   VapourSynth script as the encode (`render_boost_vpy`), so a denoised or
+   resized movie is scored on exactly what will be encoded.
+2. **`sample_step` stays.** Upstream scores every frame. Sampling is safe here
+   because v2.1 compares **medians**, and a median of 20 samples is about as
+   stable as a median of 60; the step is a speed knob for the scoring stage
+   (1 / 2 / 3 in the Auto-Boost page). Whether to ship 1 as the default is a
+   measurement, not an assumption - see below.
+3. **Resume and caches.** `boost-state.json`, the analysis cache, the grain
+   cache and the `.lwi` index cache have no upstream counterpart.
+4. **Parallelism.** Multiple scoring workers (`sample_chunks`) and the optional
+   segmented fast pass (`core::ivf`) exist only here.
+5. **Scene detection.** Both use the encoder's own keyframes. The app still
+   reads them with ffprobe for now; reading them from the IVF directly (the
+   upstream OBU walk) is the next phase - it removes a tool dependency and is
+   strictly cheaper, and ffprobe stays as the test oracle.
+
+## Open questions - to measure before anything else flips
+
+Nothing below changes behaviour yet; each one gets a number, and the default
+follows the number (the same rule as the rest of the roadmap):
+
+1. **Does the analysis still not depend on the final CRF?** v2.0's
+   conclusion (`docs/boost-crf-reuse.md`) was about a *ratio*, which cancels a
+   uniform dB shift. v2.1 uses a *difference*, so a CRF-dependent shift no
+   longer cancels in the arithmetic - it cancels only if the shift is the same
+   for every scene. `scripts/probe-boost-crf-reuse.ps1` re-run under the new
+   formula decides whether the final CRF must join the cache signature.
+2. **`sample_step` 1 vs 3**: zones difference and wall-clock cost on real
+   sources.
+3. **Fast pass: `--speed faster` vs upstream's `--preset 10`** (preset 10 is
+   the slowest preset, "VOD"; `--speed` overrides the preset, so an option
+   must send `--preset` *instead of* `--speed`): scene count, per-frame
+   scores, time.
+4. **Does v2.1 actually flatten the per-scene quality?** A/B on one film:
+   constant CRF vs v2.0 zones vs v2.1 zones, measured as the standard
+   deviation of the per-scene XPSNR of the *final* encode - which is what
+   "quality consistency" claims to do, and the metric the author calibrated on.

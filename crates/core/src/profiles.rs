@@ -137,7 +137,12 @@ pub fn summary(settings: &EncodeSettings) -> String {
         parts.push(format!("grain {:?}", settings.grain.mode));
     }
     if settings.boost.enabled {
-        parts.push(format!("boost {}", settings.boost.metric.as_str()));
+        // The metric is no longer a choice (XPSNR only, upstream v2.1), so
+        // the line names the one setting that does change the result cost.
+        parts.push(format!(
+            "boost 1 in {}",
+            settings.boost.sample_step_clamped()
+        ));
     }
     if !settings.custom_args.trim().is_empty() {
         // Truncated: the point is to see that a profile carries options the
@@ -324,7 +329,10 @@ mod tests {
         s.filters.denoise.enabled = true;
         s.filters.denoise.sigma = 2.0;
         s.boost.enabled = true;
-        assert_eq!(summary(&s), "slow/MKV - CRF 22.5 - denoise 2 - boost XPSNR");
+        assert_eq!(
+            summary(&s),
+            "slow/MKV - CRF 22.5 - denoise 2 - boost 1 in 3"
+        );
     }
 
     #[test]

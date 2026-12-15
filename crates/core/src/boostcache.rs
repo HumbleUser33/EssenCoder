@@ -69,8 +69,7 @@ pub fn analysis_signature(
     // order - and any future filter is covered without touching this line.
     let filters = serde_json::to_string(&settings.filters).unwrap_or_default();
     format!(
-        "metric={};step={};fast={};feed={feed};tune={};mbr={};custom={};filters={filters}",
-        boost.metric.as_str(),
+        "algo={ALGO_VERSION};step={};fast={};feed={feed};tune={};mbr={};custom={};filters={filters}",
         boost.sample_step_clamped(),
         boost.fast_speed_clamped().as_str(),
         settings.tune.as_flag(),
@@ -80,6 +79,13 @@ pub fn analysis_signature(
         settings.custom_args.trim(),
     )
 }
+
+/// The zone maths this cache is compatible with. Bump it whenever the
+/// Auto-Boost formula changes: cached scores are raw metric values, but a
+/// different formula means a different analysis (v2.1 replaced the mean +
+/// 15th percentile with medians and moved the correction to a dB
+/// difference). An old entry simply misses and is recomputed.
+pub const ALGO_VERSION: &str = "boost-v2.1";
 
 /// Everything Auto-Boost's zone maths needs after the two analysis passes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -259,7 +265,6 @@ pub fn clear(cache_dir: &Path) -> std::io::Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::boost::BoostMetric;
 
     /// A unique temp folder per test (deleted when the test ends - test
     /// fixtures, not user files).
@@ -446,11 +451,20 @@ mod tests {
     }
 
     #[test]
+    fn the_signature_names_the_zone_maths_version() {
+        // An entry cached by an older formula must never be served to a new
+        // one: the version is part of the key, so it misses and re-runs.
+        assert!(
+            analysis_signature(&EncodeSettings::default(), None, None).contains(ALGO_VERSION),
+            "signature lacks the algo version"
+        );
+    }
+
+    #[test]
     fn everything_the_fast_pass_actually_sees_changes_the_signature() {
         let base = analysis_signature(&EncodeSettings::default(), None, None);
         type Case = (&'static str, fn(&mut EncodeSettings));
         let cases: Vec<Case> = vec![
-            ("metric", |s| s.boost.metric = BoostMetric::Ssimulacra2),
             ("step", |s| s.boost.sample_step = 1),
             ("fast speed", |s| {
                 s.boost.fast_speed = crate::encode::Speed::Medium

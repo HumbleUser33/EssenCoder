@@ -24,9 +24,9 @@ use std::time::Instant;
 use essencoder_runner::Cancel;
 
 use essencoder_core::boost::{
-    aggregate, generate_zones, merge_props_json, parse_keyframe_pts, parse_vspipe_progress,
+    generate_zones, median, merge_props_json, parse_keyframe_pts, parse_vspipe_progress,
     sample_chunks, samples_to_frames, scores_from_props_json, scoring_worker_budget, zones_summary,
-    BoostMetric, BoostState,
+    BoostState,
 };
 use essencoder_core::boostcache::{self, Analysis};
 use essencoder_core::caches::CacheKind;
@@ -747,10 +747,6 @@ fn run_metrics(
 ) -> Result<(), String> {
     let exe_root = vapoursynth_paths().ok_or(METRICS_NO_VS_MSG)?;
     let (exe, vs_root) = exe_root;
-    if ctx.settings.boost.metric == BoostMetric::Ssimulacra2Gpu && !vship_plugin_installed(&vs_root)
-    {
-        return Err(METRICS_NO_VSHIP_MSG.to_string());
-    }
     let chunks = sample_chunks(expected_samples, jobs);
     if chunks.len() > 1 {
         return run_metrics_parallel(
@@ -767,14 +763,11 @@ fn run_metrics(
     run_metrics_single(ctx, &exe, &vs_root, vpy, props, expected_samples)
 }
 
-fn metric_plugin_hint(metric: BoostMetric) -> &'static str {
-    match metric {
-        BoostMetric::Ssimulacra2Gpu => {
-            "is the VShip plugin installed (Tools page) and is a Vulkan-capable GPU available?"
-        }
-        _ => "is the vs-zip plugin installed? (scripts\\install-vapoursynth.ps1)",
-    }
-}
+/// What to tell the user when the scoring's vs-zip call fails: the metric
+/// is XPSNR only since upstream v2.1, so there is a single plugin to ask
+/// about (VShip is still installed for the Denoise page's analysis).
+const METRICS_PLUGIN_HINT: &str =
+    "is the vs-zip plugin installed? (scripts\\install-vapoursynth.ps1)";
 
 /// Build every LSMAS `.lwi` index the scoring workers will share, once,
 /// single-process: `vspipe --info` evaluates the metrics script, which
@@ -809,7 +802,7 @@ fn prime_lsmas_indices(
 /// message. vspipe prints the reason on its last line ("Python
 /// exception: ...", "vapoursynth.Error: ..."); start there when present,
 /// never going back further than six lines. Returns "" when nothing was
-/// captured, so the caller can fall back to `metric_plugin_hint` - the
+/// captured, so the caller can fall back to `METRICS_PLUGIN_HINT` - the
 /// hint alone misattributed an LSMAS index race to a missing plugin.
 fn stderr_tail(lines: &[String]) -> String {
     if lines.is_empty() {
@@ -826,18 +819,6 @@ fn stderr_tail(lines: &[String]) -> String {
     }
     .max(n.saturating_sub(6));
     lines[start..].join(" | ")
-}
-
-/// The VShip GPU metric needs `libvship.dll` in the runtime VapourSynth
-/// plugin folder (installed by `refresh_vapoursynth_plugins`).
-fn vship_plugin_installed(vs_root: &Path) -> bool {
-    vs_root
-        .join("lib")
-        .join("site-packages")
-        .join("vapoursynth")
-        .join("plugins")
-        .join("libvship.dll")
-        .is_file()
 }
 
 fn scoring_progress(done: u64, total: u64, started: &Instant) -> WorkerEvent {
@@ -952,8 +933,7 @@ fn run_metrics_single(
             let tail = stderr_tail(&err_lines);
             if tail.is_empty() {
                 Err(format!(
-                    "metrics pass exited with {s} - {}",
-                    metric_plugin_hint(ctx.settings.boost.metric)
+                    "metrics pass exited with {s} - {METRICS_PLUGIN_HINT}"
                 ))
             } else {
                 Err(format!("metrics pass exited with {s}: {tail}"))
@@ -1110,7 +1090,7 @@ fn run_metrics_parallel(
     let first_error = failed.map(|(i, msg)| {
         let tail = stderr_tail(err_bufs[i].lock().unwrap().as_slice());
         if tail.is_empty() {
-            format!("{msg} - {}", metric_plugin_hint(ctx.settings.boost.metric))
+            format!("{msg} - {METRICS_PLUGIN_HINT}")
         } else {
             format!("{msg}: {tail}")
         }
@@ -1176,19 +1156,18 @@ fn zones_from_cache(ctx: &BoostContext, analysis: &Analysis) -> Option<Vec<Zone>
     if zones.is_empty() {
         return None;
     }
-    let (global_avg, _) =
-        aggregate(&frame_scores[..(analysis.nframes as usize).min(frame_scores.len())]);
+    let global_median =
+        median(&frame_scores[..(analysis.nframes as usize).min(frame_scores.len())]);
     (ctx.send)(WorkerEvent::EncodeLine(format!(
-        "Auto-Boost: reusing the cached analysis ({} scenes, scored at CRF {} with {} - the fast pass and the scoring are skipped)",
+        "Auto-Boost: reusing the cached analysis ({} scenes, scored at CRF {} with XPSNR - the fast pass and the scoring are skipped)",
         analysis.keyframes.len(),
         analysis.crf,
-        boost.metric.as_str(),
     )));
     (ctx.send)(WorkerEvent::EncodeLine(
         "Auto-Boost 3/4: generating CRF zones".to_string(),
     ));
     (ctx.send)(WorkerEvent::EncodeLine(format!(
-        "Auto-Boost: {} scenes, {} ({global_avg:.2} mean score)",
+        "Auto-Boost: {} scenes, {} ({global_median:.2} median score)",
         analysis.keyframes.len(),
         zones_summary(&zones)
     )));
@@ -1318,8 +1297,7 @@ pub fn run_stages(
         // buffers) is the hard safety ceiling, see
         // boost::gpu_denoise_scoring_jobs and docs/scoring-parallel-vship.md.
         let gpu_filter = ctx.settings.filters.denoise.enabled;
-        let gpu_metric = boost.metric == BoostMetric::Ssimulacra2Gpu;
-        let vram_free_mib = if gpu_filter && !gpu_metric {
+        let vram_free_mib = if gpu_filter {
             essencoder_runner::dedicated_gpu_free_mib()
         } else {
             None
@@ -1343,7 +1321,6 @@ pub fn run_stages(
             &ctx.settings.filters,
             ctx.dims.0,
             ctx.dims.1,
-            boost.metric,
             step,
             budget,
         );
@@ -1367,9 +1344,7 @@ pub fn run_stages(
             2 => "every 2nd frame".to_string(),
             n => format!("every {n}th frame"),
         };
-        let worker_words = if gpu_metric {
-            " (GPU streams)".to_string()
-        } else if gpu_filter {
+        let worker_words = if gpu_filter {
             let vram = match vram_free_mib {
                 Some(v) => format!("VRAM {v} MiB free"),
                 None => "VRAM unknown".to_string(),
@@ -1384,8 +1359,7 @@ pub fn run_stages(
             String::new()
         };
         (ctx.send)(WorkerEvent::EncodeLine(format!(
-            "Auto-Boost 2/4: scoring with {} ({step_words}){worker_words}",
-            boost.metric.as_str(),
+            "Auto-Boost 2/4: scoring with XPSNR ({step_words}){worker_words}"
         )));
         (ctx.send)(WorkerEvent::EncodeLine(format!(
             "Auto-Boost: per-worker VapourSynth budget {threads} threads, {cache_mib} MiB cache (of {ram_mib} MiB RAM, {cores} cores)"
@@ -1414,7 +1388,6 @@ pub fn run_stages(
         if let Some(key) = &cache_key {
             let samples = scores_from_props_json(
                 &std::fs::read_to_string(&props).map_err(|e| format!("reading props.json: {e}"))?,
-                boost.metric,
             )?;
             let analysis = Analysis {
                 nframes: state.nframes,
@@ -1456,7 +1429,7 @@ pub fn run_stages(
     };
     let props_text = std::fs::read_to_string(&props)
         .map_err(|e| format!("reading props.json: {e} (re-run the job to redo the metrics)"))?;
-    let samples = scores_from_props_json(&props_text, boost.metric)?;
+    let samples = scores_from_props_json(&props_text)?;
     if samples.is_empty() {
         return Err("the metrics file has no scores".to_string());
     }
@@ -1484,9 +1457,9 @@ pub fn run_stages(
     if zones.is_empty() {
         return Err("zone generation produced no zones".to_string());
     }
-    let (global_avg, _) = aggregate(&frame_scores[..(nframes as usize).min(frame_scores.len())]);
+    let global_median = median(&frame_scores[..(nframes as usize).min(frame_scores.len())]);
     (ctx.send)(WorkerEvent::EncodeLine(format!(
-        "Auto-Boost: {} scenes, {} ({global_avg:.2} mean score)",
+        "Auto-Boost: {} scenes, {} ({global_median:.2} median score)",
         keyframes.len(),
         zones_summary(&zones)
     )));
@@ -1503,8 +1476,6 @@ const FASTPASS_NO_VS_MSG: &str =
     "Auto-Boost with filters needs VapourSynth - run scripts\\install-vapoursynth.ps1";
 const METRICS_NO_VS_MSG: &str =
     "Auto-Boost needs VapourSynth with the vs-zip plugin - run scripts\\install-vapoursynth.ps1";
-const METRICS_NO_VSHIP_MSG: &str =
-    "SSIMULACRA2 (GPU) needs the VShip plugin - install it on the Tools page (or switch the metric to a CPU one)";
 
 #[cfg(test)]
 mod tests {

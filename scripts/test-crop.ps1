@@ -164,7 +164,7 @@ $job3 = @"
         "container": "WebM",
         "rate_control": "Crf",
         "crf": 30.0,
-        "boost": { "enabled": true, "fast_speed": "Faster", "metric": "Xpsnr", "aggressive": false, "unshackle": false },
+        "boost": { "enabled": true, "fast_speed": "Faster", "aggressive": false, "unshackle": false },
         "filters": { "crop": { "left": 0, "top": 140, "right": 0, "bottom": 140 } }
       },
       "state": { "state": "queued" }

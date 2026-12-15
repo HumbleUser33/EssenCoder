@@ -3,6 +3,20 @@
 Measured 2026-12-11, probe `scripts/probe-boost-crf-reuse.ps1`, raw report
 `Test-samples\bench\boost-crf-report.md`.
 
+> **Scope note (2026-12-15):** this page measured the **v2.0** maths. There a
+> scene's correction was a **ratio** (`scene / global`) turned into quarters,
+> so the CRF sensitivity came from the *divisor*: the same dB gap produced a
+> different CRF at a different absolute level. Auto-Boost v2.1
+> (`docs/auto-boost-v21.md`) corrects by an absolute **difference**
+> `(global median - scene median) x 4`, which makes the mapping level-free -
+> and also much steeper: 4 CRF per dB against roughly 0.8 CRF per dB at
+> XPSNR 25 with the old formula, so the same gap drift moves the zones five
+> times as far. A uniform dB shift still cancels (it cancels in a difference
+> too), so the protocol below stays valid; only the question "how far do the
+> per-scene gaps move" has to be answered again under the new multiplier.
+> The verdict below is kept as the record of what was measured, and the cache
+> carries `ALGO_VERSION`, so v2.0 entries are never served to v2.1 either way.
+
 ## Why this matters
 
 An Auto-Boost analysis cache must know what it may reuse. The fast pass is

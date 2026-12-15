@@ -1,8 +1,7 @@
-//! Auto-Boost page: the quality-consistency pipeline (fast pass, metric
+//! Auto-Boost page: the quality-consistency pipeline (fast pass, XPSNR
 //! scoring, CRF zone generation) settings.
 
 use eframe::egui;
-use essencoder_core::boost::BoostMetric;
 use essencoder_core::encode::{RateControl, Speed};
 
 use super::EssenCoderApp;
@@ -10,9 +9,9 @@ use super::EssenCoderApp;
 /// Label for the Auto-Boost scoring precision combo.
 fn sample_step_label(step: u32) -> String {
     match step {
-        1 => "every frame".to_string(),
+        1 => "every frame (upstream v2.1)".to_string(),
         2 => "every 2nd frame".to_string(),
-        n => format!("1 in {n} (upstream default)"),
+        n => format!("1 in {n}"),
     }
 }
 
@@ -26,13 +25,10 @@ fn available_cores() -> usize {
     })
 }
 
-/// Label for the scoring-workers combo: shows what "auto" means right
-/// now, and what the GPU metric forces. A manual (non-zero) count always
-/// shows as that number - the GPU denoiser honours it, under the VRAM cap.
-fn scoring_jobs_label(jobs: u32, cores: usize, gpu_metric: bool, gpu_denoise: bool) -> String {
-    if gpu_metric {
-        return "1 (the GPU does the work)".to_string();
-    }
+/// Label for the scoring-workers combo: shows what "auto" means right now.
+/// A manual (non-zero) count always shows as that number - the GPU
+/// denoiser honours it, under the VRAM cap.
+fn scoring_jobs_label(jobs: u32, cores: usize, gpu_denoise: bool) -> String {
     match jobs {
         0 if gpu_denoise => format!(
             "auto ({} - no measured gain past 1 with FFT3D, raise on many-core CPUs)",
@@ -87,6 +83,15 @@ impl EssenCoderApp {
                              on the denoised/filtered version, exactly what is encoded.",
                         );
                     ui.weak("(CRF only)");
+                    ui.weak(
+                        "v2.1 maths: XPSNR scoring, per-scene median vs the global median",
+                    )
+                        .on_hover_text(
+                            "Upstream Auto-Boost-Essential v2.1 dropped SSIMULACRA2 (no gain\n\
+                             over XPSNR, much slower) and replaced the mean + 15th percentile\n\
+                             by plain medians. EssenCoder follows it; docs/auto-boost-v21.md\n\
+                             keeps the details and what we measure differently.",
+                        );
                 });
 
                 if self.encode.settings.boost.enabled {
@@ -113,36 +118,16 @@ impl EssenCoderApp {
                                 });
                             ui.end_row();
 
-                            ui.label("Metric").on_hover_text(
-                                "How each scene is scored against the source.\n\
-                                 XPSNR: author's default, calibrated for bitrate allocation and\n\
-                                 crazy fast via vs-zip. SSIMULACRA2: more perceptual, but reacts\n\
-                                 nervously to film grain. SSIMULACRA2 (GPU): the same metric\n\
-                                 computed by VShip on the graphics card (Vulkan) - much faster\n\
-                                 than the CPU one, needs the VShip plugin (Tools page).",
-                            );
-                            egui::ComboBox::from_id_salt("boost_metric_combo")
-                                .selected_text(self.encode.settings.boost.metric.as_str())
-                                .show_ui(ui, |ui| {
-                                    for metric in BoostMetric::ALL {
-                                        ui.selectable_value(
-                                            &mut self.encode.settings.boost.metric,
-                                            metric,
-                                            metric.as_str(),
-                                        );
-                                    }
-                                });
-                            ui.end_row();
-
                             ui.label("Scoring precision")
                                 .on_hover_text(
-                                    "How many frames the scoring stage measures: one every\n\
-                                     3 frames (the upstream algorithm's default) every 2, or\n\
-                                     every frame. Denser scoring is slightly more accurate\n\
-                                     on short or mixed scenes and costs proportionally more\n\
-                                     on the scoring stage only - the final encode is\n\
-                                     unaffected. Applies to new analysis runs (a resumed\n\
-                                     job keeps the step of its existing scores).",
+                                    "How many frames the scoring stage measures with XPSNR:\n\
+                                     every frame (what upstream v2.1 does), every 2nd, or\n\
+                                     1 in 3. Each scene is then judged by the MEDIAN of the\n\
+                                     frames it holds, which barely moves when frames are\n\
+                                     skipped - so the coarser steps cost much less time for\n\
+                                     nearly the same zones. Only the scoring stage pays; the\n\
+                                     final encode is unaffected. Applies to new analysis runs\n\
+                                     (a resumed job keeps the step of its existing scores).",
                                 );
                             egui::ComboBox::from_id_salt("boost_step_combo")
                                 .selected_text(sample_step_label(
@@ -167,20 +152,17 @@ impl EssenCoderApp {
                                      unaffected. Each worker re-decodes the source, so they\n\
                                      share the cores and their memory budget is split; the cap\n\
                                      is 8 because past that decoding and RAM stop paying off.\n\
-                                     Forced to 1 for the GPU metric. With FFT3D denoise on,\n\
-                                     auto uses 2: measured, throughput is flat past that while\n\
-                                     each worker eats ~2 GB of OpenCL buffers at 4K. A manual\n\
+                                     With FFT3D denoise on, auto\n\
+                                     auto uses 1: measured, a second worker gains nothing\n\
+                                     while each one eats ~2 GB of OpenCL buffers at 4K. A manual\n\
                                      count is honoured (VRAM permitting) - some sessions do\n\
                                      keep scaling.",
                                 );
-                            let gpu_metric =
-                                self.encode.settings.boost.metric == BoostMetric::Ssimulacra2Gpu;
                             let gpu_denoise = self.encode.settings.filters.denoise.enabled;
                             egui::ComboBox::from_id_salt("boost_jobs_combo")
                                 .selected_text(scoring_jobs_label(
                                     self.encode.settings.boost.scoring_jobs,
                                     available_cores(),
-                                    gpu_metric,
                                     gpu_denoise,
                                 ))
                                 .show_ui(ui, |ui| {
@@ -189,7 +171,6 @@ impl EssenCoderApp {
                                             scoring_jobs_label(
                                                 0,
                                                 available_cores(),
-                                                gpu_metric,
                                                 gpu_denoise,
                                             )
                                         } else {
@@ -287,9 +268,10 @@ impl EssenCoderApp {
                             ui.label("Corrections");
                             ui.checkbox(&mut self.encode.settings.boost.aggressive, "aggressive")
                                 .on_hover_text(
-                                    "Doubles the CRF correction (multiplier 20 -> 40 in the maths).\n\
-                                     Enable only if scenes still visibly lag behind after a normal\n\
-                                     boost. Author's default: off.",
+                                    "Steeper CRF correction (multiplier 4 -> 5) and a wider\n\
+                                     range per scene (+-8 instead of +-5 CRF). Enable only if\n\
+                                     scenes still visibly lag behind after a normal boost.\n\
+                                     Author's default: off.",
                                 );
                             ui.end_row();
 
@@ -326,7 +308,7 @@ impl EssenCoderApp {
 
                 if self.encode.settings.boost.enabled {
                     let boost_hint = if self.encode.settings.rate_control == RateControl::Crf {
-                        "Encodes a fast analysis pass first, scores each scene against the source, then shifts that scene's CRF around your base value: hard scenes get more bits, easy ones fewer. The analysis files stay in a '<name>.abtemp' folder next to the output, so a cancelled job resumes where it stopped. A finished analysis is also cached (data/boostcache) - re-encoding the same source at another CRF or profile starts straight at the encode; force a redo with the box above, and the Tools page lists or clears the caches. Needs the vs-zip plugin (Tools page / install script); 'SSIMULACRA2 (GPU)' also needs VShip (Tools page)."
+                        "Encodes a fast analysis pass first, scores each scene against the source with XPSNR, then shifts that scene's CRF around your base value: hard scenes get more bits, easy ones fewer. The analysis files stay in a '<name>.abtemp' folder next to the output, so a cancelled job resumes where it stopped. A finished analysis is also cached (data/boostcache) - re-encoding the same source at another CRF or profile starts straight at the encode; force a redo with the box above, and the Tools page lists or clears the caches. Needs the vs-zip plugin (Tools page / install script)."
                     } else {
                         "Auto-Boost only works with CRF rate control - switch 'Rate control' back to CRF on the AV1 page or turn it off."
                     };
@@ -349,19 +331,14 @@ mod tests {
         // Bug (2026-12-08): with FFT3D on, the combo text stayed on the
         // "auto ..." label whatever the user picked - the gpu_denoise
         // branch returned before consulting the selected value.
-        assert_eq!(scoring_jobs_label(1, 16, false, true), "1");
-        assert_eq!(scoring_jobs_label(4, 16, false, true), "4");
+        assert_eq!(scoring_jobs_label(1, 16, true), "1");
+        assert_eq!(scoring_jobs_label(4, 16, true), "4");
         // "auto" keeps its explained form in both sizing regimes (the FFT3D
         // default dropped 2 -> 1: the real jobs showed no gain past one).
         assert_eq!(
-            scoring_jobs_label(0, 16, false, true),
+            scoring_jobs_label(0, 16, true),
             "auto (1 - no measured gain past 1 with FFT3D, raise on many-core CPUs)"
         );
-        assert_eq!(scoring_jobs_label(0, 16, false, false), "auto (8)");
-        // The GPU metric's forced display wins over everything.
-        assert_eq!(
-            scoring_jobs_label(4, 16, true, true),
-            "1 (the GPU does the work)"
-        );
+        assert_eq!(scoring_jobs_label(0, 16, false), "auto (8)");
     }
 }

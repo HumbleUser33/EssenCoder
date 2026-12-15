@@ -1,16 +1,30 @@
 //! Auto-Boost-Essential quality-consistency pipeline (pure logic).
 //!
 //! The maths follows the upstream script
-//! <https://github.com/nekotrix/auto-boost-algorithm> (MIT): encode a fast
-//! pass, read its keyframes as scene boundaries, score every frame against
-//! the source (XPSNR or SSIMULACRA2), then move each scene's CRF away from
-//! the base value proportionally to how much its 15th-percentile score
-//! deviates from the global average. This module is only the calculation:
-//! the app drives the actual child processes.
+//! <https://github.com/nekotrix/auto-boost-algorithm> (MIT) at **v2.1**
+//! (2026-12-09): encode a fast pass, read its keyframes as scene
+//! boundaries, score every frame against the source with **XPSNR**, then
+//! move each scene's CRF away from the base value proportionally to how
+//! much the scene's **median** score deviates from the global median:
+//! `(global_median - scene_median) * 4`, clamped to +-5 (8 aggressive,
+//! 10 unshackled), rounded to quarter CRF steps, final CRF bounded to the
+//! encoder's 1..=70. This module is only the calculation: the app drives
+//! the actual child processes.
+//!
+//! What v2.1 changed over the v2.0 port this file used to follow
+//! (read from the upstream source, `Auto-Boost-Essential.py` v2.1):
+//! - SSIMULACRA2 is gone upstream ("wasn't showing benefits over xpsnr
+//!   anymore, yet noticeably slower"), so the metric choice is gone here
+//!   too: the zone maths works in absolute dB (`ecart × multiplier`), and
+//!   an SSIMULACRA2 number on a different scale would produce nonsense.
+//! - the 15th percentile and the mean became a plain **median** (per scene
+//!   and globally), which is also what makes sampling safe for us;
+//! - every XPSNR plane is capped at [`XPSNR_PLANE_CAP`] dB before
+//!   weighting, and the resulting CRF is clamped to 1..=70.
 //!
 //! Metric facts verified on the bundled tools (2026-12):
 //! - `vspipe -j props.json script.vpy --` writes one JSON object of frame
-//!   properties per frame; vs-zip exposes `XPSNR_Y/U/V` and `SSIMULACRA2`
+//!   properties per frame; vs-zip exposes `XPSNR_Y/XPSNR_U/XPSNR_V`
 //!   (value `null` where the maths produced infinity).
 //! - `ffprobe -skip_frame nokey -show_entries frame=pts` lists the keyframe
 //!   frame numbers of the fast-pass IVF.
@@ -19,38 +33,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::encode::{format_quarter, Speed, Zone};
 
-/// Frames evaluated per metric sample (`clip[::N]`, upstream skips 2 of 3).
+/// Frames evaluated per metric sample (`clip[::N]`).
+///
+/// Upstream v2.1 scores **every** frame: the sampling that v2.0 did here
+/// (`clip[::3]`) disappeared with the new maths. We keep it as a speed
+/// knob because scoring is the dominant Auto-Boost cost on a feature
+/// (`docs/scoring-parallel-vship.md`), and v2.1's reference is a
+/// **median** - robust to sampling in a way the old 15th percentile was
+/// not. The step/precision trade-off is measured in
+/// `docs/auto-boost-v21.md`.
 pub(crate) const METRIC_SAMPLE_STEP: u64 = 3;
-
-/// Perceptual metric used to score the fast pass.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub enum BoostMetric {
-    /// vs-zip `XPSNR` (fast; the upstream default).
-    #[default]
-    Xpsnr,
-    /// vs-zip `SSIMULACRA2` (slower, finer on grainy content).
-    Ssimulacra2,
-    /// VShip `SSIMULACRA2` (GPU, Vulkan; the upstream `--ssimu2 gpu`
-    /// path). Same metric as vs-zip, published as the `_SSIMULACRA2`
-    /// frame property.
-    Ssimulacra2Gpu,
-}
-
-impl BoostMetric {
-    pub const ALL: [BoostMetric; 3] = [
-        BoostMetric::Xpsnr,
-        BoostMetric::Ssimulacra2,
-        BoostMetric::Ssimulacra2Gpu,
-    ];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            BoostMetric::Xpsnr => "XPSNR",
-            BoostMetric::Ssimulacra2 => "SSIMULACRA2",
-            BoostMetric::Ssimulacra2Gpu => "SSIMULACRA2 (GPU)",
-        }
-    }
-}
 
 /// Upper bound on parallel scoring workers (each vspipe decodes the
 /// source and the fast pass itself; more is memory for no gain).
@@ -73,12 +65,15 @@ pub const GPU_SCORING_AUTO_WORKERS: usize = 1;
 #[serde(default)]
 pub struct AutoBoostSettings {
     pub enabled: bool,
-    /// Speed of the analysis pass. Upstream only accepts medium/fast/faster;
-    /// slower choices are clamped up.
+    /// Speed of the analysis encode (EssenCoder's own knob: upstream v2.1
+    /// runs its fast pass at `--preset 10`, which `--speed` would override,
+    /// so that variant needs its own option - see docs/auto-boost-v21.md).
+    /// Slower choices are clamped up: an analysis is never worth a slow pass.
     pub fast_speed: Speed,
-    pub metric: BoostMetric,
-    /// Frames scored per metric sample (`clip[::N]`). Upstream uses 3;
-    /// 2 or 1 are more precise (and slower) on short or mixed scenes.
+    /// Frames scored per metric sample (`clip[::N]`). Upstream v2.1 scores
+    /// every frame (1); 2 or 3 trade a little precision for a lot of time.
+    /// The removed `metric` field of earlier versions needs no migration:
+    /// serde ignores the key of an old `settings.json` / profile / job file.
     pub sample_step: u32,
     /// Parallel scoring processes (vspipe workers over frame ranges).
     /// Default **1**: the measured pipelines plateau at one worker for
@@ -101,9 +96,10 @@ pub struct AutoBoostSettings {
     /// against memory - with FFT3D each worker loads ~2 GiB of device
     /// buffers at 4K, so an ambitious count can exhaust VRAM or RAM.
     pub fastpass_workers: u32,
-    /// Doubles the correction factor (stronger CRF swings).
+    /// Stronger correction: multiplier 5 instead of 4, and CRF moves of
+    /// up to +-8 instead of +-5 (upstream `--aggressive`).
     pub aggressive: bool,
-    /// Allows CRF moves of +-10 instead of +-5.
+    /// Allows CRF moves of +-10 instead of +-5 (upstream `--unshackle`).
     pub unshackle: bool,
     /// One-shot checkbox from the Auto-Boost page: the encode that
     /// starts (or the job that gets queued) while it is on skips the
@@ -122,7 +118,6 @@ impl Default for AutoBoostSettings {
         Self {
             enabled: false,
             fast_speed: Speed::Faster,
-            metric: BoostMetric::Xpsnr,
             sample_step: METRIC_SAMPLE_STEP as u32,
             scoring_jobs: 1,
             fastpass_parallel: false,
@@ -154,14 +149,10 @@ impl AutoBoostSettings {
     }
 
     /// Effective number of scoring worker processes: `detected_cores`
-    /// for auto (0), user values clamped to 1..`MAX_SCORING_JOBS`, and
-    /// always 1 for the GPU metric (VShip runs its own GPU streams).
-    /// A GPU denoiser in the chain is sized separately, by
-    /// [`AutoBoostSettings::gpu_denoise_scoring_jobs`].
+    /// for auto (0), user values clamped to 1..`MAX_SCORING_JOBS`.
+    /// (Earlier versions also forced a single worker for the GPU metric -
+    /// VShip ran its own streams; with XPSNR only, that case is gone.)
     pub fn scoring_jobs_resolved(self, detected_cores: usize) -> usize {
-        if self.metric == BoostMetric::Ssimulacra2Gpu {
-            return 1;
-        }
         self.wanted_scoring_jobs(detected_cores)
     }
 
@@ -199,9 +190,6 @@ impl AutoBoostSettings {
         let mut wanted = self.wanted_scoring_jobs(detected_cores);
         if self.scoring_jobs == 0 {
             wanted = wanted.min(GPU_SCORING_AUTO_WORKERS);
-        }
-        if self.metric == BoostMetric::Ssimulacra2Gpu {
-            return 1; // VShip itself owns the GPU streams.
         }
         let Some(free) = vram_free_mib.filter(|f| *f >= 1536) else {
             return 1;
@@ -381,85 +369,82 @@ pub fn count_props_frames(text: &str) -> u64 {
         .count() as u64
 }
 
-/// Combines the three XPSNR planes the way upstream does: convert to MSE
-/// (max value 255), weight `(4*Y + U + V) / 6`, back to dB.
+/// Every XPSNR plane is capped at this many dB before weighting, exactly
+/// like upstream v2.1 (`min(score, 60.0)`). It keeps a near-perfect frame
+/// (an identical pair gives an infinite XPSNR, which vs-zip reports as
+/// `null`) from pulling a scene's median out of the usable range.
+pub(crate) const XPSNR_PLANE_CAP: f64 = 60.0;
+
+/// Combines the three XPSNR planes the way upstream v2.1 does: cap each
+/// plane at [`XPSNR_PLANE_CAP`] dB, convert to MSE, weight
+/// `(4*Y + U + V) / 6`, back to dB.
 pub(crate) fn weighted_xpsnr(y: f64, u: f64, v: f64) -> f64 {
-    let max_sq = 255.0_f64 * 255.0;
-    let mse_y = max_sq / 10f64.powf(y / 10.0);
-    let mse_u = max_sq / 10f64.powf(u / 10.0);
-    let mse_v = max_sq / 10f64.powf(v / 10.0);
-    let weighted = (4.0 * mse_y + mse_u + mse_v) / 6.0;
-    10.0 * (max_sq / weighted).log10()
+    let capped = |s: f64| s.min(XPSNR_PLANE_CAP);
+    let weighted = (4.0 * 10f64.powf(-capped(y) / 10.0)
+        + 10f64.powf(-capped(u) / 10.0)
+        + 10f64.powf(-capped(v) / 10.0))
+        / 6.0;
+    -10.0 * weighted.log10()
 }
 
-/// The 15th percentile used by upstream, i.e. Python
-/// `statistics.quantiles(sorted, n=100)[14]` with the default exclusive
-/// method: virtual 1-based position `15 * (len + 1) / 100`, linearly
-/// interpolated, and linearly extrapolated past the first/last point when
-/// the position falls outside the data (this happens for scenes under 7
-/// frames - verified against Python 3.12).
-pub(crate) fn exclusive_p15(sorted: &[f64]) -> f64 {
-    match sorted.len() {
-        0 => 0.0,
-        1 => sorted[0],
-        n => {
-            let pos = 15.0 * (n as f64 + 1.0) / 100.0;
-            let n = n as f64;
-            if pos <= 1.0 {
-                sorted[0] + (pos - 1.0) * (sorted[1] - sorted[0])
-            } else if pos >= n {
-                sorted[n as usize - 1]
-                    + (pos - n) * (sorted[n as usize - 1] - sorted[n as usize - 2])
-            } else {
-                let j = pos.floor() as usize; // 1-based slot -> indices j-1, j
-                let frac = pos - j as f64;
-                sorted[j - 1] + frac * (sorted[j] - sorted[j - 1])
-            }
-        }
-    }
-}
-
-/// Upstream aggregation of one scene (or all frames): negative scores are
-/// clamped to 0, then mean and 15th percentile are computed.
-/// Returns `(average, p15)`.
-pub fn aggregate(scores: &[f64]) -> (f64, f64) {
+/// The reference upstream v2.1 uses for one scene **and** for the whole
+/// encode: the median (Python `statistics.median` - the middle value, or
+/// the mean of the two middle ones for an even count). Unlike the old
+/// mean + 15th percentile pair, a median needs no clamping of negative
+/// or extreme scores. An empty slice is 0.0 (no scene, no adjustment).
+pub fn median(scores: &[f64]) -> f64 {
     if scores.is_empty() {
-        return (0.0, 0.0);
+        return 0.0;
     }
-    let mut sorted: Vec<f64> = scores
-        .iter()
-        .map(|s| if *s < 0.0 { 0.0 } else { *s })
-        .collect();
-    let average = sorted.iter().sum::<f64>() / sorted.len() as f64;
+    let mut sorted: Vec<f64> = scores.to_vec();
     sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    (average, exclusive_p15(&sorted))
+    let mid = sorted.len() / 2;
+    if sorted.len() % 2 == 1 {
+        sorted[mid]
+    } else {
+        (sorted[mid - 1] + sorted[mid]) / 2.0
+    }
 }
 
-/// Final CRF of one scene, following the upstream formula:
-/// `adjustment = ceil((1 - scene_p15 / global_avg) * multiplier * 4) / 4`
-/// (multiplier 20, 40 when aggressive), `new_crf = base - adjustment`,
-/// adjustment clamped to +-5 (or +-10 when unshackled).
-pub(crate) fn zone_crf(
-    scene_p15: f64,
-    global_average: f64,
+/// The quarter-step rounding of upstream v2.1, `round(x * 4) / 4` with
+/// Python's round-half-to-even (`0.125 -> 0.0`, `0.375 -> 0.5`).
+fn quarter_round(value: f64) -> f64 {
+    (value * 4.0).round_ties_even() / 4.0
+}
+
+/// Final CRF of one scene, the upstream v2.1 formula:
+/// `adjustment = (global_median - scene_median) * multiplier` (4.0, or 5.0
+/// when `aggressive`), clamped to +-5 (+-8 aggressive, +-10 when
+/// `unshackle`), rounded to quarter CRF steps, then
+/// `new_crf = base_crf - adjustment` bounded to the encoder's 1..=70
+/// (the same legal CRF range as `--cqp`).
+///
+/// Note this is a plain **difference** of dB scores, where v2.0 used a
+/// ratio: the measured consequence for the analysis cache is in
+/// `docs/auto-boost-v21.md`.
+pub(crate) fn scene_crf(
+    scene_median: f64,
+    global_median: f64,
     base_crf: f64,
     aggressive: bool,
     unshackle: bool,
 ) -> f64 {
-    if global_average <= 0.0 {
-        return base_crf;
-    }
-    let multiplier = if aggressive { 40.0 } else { 20.0 };
-    let adjustment = ((1.0 - scene_p15 / global_average) * multiplier * 4.0).ceil() / 4.0;
-    let limit = if unshackle { 10.0 } else { 5.0 };
-    if adjustment < -limit {
-        base_crf + limit
-    } else if adjustment > limit {
-        base_crf - limit
+    let multiplier = if aggressive { 5.0 } else { 4.0 };
+    let limit = if unshackle {
+        10.0
+    } else if aggressive {
+        8.0
     } else {
-        base_crf - adjustment
-    }
+        5.0
+    };
+    let raw = (global_median - scene_median) * multiplier;
+    let adjustment = quarter_round(raw.clamp(-limit, limit));
+    (base_crf - adjustment).clamp(CRF_RANGE.0, CRF_RANGE.1)
 }
+
+/// The CRF bounds upstream v2.1 clamps every zone to (`max(1.0,
+/// min(70.0, ...))`).
+const CRF_RANGE: (f64, f64) = (1.0, 70.0);
 
 /// Expands per-sample scores back to per-frame (`clip[::step]` was used):
 /// each sample covers `step` frames.
@@ -490,7 +475,7 @@ pub fn generate_zones(
         return Vec::new();
     }
     let last_frame = nframes as usize;
-    let (global_average, _) = aggregate(&frame_scores[..last_frame.min(frame_scores.len())]);
+    let global_median = median(&frame_scores[..last_frame.min(frame_scores.len())]);
     let mut zones = Vec::with_capacity(keyframes.len());
     for (i, &start) in keyframes.iter().enumerate() {
         if start >= nframes {
@@ -505,12 +490,16 @@ pub fn generate_zones(
         if slice.is_empty() {
             continue;
         }
-        let (_, p15) = aggregate(slice);
-        let quality = zone_crf(p15, global_average, base_crf, aggressive, unshackle);
         zones.push(Zone {
             start,
             end: end - 1,
-            quality: (quality * 4.0).round() / 4.0,
+            quality: scene_crf(
+                median(slice),
+                global_median,
+                base_crf,
+                aggressive,
+                unshackle,
+            ),
         });
     }
     zones
@@ -553,10 +542,11 @@ pub fn parse_vspipe_progress(line: &str) -> Option<(u64, u64)> {
     Some((done, total))
 }
 
-/// Extracts per-frame metric scores from the JSON written by `vspipe -j`.
-/// Infinity arrives as `null` and becomes 100.0, exactly like upstream maps
-/// an "inf" XPSNR property.
-pub fn scores_from_props_json(json_text: &str, metric: BoostMetric) -> Result<Vec<f64>, String> {
+/// Extracts the per-frame XPSNR scores from the JSON written by `vspipe -j`.
+/// An infinite score (an identical frame pair) arrives as `null` and
+/// becomes [`XPSNR_PLANE_CAP`], the value upstream's `min(score, 60)` cap
+/// would give it.
+pub fn scores_from_props_json(json_text: &str) -> Result<Vec<f64>, String> {
     let frames: Vec<serde_json::Value> =
         serde_json::from_str(json_text).map_err(|e| format!("metric json: {e}"))?;
     let mut scores = Vec::with_capacity(frames.len());
@@ -566,21 +556,14 @@ pub fn scores_from_props_json(json_text: &str, metric: BoostMetric) -> Result<Ve
                 Some(serde_json::Value::Number(n)) => n
                     .as_f64()
                     .ok_or_else(|| format!("frame {i}: {key} is not a float")),
-                Some(serde_json::Value::Null) => Ok(100.0),
+                Some(serde_json::Value::Null) => Ok(XPSNR_PLANE_CAP),
                 _ => Err(format!("frame {i}: missing {key}")),
             }
         };
-        match metric {
-            BoostMetric::Xpsnr => {
-                let y = number("XPSNR_Y")?;
-                let u = number("XPSNR_U")?;
-                let v = number("XPSNR_V")?;
-                scores.push(weighted_xpsnr(y, u, v));
-            }
-            BoostMetric::Ssimulacra2 => scores.push(number("SSIMULACRA2")?),
-            // VShip (GPU) uses the underscored property name.
-            BoostMetric::Ssimulacra2Gpu => scores.push(number("_SSIMULACRA2")?),
-        }
+        let y = number("XPSNR_Y")?;
+        let u = number("XPSNR_U")?;
+        let v = number("XPSNR_V")?;
+        scores.push(weighted_xpsnr(y, u, v));
     }
     Ok(scores)
 }
@@ -668,10 +651,12 @@ mod tests {
 
     #[test]
     fn a_job_file_written_before_force_new_loads_with_it_off() {
-        // Old job/profile JSON never mentions the field - the container's
-        // #[serde(default)] must fill in false, never fail to parse.
+        // Old job/profile JSON never mentions force_new - the container's
+        // #[serde(default)] must fill in false, never fail to parse. It also
+        // still carries the `metric` key of the versions that had a metric
+        // choice: a dropped field must be ignored, not an error.
         let s: AutoBoostSettings =
-            serde_json::from_str(r#"{"enabled": true, "metric": "Xpsnr"}"#).unwrap();
+            serde_json::from_str(r#"{"enabled": true, "metric": "Ssimulacra2"}"#).unwrap();
         assert!(s.enabled);
         assert!(!s.force_new);
     }
@@ -681,83 +666,105 @@ mod tests {
     }
 
     #[test]
-    fn p15_matches_python_statistics_quantiles() {
-        // Reference values computed with Python 3.12
-        // `statistics.quantiles(sorted, n=100)[14]`.
-        assert_eq!(exclusive_p15(&[]), 0.0);
-        assert_eq!(exclusive_p15(&[5.0]), 5.0);
+    fn median_matches_python_statistics_median() {
+        assert_eq!(median(&[]), 0.0);
+        assert_eq!(median(&[5.0]), 5.0);
+        approx(median(&[1.0, 2.0, 3.0]), 2.0, "odd count");
         approx(
-            exclusive_p15(&[1.0, 2.0, 3.0, 4.0]),
-            0.75,
-            "four points extrapolate below 1",
+            median(&[3.0, 1.0, 4.0, 2.0]),
+            2.5,
+            "even count averages the pair",
         );
         approx(
-            exclusive_p15(&[10.0, 20.0]),
-            4.5,
-            "extrapolation past first gap",
+            median(&[-5.0, 40.0, 41.0, 42.0, 43.0]),
+            41.0,
+            "outliers ignored",
         );
-        approx(
-            exclusive_p15(&(10..=29).step_by(2).map(|v| v as f64).collect::<Vec<f64>>()),
-            11.3,
-            "ten points",
-        );
-        let mut data = vec![
-            3.2, 8.1, 4.4, 9.9, 1.1, 7.7, 2.2, 6.6, 5.5, 0.0, 8.8, 3.3, 9.0, 2.5, 7.0, 4.0, 6.0,
-            1.5, 8.0, 5.0, 2.0, 9.5, 3.0, 6.5, 0.5, 7.5, 4.5, 8.5, 1.0, 5.8, 2.8, 9.2,
-        ];
-        data.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        approx(exclusive_p15(&data), 1.48, "32 points");
     }
 
     #[test]
-    fn aggregate_clamps_negative_scores() {
-        let (avg, p15) = aggregate(&[-5.0, -1.0, 0.0, 10.0]);
-        approx(avg, 2.5, "negatives count as zero");
-        assert!(p15 >= 0.0);
+    fn quarter_rounding_is_bankers_like_python_round() {
+        // Upstream: `round(adjustment * 4.0) / 4.0`, and Python's round()
+        // is half-to-even. 0.125 and 0.375 are exact in binary, so the tie
+        // is real, not a float accident.
+        approx(quarter_round(0.125), 0.0, "0.5 rounds to the even 0");
+        approx(quarter_round(0.375), 0.5, "1.5 rounds to the even 2");
+        approx(quarter_round(-0.125), 0.0, "negative tie");
+        approx(quarter_round(1.3), 1.25, "plain nearest");
     }
 
     #[test]
     fn weighted_xpsnr_matches_documented_formula() {
         // Identical planes: weighting is neutral.
-        let w = weighted_xpsnr(30.0, 30.0, 30.0);
-        approx(w, 30.0, "equal planes");
-        // Hand computation: mse = 255^2/10^(s/10), weighted = (4Y+U+V)/6,
-        // back to dB. For (20, 10, 30): mse = 650.25 / 6502.5 / 65.025,
-        // weighted = 1528.0875, score = 10*log10(65025/1528.0875).
-        let w = weighted_xpsnr(20.0, 10.0, 30.0);
-        approx(w, 16.289321377282636, "formula");
+        approx(weighted_xpsnr(30.0, 30.0, 30.0), 30.0, "equal planes");
+        // Upstream v2.1: (4*10^(-Y/10) + 10^(-U/10) + 10^(-V/10)) / 6,
+        // then -10*log10. Hand value for (20, 10, 30): 16.2893... dB
+        // (the same number the old 255^2 formulation produced - the
+        // factors cancel).
+        approx(
+            weighted_xpsnr(20.0, 10.0, 30.0),
+            16.289321377282636,
+            "formula",
+        );
     }
 
     #[test]
-    fn zone_crf_moves_and_clamps() {
-        // Scene scoring below average -> lower CRF (more bits).
-        let crf = zone_crf(20.0, 25.0, 30.0, false, false);
-        approx(crf, 26.0, "1 - 20/25 = 0.2 -> 4 quarters down");
-        // Better than average -> higher CRF (fewer bits). 33.75 instead of
-        // 34 because 1 - 30/25 is 0.19999... in IEEE-754, so ceil lands one
-        // quarter short: the upstream Python has the same float behaviour.
-        let crf = zone_crf(30.0, 25.0, 30.0, false, false);
-        approx(crf, 33.75, "0.2 above -> ~4 quarters up");
-        // Clamp at +-5 (normal) and +-10 (unshackled).
-        approx(zone_crf(0.0, 25.0, 30.0, false, false), 25.0, "clamped -5");
-        approx(zone_crf(50.0, 25.0, 30.0, false, false), 35.0, "clamped +5");
+    fn weighted_xpsnr_caps_every_plane_at_60_db() {
+        // A lossless plane (infinite XPSNR) must not run away: every plane
+        // is capped before weighting, so 1000 dB behaves like the cap.
         approx(
-            zone_crf(0.0, 25.0, 30.0, true, true),
+            weighted_xpsnr(1000.0, 20.0, 20.0),
+            weighted_xpsnr(60.0, 20.0, 20.0),
+            "luma plane capped",
+        );
+        approx(weighted_xpsnr(90.0, 90.0, 90.0), 60.0, "all planes capped");
+    }
+
+    #[test]
+    fn scene_crf_moves_clamps_and_bounds() {
+        // (global - scene) * 4: a scene 0.5 dB below the reference gets
+        // 2 CRF more bits.
+        approx(
+            scene_crf(24.5, 25.0, 30.0, false, false),
+            28.0,
+            "0.5 dB down",
+        );
+        approx(scene_crf(25.5, 25.0, 30.0, false, false), 32.0, "0.5 dB up");
+        approx(
+            scene_crf(24.9375, 25.0, 30.0, false, false),
+            29.75,
+            "quarter quantization (0.0625 dB below * 4 = 0.25)",
+        );
+        // Limits: +-5 normal, +-8 aggressive (also a steeper 5x multiplier),
+        // +-10 when unshackled - unshackle wins over aggressive, like
+        // upstream's `10 if unshackle else (8 if aggressive else 5)`.
+        approx(scene_crf(0.0, 25.0, 30.0, false, false), 25.0, "clamped -5");
+        approx(
+            scene_crf(0.0, 25.0, 30.0, true, false),
+            22.0,
+            "aggressive -8",
+        );
+        approx(
+            scene_crf(0.0, 25.0, 30.0, true, true),
             20.0,
-            "aggressive unshackled -10",
+            "unshackled -10",
         );
-        // Adjustment is quantized to quarters: ceil(0.04 * 20 * 4) / 4 = 1.
         approx(
-            zone_crf(24.0, 25.0, 30.0, false, false),
-            29.0,
-            "quarter quantization",
+            scene_crf(50.0, 25.0, 30.0, false, false),
+            35.0,
+            "clamped +5",
         );
+        // The CRF itself never leaves the encoder's legal 1..=70 - v2.0
+        // could ask for CRF 0.25 or 80 out of a base near the border.
+        approx(scene_crf(10.0, 25.0, 2.0, true, true), 1.0, "low bound");
+        approx(scene_crf(40.0, 25.0, 69.0, true, true), 70.0, "high bound");
     }
 
     #[test]
     fn generate_zones_slices_scenes() {
-        // 3 scenes: [0..100), [100..200), [200..250). Scene 2 scores much
-        // worse than the average -> gets a lower CRF.
+        // 3 scenes: [0..100), [100..200), [200..250). Scene 2 scores 20 dB
+        // under the global median of 30 dB -> the clamp gives it the full
+        // -5 CRF; the two 30 dB scenes stay exactly at the base CRF.
         let mut scores = vec![30.0; 250];
         for s in &mut scores[100..200] {
             *s = 10.0;
@@ -771,9 +778,7 @@ mod tests {
             zones[2].end, 249,
             "last zone is inclusive to the last frame"
         );
-        assert!(zones[1].quality < 30.0, "hard scene gets more bits");
-        assert!(zones[0].quality > 30.0, "easy scene saves bits");
-        assert_eq!(zone_quality(&zones)[2], zone_quality(&zones)[0]);
+        assert_eq!(zone_quality(&zones), vec![30.0, 25.0, 30.0]);
     }
 
     #[test]
@@ -803,21 +808,16 @@ mod tests {
     }
 
     #[test]
-    fn scores_from_props_maps_inf_to_100() {
+    fn scores_from_props_maps_infinity_to_the_plane_cap() {
         let json = r#"[
             {"XPSNR_Y": null, "XPSNR_U": null, "XPSNR_V": null},
             {"XPSNR_Y": 30.0, "XPSNR_U": 30.0, "XPSNR_V": 30.0}
         ]"#;
-        let scores = scores_from_props_json(json, BoostMetric::Xpsnr).unwrap();
-        approx(scores[0], 100.0, "null -> 100");
+        let scores = scores_from_props_json(json).unwrap();
+        approx(scores[0], 60.0, "null (identical frame) -> the 60 dB cap");
         approx(scores[1], 30.0, "equal planes stay 30");
 
-        let json = r#"[{"SSIMULACRA2": 88.5}, {"SSIMULACRA2": null}]"#;
-        let scores = scores_from_props_json(json, BoostMetric::Ssimulacra2).unwrap();
-        approx(scores[0], 88.5, "plain score");
-        approx(scores[1], 100.0, "null -> 100");
-
-        assert!(scores_from_props_json(r#"[{"XPSNR_Y": 1.0}]"#, BoostMetric::Xpsnr).is_err());
+        assert!(scores_from_props_json(r#"[{"XPSNR_Y": 1.0}]"#).is_err());
     }
 
     #[test]
@@ -836,7 +836,7 @@ mod tests {
             nframes: 491,
             sample_step: 3,
             keyframes: vec![0, 240],
-            signature: "metric=XPSNR".to_string(),
+            signature: "algo=boost-v2.1;step=3".to_string(),
             zones: vec![Zone {
                 start: 0,
                 end: 99,
@@ -930,13 +930,6 @@ mod tests {
             .scoring_jobs_resolved(16),
             MAX_SCORING_JOBS
         );
-        // GPU metric: always one process, whatever the setting says.
-        let gpu = AutoBoostSettings {
-            metric: BoostMetric::Ssimulacra2Gpu,
-            scoring_jobs: 8,
-            ..Default::default()
-        };
-        assert_eq!(gpu.scoring_jobs_resolved(16), 1);
     }
 
     #[test]
@@ -981,15 +974,6 @@ mod tests {
         };
         assert_eq!(
             one.gpu_denoise_scoring_jobs(16, Some(11_776), 3840 * 1600),
-            1
-        );
-        // The GPU metric still wins: one process whatever the VRAM.
-        let both = AutoBoostSettings {
-            metric: BoostMetric::Ssimulacra2Gpu,
-            ..Default::default()
-        };
-        assert_eq!(
-            both.gpu_denoise_scoring_jobs(16, Some(24_000), 1920 * 1080),
             1
         );
     }
@@ -1134,25 +1118,13 @@ mod tests {
         let a = "[\n\t{\"XPSNR_Y\": 40.0, \"XPSNR_U\": 44.0, \"XPSNR_V\": 45.0},\n\t{\"XPSNR_Y\": 39.0, \"XPSNR_U\": 43.0, \"XPSNR_V\": 44.0}\n]";
         let b = "[\n\t{\"XPSNR_Y\": 38.0, \"XPSNR_U\": 42.0, \"XPSNR_V\": 43.0}\n]";
         let merged = merge_props_json(vec![a.to_string(), b.to_string()].into_iter()).unwrap();
-        let scores = scores_from_props_json(&merged, BoostMetric::Xpsnr).unwrap();
+        let scores = scores_from_props_json(&merged).unwrap();
         assert_eq!(scores.len(), 3);
         // Chunk order preserved: scores strictly descend (a's frames are
         // first, b's single worse frame last).
         assert!(scores[0] > scores[1] && scores[1] > scores[2], "{scores:?}");
         // A truncated worker file (cancelled hard) surfaces as an error.
         assert!(merge_props_json(vec!["[\n\t{\"XPSNR_Y\": 40".to_string()].into_iter()).is_err());
-    }
-
-    #[test]
-    fn gpu_metric_reads_the_underscored_property() {
-        // Shape written by vship through vspipe -j (verified with the
-        // bundled plugin, v5.1.2 Vulkan).
-        let json = r#"[{"_SSIMULACRA2": -12.5}, {"_SSIMULACRA2": 80.0}]"#;
-        let scores = scores_from_props_json(json, BoostMetric::Ssimulacra2Gpu).unwrap();
-        assert_eq!(scores, [-12.5, 80.0]);
-        // The CPU name must not satisfy the GPU parse.
-        let cpu_json = r#"[{"SSIMULACRA2": 80.0}]"#;
-        assert!(scores_from_props_json(cpu_json, BoostMetric::Ssimulacra2Gpu).is_err());
     }
 
     #[test]

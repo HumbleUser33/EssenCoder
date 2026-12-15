@@ -5,18 +5,18 @@
 #
 # Builds a tiny two-scene source with ffmpeg, runs a headless job with
 # Auto-Boost enabled and checks the whole pipeline:
-#   1. fast pass runs, 2. vs-zip metrics run, 3. zones are generated,
+#   1. fast pass runs, 2. the XPSNR scoring runs, 3. zones are generated,
 #   4. the final pass is given --zones. Then deletes only the final output
 #   and re-runs to prove the analysis stages are resumed (not redone).
-# Also checks parallel scoring (4 vspipe workers, merged props), GPU scoring
-# (VShip SSIMULACRA2, when libvship.dll is installed) and that with a GPU
-# denoiser (FFT3D) the worker count honours the request under the free-VRAM
-# ceiling (auto would cap at the measured plateau of 2). The last section
-# covers the grain-table analysis running under the scoring (opt-in):
-# ordering, wall-clock gain, one-click cancel without orphans, resume.
-# The last section covers the Auto-Boost analysis cache itself: reuse
-# across output names and CRFs, fast-pass file dropped, stale resume
-# folders refused.
+# Also checks parallel scoring (4 vspipe workers, merged props), that a job
+# file written before the metric choice disappeared (upstream v2.1 is
+# XPSNR-only) still loads and scores with XPSNR, and that with a GPU denoiser
+# (FFT3D) the worker count honours the request under the free-VRAM ceiling
+# (auto is 1). Further sections cover the grain-table analysis running under
+# the scoring (opt-in: ordering, wall-clock gain, one-click cancel without
+# orphans, resume), the HDR extraction cache and cancel, and the Auto-Boost
+# analysis cache itself (reuse across output names and CRFs, fast-pass file
+# dropped, stale resume folders refused).
 #
 # Needs VapourSynth + vs-zip installed (scripts\install-vapoursynth.ps1).
 # Report -> Test-samples\bench\boost-report.md ; exit code = failures.
@@ -87,7 +87,7 @@ function Clear-BoostCache {
     Remove-Item (Join-Path $boostCacheDir '*') -Force -ErrorAction SilentlyContinue
 }
 function New-BoostJob([string]$id, [string]$outPath, [bool]$boostOn,
-                      [string]$metric = 'Xpsnr', [int]$jobs = 0, [bool]$denoise = $false,
+                      [int]$jobs = 0, [bool]$denoise = $false,
                       [double]$crf = 30.0, [bool]$force = $false) {
     $escOut = $outPath -replace '\\', '\\'
     $escSrc = $source -replace '\\', '\\'
@@ -107,7 +107,7 @@ function New-BoostJob([string]$id, [string]$outPath, [bool]$boostOn,
         "container": "WebM",
         "rate_control": "Crf",
         "crf": $crf,
-        "boost": { "enabled": $on, "fast_speed": "Faster", "metric": "$metric", "scoring_jobs": $jobs, "aggressive": false, "unshackle": false, "force_new": $frc },
+        "boost": { "enabled": $on, "fast_speed": "Faster", "scoring_jobs": $jobs, "aggressive": false, "unshackle": false, "force_new": $frc },
         "filters": { "denoise": { "enabled": $den } }
       },
       "state": { "state": "queued" }
@@ -194,7 +194,7 @@ Log "## 5. parallel scoring (8 workers)"
 Clear-BoostCache
 $outPar = Join-Path $work 'parallel.webm'
 $jobParFile = Join-Path $work 'parallel.job.json'
-[IO.File]::WriteAllText($jobParFile, (New-BoostJob 992 $outPar $true 'Xpsnr' 8), $utf8NoBom)
+[IO.File]::WriteAllText($jobParFile, (New-BoostJob 992 $outPar $true 8), $utf8NoBom)
 cmd /c "`"$exe`" --headless `"$jobParFile`"" 1> (Join-Path $work 'run4.out.txt') 2> (Join-Path $work 'run4.err.txt')
 $code4 = $LASTEXITCODE
 $encText4 = ((Get-Content (Join-Path $work 'run4.out.txt') -ErrorAction SilentlyContinue) -join "`n")
@@ -230,33 +230,34 @@ else {
 Log ""
 
 # ---------------------------------------------------------------------------
-# 6. GPU scoring (VShip SSIMULACRA2). Skipped when libvship.dll is not
-#    installed; needs a Vulkan-capable GPU on the machine.
+# 6. The metric is no longer a choice (upstream v2.1 dropped SSIMULACRA2):
+#    a job file written by an older EssenCoder - it still carries
+#    "metric": "Ssimulacra2Gpu" - must load unchanged and score with XPSNR.
 # ---------------------------------------------------------------------------
-Log "## 6. GPU scoring (VShip SSIMULACRA2)"
-$libvship = Join-Path $root 'target\debug\tools\vapoursynth\lib\site-packages\vapoursynth\plugins\libvship.dll'
-if (Test-Path $libvship) {
-    $outGpu = Join-Path $work 'gpu.webm'
-    $jobGpuFile = Join-Path $work 'gpu.job.json'
-    [IO.File]::WriteAllText($jobGpuFile, (New-BoostJob 993 $outGpu $true 'Ssimulacra2Gpu' 0), $utf8NoBom)
-    cmd /c "`"$exe`" --headless `"$jobGpuFile`"" 1> (Join-Path $work 'run5.out.txt') 2> (Join-Path $work 'run5.err.txt')
-    $code5 = $LASTEXITCODE
-    $encText5 = ((Get-Content (Join-Path $work 'run5.out.txt') -ErrorAction SilentlyContinue) -join "`n")
-    Check ($code5 -eq 0 -and $encText5 -match 'FINAL ok=true') 'GPU job ok' "exit=$code5"
-    Check ($encText5 -match 'scoring with SSIMULACRA2 \(GPU\)') 'GPU metric logged'
-    $abtempGpu = Join-Path $work 'gpu.abtemp'
-    $propsGpu = $null
-    if (Test-Path (Join-Path $abtempGpu 'props.json')) {
-        $propsGpu = Get-Content (Join-Path $abtempGpu 'props.json') -Raw | ConvertFrom-Json
-    }
-    Check ($propsGpu -and @($propsGpu).Count -eq $expectedSamples) 'GPU props hold every sample' "got=$(if($propsGpu){@($propsGpu).Count}else{'-'}) expected=$expectedSamples"
-    if ($propsGpu) {
-        Check (@($propsGpu)[0].PSObject.Properties.Name -contains '_SSIMULACRA2') 'scores use the VShip property' "@($($propsGpu[0].'_SSIMULACRA2'))"
-    }
-    Check ($encText5 -match '--zones [\d]+,[\d]+,') 'GPU run produced zones'
-} else {
-    Log "- [SKIP] libvship.dll missing (run scripts\install-vapoursynth.ps1)"
+Log "## 6. a job file with the dropped metric key still runs"
+Clear-BoostCache  # the run below must really score, not reuse section 2's analysis
+$outLegacy = Join-Path $work 'legacy-metric.webm'
+$jobLegacyFile = Join-Path $work 'legacy-metric.job.json'
+# Same job as section 2, plus the key the current build no longer writes.
+$legacyJson = (New-BoostJob 993 $outLegacy $true) -replace '"boost": \{', '"boost": { "metric": "Ssimulacra2Gpu",'
+[IO.File]::WriteAllText($jobLegacyFile, $legacyJson, $utf8NoBom)
+Check ($legacyJson -match '"metric": "Ssimulacra2Gpu"') 'the job file carries the legacy key'
+cmd /c "`"$exe`" --headless `"$jobLegacyFile`"" 1> (Join-Path $work 'run5.out.txt') 2> (Join-Path $work 'run5.err.txt')
+$code5 = $LASTEXITCODE
+$encText5 = ((Get-Content (Join-Path $work 'run5.out.txt') -ErrorAction SilentlyContinue) -join "`n")
+Check ($code5 -eq 0 -and $encText5 -match 'FINAL ok=true') 'legacy job ok' "exit=$code5"
+Check ($encText5 -match 'Auto-Boost 2/4: scoring with XPSNR') 'the legacy key scored with XPSNR'
+$abtempLegacy = Join-Path $work 'legacy-metric.abtemp'
+$propsLegacy = $null
+if (Test-Path (Join-Path $abtempLegacy 'props.json')) {
+    $propsLegacy = Get-Content (Join-Path $abtempLegacy 'props.json') -Raw | ConvertFrom-Json
 }
+Check ($propsLegacy -and @($propsLegacy).Count -eq $expectedSamples) 'legacy props hold every sample' "got=$(if($propsLegacy){@($propsLegacy).Count}else{'-'}) expected=$expectedSamples"
+if ($propsLegacy) {
+    Check (@($propsLegacy)[0].PSObject.Properties.Name -contains 'XPSNR_Y') 'scores are XPSNR planes'
+    Check (-not (@($propsLegacy)[0].PSObject.Properties.Name -contains '_SSIMULACRA2')) 'no VShip property anywhere'
+}
+Check ($encText5 -match '--zones [\d]+,[\d]+,') 'legacy run produced zones'
 Log ""
 
 # ---------------------------------------------------------------------------
@@ -271,9 +272,9 @@ $fft3d = Join-Path $root 'target\debug\tools\vapoursynth\lib\site-packages\vapou
 if (Test-Path $fft3d) {
     $outGpuDen = Join-Path $work 'gpuden.webm'
     $jobGpuDenFile = Join-Path $work 'gpuden.job.json'
-    # Ask for 4 workers + CPU metric with FFT3D on: the count must stay
+    # Ask for 4 workers with FFT3D on: the count must stay
     # within the request AND the VRAM cap, and the run must not crash.
-    [IO.File]::WriteAllText($jobGpuDenFile, (New-BoostJob 994 $outGpuDen $true 'Xpsnr' 4 $true), $utf8NoBom)
+    [IO.File]::WriteAllText($jobGpuDenFile, (New-BoostJob 994 $outGpuDen $true 4 $true), $utf8NoBom)
     cmd /c "`"$exe`" --headless `"$jobGpuDenFile`"" 1> (Join-Path $work 'run6.out.txt') 2> (Join-Path $work 'run6.err.txt')
     $code6 = $LASTEXITCODE
     $encText6 = ((Get-Content (Join-Path $work 'run6.out.txt') -ErrorAction SilentlyContinue) -join "`n")
@@ -292,7 +293,7 @@ if (Test-Path $fft3d) {
     Clear-BoostCache  # same source and settings as the run above
     $outAuto = Join-Path $work 'gpuden-auto.webm'
     $jobAutoFile = Join-Path $work 'gpuden-auto.job.json'
-    [IO.File]::WriteAllText($jobAutoFile, (New-BoostJob 996 $outAuto $true 'Xpsnr' 0 $true), $utf8NoBom)
+    [IO.File]::WriteAllText($jobAutoFile, (New-BoostJob 996 $outAuto $true 0 $true), $utf8NoBom)
     cmd /c "`"$exe`" --headless `"$jobAutoFile`"" 1> (Join-Path $work 'run6b.out.txt') 2> (Join-Path $work 'run6b.err.txt')
     $code6b = $LASTEXITCODE
     $encText6b = ((Get-Content (Join-Path $work 'run6b.out.txt') -ErrorAction SilentlyContinue) -join "`n")
@@ -333,7 +334,7 @@ $segJobJson = @"
         "container": "WebM",
         "rate_control": "Crf",
         "crf": 30.0,
-        "boost": { "enabled": true, "fast_speed": "Faster", "metric": "Xpsnr", "scoring_jobs": 0, "fastpass_parallel": true, "fastpass_workers": 0, "aggressive": false, "unshackle": false },
+        "boost": { "enabled": true, "fast_speed": "Faster", "scoring_jobs": 0, "fastpass_parallel": true, "fastpass_workers": 0, "aggressive": false, "unshackle": false },
         "filters": { "resize": { "enabled": true, "width": 256, "height": 192, "kernel": "Spline36", "keep_aspect": false } }
       },
       "state": { "state": "queued" }
@@ -381,7 +382,7 @@ $manJobJson = @"
         "container": "WebM",
         "rate_control": "Crf",
         "crf": 30.0,
-        "boost": { "enabled": true, "fast_speed": "Faster", "metric": "Xpsnr", "scoring_jobs": 0, "fastpass_parallel": true, "fastpass_workers": 3, "aggressive": false, "unshackle": false },
+        "boost": { "enabled": true, "fast_speed": "Faster", "scoring_jobs": 0, "fastpass_parallel": true, "fastpass_workers": 3, "aggressive": false, "unshackle": false },
         "filters": { "resize": { "enabled": true, "width": 256, "height": 192, "kernel": "Spline36", "keep_aspect": false } }
       },
       "state": { "state": "queued" }
@@ -433,7 +434,7 @@ if (-not (Test-Path $fgExe) -or -not (Test-Path $dvClip)) {
         "container": "WebM",
         "rate_control": "Crf",
         "crf": 30.0,
-        "boost": { "enabled": true, "fast_speed": "Faster", "metric": "Xpsnr", "scoring_jobs": 0, "aggressive": false, "unshackle": false },
+        "boost": { "enabled": true, "fast_speed": "Faster", "scoring_jobs": 0, "aggressive": false, "unshackle": false },
         "filters": { "resize": { "enabled": true, "width": 640, "height": 360, "kernel": "Spline36", "keep_aspect": false } },
         "grain": { "mode": "Table", "table_diff": false, "overlap_scoring": $ov }
       },
@@ -691,7 +692,7 @@ Check ($encC1 -match 'Auto-Boost: analysis cached') 'cold run stored the analysi
 
 $outC2 = Join-Path $work 'cache-b.webm'
 $jobC2 = Join-Path $work 'cache-b.job.json'
-[IO.File]::WriteAllText($jobC2, (New-BoostJob 1021 $outC2 $true 'Xpsnr' 0 $false 36.0), $utf8NoBom)
+[IO.File]::WriteAllText($jobC2, (New-BoostJob 1021 $outC2 $true 0 $false 36.0), $utf8NoBom)
 cmd /c "`"$exe`" --headless `"$jobC2`"" 1> (Join-Path $work 'cache-b.out.txt') 2> (Join-Path $work 'cache-b.err.txt')
 $codeC2 = $LASTEXITCODE
 $encC2 = ((Get-Content (Join-Path $work 'cache-b.out.txt') -ErrorAction SilentlyContinue) -join "`n")
@@ -724,7 +725,7 @@ $jobC3Json = @"
         "container": "WebM",
         "rate_control": "Crf",
         "crf": 30.0,
-        "boost": { "enabled": true, "fast_speed": "Faster", "metric": "Xpsnr", "scoring_jobs": 0, "aggressive": false, "unshackle": false },
+        "boost": { "enabled": true, "fast_speed": "Faster", "scoring_jobs": 0, "aggressive": false, "unshackle": false },
         "filters": { "resize": { "enabled": true, "width": 288, "height": 216, "kernel": "Spline36", "keep_aspect": false } }
       },
       "state": { "state": "queued" }
@@ -760,7 +761,7 @@ Check ($encF1 -match 'Auto-Boost: analysis cached') 'warm-up stored the analysis
 
 $outF2 = Join-Path $work 'force-b.webm'
 $jobF2 = Join-Path $work 'force-b.job.json'
-[IO.File]::WriteAllText($jobF2, (New-BoostJob 1031 $outF2 $true 'Xpsnr' 0 $false 30.0 $true), $utf8NoBom)
+[IO.File]::WriteAllText($jobF2, (New-BoostJob 1031 $outF2 $true 0 $false 30.0 $true), $utf8NoBom)
 cmd /c "`"$exe`" --headless `"$jobF2`"" 1> (Join-Path $work 'force-b.out.txt') 2> (Join-Path $work 'force-b.err.txt')
 $codeF2 = $LASTEXITCODE
 $encF2 = ((Get-Content (Join-Path $work 'force-b.out.txt') -ErrorAction SilentlyContinue) -join "`n")
