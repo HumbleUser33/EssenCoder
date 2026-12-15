@@ -33,8 +33,19 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $exe = Join-Path $root 'target\debug\EssenCoder.exe'
 $ffmpeg = Join-Path $root 'target\debug\tools\ffmpeg\bin\ffmpeg.exe'
-if (-not $Grainy) { $Grainy = Join-Path $root 'Test-samples\Opti\Sample-ORIG.mkv' }
-if (-not $Clean) { $Clean = Join-Path $root 'Test-samples\Opti\Riddick-ORIG.mkv' }
+# The two reference films live where the rest of the suite looks for them
+# (Test-samples\X-ORIG.mkv). The 2026-12-12 fitting reports were measured from
+# a temporary Opti\ working copy, so a file still sitting there is honoured.
+function Find-Sample([string]$name) {
+    foreach ($dir in @('', 'Opti')) {
+        $p = if ($dir) { Join-Path $root "Test-samples\$dir\$name" }
+             else { Join-Path $root "Test-samples\$name" }
+        if (Test-Path $p) { return $p }
+    }
+    Join-Path $root "Test-samples\$name"
+}
+if (-not $Grainy) { $Grainy = Find-Sample 'Sample-ORIG.mkv' }
+if (-not $Clean) { $Clean = Find-Sample 'Riddick-ORIG.mkv' }
 $data = Join-Path $root 'target\debug\data'
 $cache = Join-Path $data 'autofitcache'
 $fails = 0
