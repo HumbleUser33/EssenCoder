@@ -108,8 +108,9 @@ if ($LASTEXITCODE -ge 8) { throw "robocopy failed with code $LASTEXITCODE" }
 # tools\svt-av1\SvtAv1EncApp.exe, so the duplicate goes.
 $dup = Join-Path $appDir "tools\svt-av1-companion\SvtAv1EncApp.exe"
 if (Test-Path $dup) { Remove-Item $dup -Force }
-# mkvmerge: the app only ever runs tools\mkvmerge\mkvmerge.exe (the Dolby
-# Vision MKV record step). The portable suite's other tools, GUI, locales
+# mkvmerge: the app only ever runs tools\mkvmerge\mkvmerge.exe, and since
+# 0.5.0 that is the program writing the final MKV (every track, chapters,
+# the Dolby Vision record). The portable suite's other tools, GUI, locales
 # and docs (~230 MB) never ship - the exe itself is self-contained.
 $mtx = Join-Path $appDir "tools\mkvmerge"
 if (Test-Path $mtx) {
@@ -125,6 +126,7 @@ $required = @(
     "tools\svt-av1\SvtAv1EncApp.exe",
     "tools\ffmpeg\bin\ffmpeg.exe",
     "tools\ffmpeg\bin\ffprobe.exe",
+    "tools\mkvmerge\mkvmerge.exe",
     "tools\vapoursynth\lib\site-packages\vapoursynth\vspipe.exe",
     "tools\vapoursynth\lib\site-packages\vapoursynth\plugins\LSMASHSource.dll",
     "tools\vapoursynth\lib\site-packages\vapoursynth\plugins\vszip\vszip.dll"
@@ -133,14 +135,13 @@ $missing = @($required | Where-Object { -not (Test-Path (Join-Path $appDir $_)) 
 if ($missing.Count -gt 0) {
     throw "package incomplete, missing: $($missing -join ', ') (fix the dev tools dir first)"
 }
-# Optional tools: report only.
+# Optional tools: report only. (mkvmerge is NOT here: it writes the MKV.)
 $optional = [ordered]@{
     "grain table tools" = "tools\svt-av1-companion\SvtFgEssential.exe"
     "Dolby Vision tool" = "tools\dovi_tool\dovi_tool.exe"
     "HDR10+ tool"       = "tools\hdr10plus_tool\hdr10plus_tool.exe"
     "FFT3dNeoCL"        = "tools\vapoursynth\lib\site-packages\vapoursynth\plugins\fft3dneocl.dll"
     "VShip (GPU metric)" = "tools\vapoursynth\lib\site-packages\vapoursynth\plugins\libvship.dll"
-    "mkvmerge (DV record)" = "tools\mkvmerge\mkvmerge.exe"
 }
 foreach ($k in $optional.Keys) {
     $state = if (Test-Path (Join-Path $appDir $optional[$k])) { "included" } else { "absent (optional)" }
@@ -154,9 +155,14 @@ if (-not $SkipSmoke) {
     if (Test-Path $smoke) { Remove-Item $smoke -Recurse -Force }
     New-Item -ItemType Directory -Force -Path $smoke | Out-Null
     $src = Join-Path $smoke "smoke.mp4"
-    $outv = Join-Path $smoke "smoke.webm"
+    $outv = Join-Path $smoke "smoke.mkv"
+    # Video AND an audio track, MKV out: the default container is MKV, and
+    # the program writing it is the packaged mkvmerge - so the smoke test
+    # proves that path, not just the encoder.
     & (Join-Path $appDir "tools\ffmpeg\bin\ffmpeg.exe") -hide_banner -loglevel error -y `
-        -f lavfi -i "smptebars=size=320x240:rate=24:duration=2" -pix_fmt yuv420p $src
+        -f lavfi -i "smptebars=size=320x240:rate=24:duration=2" `
+        -f lavfi -i "sine=frequency=440:duration=2" -map 0:v -map 1:a `
+        -pix_fmt yuv420p -c:v libx264 -preset ultrafast -c:a aac $src
     if (-not (Test-Path $src)) { throw "smoke: ffmpeg from the package failed to run" }
     $esc = { param($p) $p -replace '\\', '\\' }
     @"
@@ -167,7 +173,7 @@ if (-not $SkipSmoke) {
       "id": 1,
       "source": "$(& $esc $src)",
       "output": "$(& $esc $outv)",
-      "settings": { "speed": "Faster", "container": "WebM", "rate_control": "Crf", "crf": 32.0 },
+      "settings": { "speed": "Faster", "container": "Mkv", "rate_control": "Crf", "crf": 32.0 },
       "state": { "state": "queued" }
     }
   ]
@@ -188,7 +194,19 @@ if (-not $SkipSmoke) {
         Get-Content (Join-Path $smoke "run.err.txt") -ErrorAction SilentlyContinue | Select-Object -Last 5
         throw "smoke test failed (exit=$code, output=$outv)"
     }
-    Write-Host "smoke ok: webm $((Get-Item $outv).Length) bytes"
+    # The MKV must hold BOTH tracks and the run must be warning-free: a mux
+    # that gave up leaves a `.video-only.webm` and a done-with-warning job,
+    # which "FINAL ok=true" alone would not notice.
+    $kinds = @(& (Join-Path $appDir "tools\ffmpeg\bin\ffprobe.exe") -v error `
+        -show_entries stream=codec_type -of csv=p=0 $outv 2>$null) -join '+'
+    if ($kinds -notmatch 'video' -or $kinds -notmatch 'audio') {
+        throw "smoke: the muxed MKV lacks a track ($kinds) - packaged mkvmerge broken?"
+    }
+    $kept = @(Get-ChildItem $smoke -Filter '*.video-only.*' -ErrorAction SilentlyContinue)
+    if ($kept.Count -gt 0 -or $outText -match 'FINAL warning:') {
+        throw "smoke: the mux reported a problem ($($kept.Name -join ', '))"
+    }
+    Write-Host "smoke ok: mkv $((Get-Item $outv).Length) bytes, streams $kinds"
     # The run creates data/ next to the exe; ship without user state.
     Remove-Item (Join-Path $appDir "data") -Recurse -Force -ErrorAction SilentlyContinue
 }
