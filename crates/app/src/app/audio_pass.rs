@@ -447,6 +447,24 @@ pub(crate) fn run(
     Ok(ready)
 }
 
+/// Delete a track's intermediate FLAC and put the freed space in the log.
+///
+/// The FLAC is a full lossless copy of the source track - a 5.1 movie track
+/// reaches gigabytes - and it exists only to feed the next ffmpeg child, so it
+/// never outlives the step that needed it (the request from the field,
+/// 2026-12-15: the file must be gone when the Opus encode is done). A refusal
+/// is not worth losing a track over: `sweep_staged` and the Tools page still
+/// own the folder's shapes.
+fn drop_flac(flac: &Path, idx: u32, note: &str, send: &(dyn Fn(WorkerEvent) + Send + Sync)) {
+    let freed = std::fs::metadata(flac).map(|m| m.len()).unwrap_or(0);
+    if std::fs::remove_file(flac).is_ok() && freed > 0 {
+        send(WorkerEvent::EncodeLine(format!(
+            "audio: track {idx} FLAC removed{note} ({} MiB freed)",
+            freed / (1u64 << 20)
+        )));
+    }
+}
+
 /// One track all the way to the cache: the FLAC copy of the source (no
 /// filter on it), the loudness measurement over that copy, the Opus encode
 /// with the one static gain it produced. Every step is a fresh, cancellable
@@ -484,7 +502,7 @@ fn encode_track(
         let out = run_prep_tool(&mut cmd, &prep)
             .map_err(|e| format!("starting the loudness measurement: {e}"))?
             .ok_or_else(|| {
-                let _ = std::fs::remove_file(&flac);
+                drop_flac(&flac, idx, " on cancel", send);
                 "cancelled".to_string()
             })?;
         if !out.status.success() {
@@ -508,7 +526,7 @@ fn encode_track(
     let out = run_prep_tool(&mut cmd, &prep)
         .map_err(|e| format!("starting the FLAC conversion: {e}"))?
         .ok_or_else(|| {
-            let _ = std::fs::remove_file(&flac);
+            drop_flac(&flac, idx, " on cancel", send);
             "cancelled".to_string()
         })?;
     let flac_ok = out.status.success();
@@ -530,7 +548,7 @@ fn encode_track(
         // relay below takes over.
         let why = stderr_tail(&out.stderr);
         let partial = std::fs::metadata(&flac).map(|m| m.len()).unwrap_or(0);
-        let _ = std::fs::remove_file(&flac);
+        drop_flac(&flac, idx, " after the failure", send);
         send(WorkerEvent::EncodeLine(format!(
             "audio: the FLAC conversion failed on track {idx} after writing {} MiB ({why}) - retrying that track straight to Opus; {}",
             partial / (1u64 << 20),
@@ -591,7 +609,7 @@ fn encode_track(
         }
     }
     if stopped() {
-        let _ = std::fs::remove_file(&flac);
+        drop_flac(&flac, idx, " on cancel", send);
         return Err("cancelled".to_string());
     }
     // 3. Opus, the one gain and the downmix applied on the way in: from the
@@ -606,13 +624,20 @@ fn encode_track(
     cmd.args(encode::opus_encode_args(
         &flac, &staged, &req.opus, t.channels, gain_db,
     ));
-    let out = run_prep_tool(&mut cmd, &prep)
-        .map_err(|e| format!("starting the Opus encoder: {e}"))?
-        .ok_or_else(|| {
-            let _ = std::fs::remove_file(&flac);
-            "cancelled".to_string()
-        })?;
-    let _ = std::fs::remove_file(&flac);
+    // The FLAC is this child's only input, so it ends with it on every path:
+    // a spawn error used to leave a multi-gigabyte file until the next pass.
+    let out = match run_prep_tool(&mut cmd, &prep) {
+        Ok(Some(out)) => out,
+        Ok(None) => {
+            drop_flac(&flac, idx, " on cancel", send);
+            return Err("cancelled".to_string());
+        }
+        Err(e) => {
+            drop_flac(&flac, idx, " (the Opus step could not start)", send);
+            return Err(format!("starting the Opus encoder: {e}"));
+        }
+    };
+    drop_flac(&flac, idx, "", send);
     let committed = if out.status.success() {
         opuscache::commit(&req.cache_dir, &req.source, &req.ffmpeg, &sig, &staged)
             .map_err(|e| format!("writing the cache entry: {e}"))
@@ -926,6 +951,35 @@ mod tests {
     use super::*;
     use essencoder_core::encode::AudioTrack;
     use essencoder_core::probe::Track;
+
+    /// The FLAC is a full copy of a movie track (gigabytes): the field asked
+    /// (2026-12-15) that it be gone when the Opus encode is done, visibly.
+    #[test]
+    fn dropping_the_flac_removes_it_and_reports_the_freed_space() {
+        let dir = std::env::temp_dir().join("essencoder-test-dropflac");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("opus-abc.opus.tmp-1.flac");
+        std::fs::write(&path, vec![0u8; 3 << 20]).unwrap();
+        let lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = {
+            let lines = lines.clone();
+            move |ev: WorkerEvent| {
+                if let WorkerEvent::EncodeLine(l) = ev {
+                    lines.lock().unwrap().push(l);
+                }
+            }
+        };
+        drop_flac(&path, 2, "", &sink);
+        assert!(!path.exists(), "the intermediate FLAC must be gone");
+        let logged = lines.lock().unwrap().join("|");
+        assert_eq!(logged, "audio: track 2 FLAC removed (3 MiB freed)");
+        // Already gone (the cancel path, a crash sweep): nothing claimed,
+        // nothing invented.
+        drop_flac(&path, 2, " on cancel", &sink);
+        assert_eq!(lines.lock().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Tracks 1 (5.1 DTS) + 3 (stereo AAC) encode, track 2 already is Opus.
     fn info() -> VideoInfo {

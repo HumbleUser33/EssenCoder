@@ -248,15 +248,31 @@ pub(crate) fn spawn_worker(
                             let (txa, rxa) = std::sync::mpsc::channel();
                             let tx_ev = tx.clone();
                             let ctx_ev = ctx.clone();
-                            let loga = log.clone();
+                            let log_ev = log.clone();
                             std::thread::spawn(move || {
+                                // Same contract as the worker's own `send`
+                                // above: every status line lands in the job's
+                                // log file, not only in the window. The audio
+                                // pass runs beside a video encode that can
+                                // take hours, so its per-track lines (which
+                                // step, which track, what the FLAC cost and
+                                // what removing it freed) are exactly what a
+                                // field report needs afterwards.
                                 let send = |ev: WorkerEvent| {
+                                    if let WorkerEvent::EncodeLine(msg) = &ev {
+                                        log_ev.line(msg);
+                                    }
                                     tx_ev.send(ev).ok();
                                     ctx_ev.request_repaint();
                                 };
                                 let result = audio_pass::run(&req, &send);
                                 if let Err(why) = &result {
-                                    loga.line(&format!("audio pass ended: {why}"));
+                                    // Through `send`: the file AND the window
+                                    // (a failed audio pass must not be
+                                    // readable in the file only).
+                                    send(WorkerEvent::EncodeLine(format!(
+                                        "audio pass ended: {why}"
+                                    )));
                                 }
                                 // The lanes listen to AudioDone to stop their
                                 // bar (the mux itself reads the mpsc result).

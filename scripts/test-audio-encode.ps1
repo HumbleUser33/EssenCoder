@@ -349,6 +349,10 @@ Check (@($stamps | Where-Object { (Get-Content $_.FullName -Raw) -match 'opus-v2
 Check (@($stamps | Where-Object { (Get-Content $_.FullName -Raw) -match 'target=Lufs20' -and (Get-Content $_.FullName -Raw) -match 'floor=true' }).Count -eq 4) 'E: the shipped choice is in the key (Lufs20 + never lower)' ($stamps.Name -join ', ')
 $flacLeft = @(Get-ChildItem $cache -Filter '*.flac' -ErrorAction SilentlyContinue)
 Check ($flacLeft.Count -eq 0) 'E: no FLAC intermediate left in the cache' ($flacLeft.Name -join ', ')
+# The same fact, told by the log (the field asked for it 2026-12-15: a
+# gigabyte-scale intermediate must not vanish without a word - one line per
+# track that made one, so the four encoded tracks and not the copied one).
+Check (@($linesE | Where-Object { $_ -match 'audio: track \d+ FLAC removed \(\d+ MiB freed\)' }).Count -eq 4) 'E: every FLAC intermediate is deleted, visibly' (($linesE | Select-String 'FLAC') -join ' | ')
 $tmpLeft = @(Get-ChildItem $cache -Filter '*.tmp-*' -ErrorAction SilentlyContinue)
 Check ($tmpLeft.Count -eq 0) 'E: no staged leftover in the cache' ($tmpLeft.Name -join ', ')
 
@@ -360,7 +364,7 @@ $runF = Run-Job 'f' (Join-Path $work 'f.json')
 Check ($script:exitCode -eq 0) 'F: job ok' "exit=$script:exitCode"
 Check ($runF -match 'audio: 4 track\(s\) reused from the Opus cache') 'F: cached encode reused' ($runF -split "`n" | Select-String 'audio' | Out-String)
 Check ($runF -match 'mux: 4 track\(s\) mounted from the finished Opus files') 'F: warm mux mounts the cached files' ($runF -split "`n" | Select-String 'mux' | Out-String)
-Check ($runF -notmatch 'track \d+ FLAC' -and $runF -notmatch 'measured in') 'F: no stage ran at all for the reused tracks' ($runF -split "`n" | Select-String 'audio' | Out-String)
+Check ($runF -notmatch 'track \d+ FLAC' -and $runF -notmatch 'measured in' -and $runF -notmatch 'FLAC removed') 'F: no stage ran at all for the reused tracks (no FLAC made, none to remove)' ($runF -split "`n" | Select-String 'audio' | Out-String)
 $stF = Probe-StreamsFull $outF2
 $audF = @($stF | Where-Object Type -eq 'audio')
 Check ($audF.Count -eq 5 -and @($audF | Where-Object { $_.Codec -eq 'opus' -and $_.Channels -eq '6' }).Count -eq 1) 'F: warm output carries the same five tracks' ($stF | Out-String)
