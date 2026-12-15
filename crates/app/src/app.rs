@@ -13,6 +13,7 @@ mod encode_worker;
 mod grain_pass;
 mod grain_tab;
 mod hdr_extract;
+mod muxing_tab;
 mod page_paths;
 mod prep;
 mod profiles_tab;
@@ -116,6 +117,7 @@ enum Section {
     Video,
     Audio,
     Subs,
+    Muxing,
     Crop,
     Denoise,
     Resize,
@@ -127,11 +129,12 @@ enum Section {
 }
 
 impl Section {
-    const ALL: [Section; 12] = [
+    const ALL: [Section; 13] = [
         Section::Tools,
         Section::Video,
         Section::Audio,
         Section::Subs,
+        Section::Muxing,
         Section::Crop,
         Section::Denoise,
         Section::Resize,
@@ -151,6 +154,7 @@ impl Section {
             Section::Resize => "Resize",
             Section::Audio => "Audio",
             Section::Subs => "Subtitles",
+            Section::Muxing => "Muxing",
             Section::Av1 => "AV1",
             Section::Grain => "Grain",
             Section::AutoBoost => "Auto-Boost",
@@ -647,6 +651,7 @@ impl EssenCoderApp {
             Section::Resize => self.resize_tab(ui),
             Section::Audio => self.audio_tab(ui),
             Section::Subs => self.subs_tab(ui),
+            Section::Muxing => self.muxing_tab(ui),
             Section::Av1 => self.av1_tab(ui),
             Section::Grain => self.grain_tab(ui),
             Section::AutoBoost => self.boost_tab(ui),
@@ -752,6 +757,7 @@ fn section_hint(section: Section) -> &'static str {
         Section::Resize => "target size and kernel, filter order",
         Section::Audio => "which audio tracks the MKV keeps, delay, optional Opus re-encode",
         Section::Subs => "which subtitles the MKV keeps, external files, delay",
+        Section::Muxing => "track order and flags in the MKV: name, language, default, forced",
         Section::Av1 => "codec: speed, tune, container, rate control",
         Section::Grain => "encoder grain: film grain, photon noise, grain tables",
         Section::AutoBoost => "per-scene quality equalising (CRF zones)",
@@ -1145,6 +1151,43 @@ mod tests {
                 delay_ms: 0,
             }],
         };
+        // Muxing page: a track scan (mkvmerge's view) plus one edited
+        // row and one move, so the table, arrows and every combo draw.
+        app.encode.mkv_tracks = Some(vec![
+            essencoder_core::encode::MkvTrack {
+                tid: 0,
+                kind: "video".to_string(),
+                codec: "AV1".to_string(),
+                language: None,
+                default_track: true,
+                forced_track: false,
+                name: None,
+            },
+            essencoder_core::encode::MkvTrack {
+                tid: 1,
+                kind: "audio".to_string(),
+                codec: "DTS".to_string(),
+                language: Some("eng".to_string()),
+                default_track: true,
+                forced_track: false,
+                name: Some("Commentary".to_string()),
+            },
+            essencoder_core::encode::MkvTrack {
+                tid: 2,
+                kind: "subtitles".to_string(),
+                codec: "SRTsub".to_string(),
+                language: Some("fre".to_string()),
+                default_track: false,
+                forced_track: true,
+                name: None,
+            },
+        ]);
+        app.encode.settings.mux.order = vec![essencoder_core::encode::MuxTarget::Source(1)];
+        app.encode
+            .settings
+            .mux
+            .override_mut(&essencoder_core::encode::MuxTarget::Video)
+            .default_flag = Some(false);
         // Crop page: a full-frame preview so the interactive 1:1 view,
         // the pan sliders and the crop-line overlay all draw.
         app.encode.crop.preview_frame = Some(essencoder_core::crop::CroppedFrame {

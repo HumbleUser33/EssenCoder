@@ -1,0 +1,372 @@
+//! Muxing page: the last step before the MKV is written. It lists every
+//! track as it really lands in the output (the same plan the worker's
+//! mkvmerge call runs, `core::encode::mux_plan`), and per track offers
+//! the choices mkvtoolnix stores: order (arrows), name, language, and
+//! the Default / Forced flags - plus the chapters toggle. Everything
+//! unset stays exactly what the source says: the page writes mkvmerge
+//! options only for what the user touched.
+
+use eframe::egui;
+use essencoder_core::encode::{MuxKind, MuxOut, MuxTarget};
+
+use super::EssenCoderApp;
+
+/// Page-local widgets state (kept out of the settings file).
+#[derive(Default)]
+pub struct MuxState {
+    /// The language combo's search box (shared: one popup is open at a
+    /// time).
+    pub lang_search: String,
+}
+
+/// One displayed row of the track table.
+struct MuxRow {
+    /// What the choices bind to; `None` = a track the probe cannot name
+    /// (copied fine, nothing to edit).
+    target: Option<MuxTarget>,
+    kind: MuxKind,
+    label: String,
+    tooltip: String,
+}
+
+impl EssenCoderApp {
+    pub(super) fn muxing_tab(&mut self, ui: &mut egui::Ui) {
+        // Deferred actions (applied after the widgets, no borrow fights).
+        let mut want_move: Option<(usize, isize)> = None;
+        let mut movable_after: Option<Vec<MuxTarget>> = None;
+        egui::ScrollArea::vertical()
+            .id_salt("muxing_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if self.encode.settings.container == essencoder_core::encode::Container::WebM {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(230, 140, 90),
+                        "The container is WebM: mkvmerge is not involved and the encode \
+                         carries video only. MKV on the AV1 page to use this page.",
+                    );
+                }
+                ui.checkbox(
+                    &mut self.encode.settings.mux.keep_chapters,
+                    "Keep the movie's chapters",
+                )
+                .on_hover_text(
+                    "The chapters of the source file travel into the MKV (mkvmerge keeps \
+                     them by\ndefault, this box can turn them off). Cover art and other \
+                     attachments always\ntravel along - they are not tracks.",
+                );
+                if self.encode.info.is_none() {
+                    ui.weak(
+                        "Open a file on the Video page first: the track list comes from its probe.",
+                    );
+                    return;
+                }
+                if self.encode.mkv_tracks.is_none() {
+                    ui.weak(
+                        "mkvmerge has not scanned this source yet (install mkvmerge on the \
+                         Tools page, then re-open the file).",
+                    );
+                    return;
+                }
+                // -- assemble the plan the same way the worker does ------
+                let tracks = self.encode.mkv_tracks.clone().unwrap_or_default();
+                let tids = |kind: &str| {
+                    tracks
+                        .iter()
+                        .filter(|t| t.kind == kind)
+                        .map(|t| t.tid)
+                        .collect::<Vec<_>>()
+                };
+                let probe_audio: Vec<_> = self
+                    .encode
+                    .info
+                    .as_ref()
+                    .map(|i| i.audio.clone())
+                    .unwrap_or_default();
+                let probe_subs: Vec<_> = self
+                    .encode
+                    .info
+                    .as_ref()
+                    .map(|i| i.subtitles.clone())
+                    .unwrap_or_default();
+                // Mirror the worker: a vanished external file is skipped.
+                let mut subs = self.encode.settings.subs.clone();
+                subs.external.retain(|f| f.path.is_file());
+                let opus_ready = self.cached_opus_tracks();
+                let mounts = super::audio_pass::opus_mounts(
+                    &self.encode.settings.audio,
+                    self.encode.info.as_ref(),
+                    &opus_ready,
+                );
+                let plan = match essencoder_core::encode::mux_plan(
+                    &self.encode.settings.audio,
+                    &subs,
+                    &probe_audio,
+                    &probe_subs,
+                    &tids("audio"),
+                    &tids("subtitles"),
+                    &mounts,
+                ) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        ui.colored_label(egui::Color32::from_rgb(230, 100, 90), e);
+                        return;
+                    }
+                };
+                if plan.len() <= 1 {
+                    ui.weak("This job's MKV holds the video only.");
+                    return;
+                }
+                // -- rows in the real output order ----------------------
+                let info = match self.encode.info.as_ref() {
+                    Some(i) => i,
+                    None => return,
+                };
+                let ordered = std::iter::once(&plan[0])
+                    .chain(essencoder_core::encode::order_mux_out(
+                        &plan[1..],
+                        &self.encode.settings.mux.order,
+                    ))
+                    .collect::<Vec<_>>();
+                let mut rows: Vec<MuxRow> = Vec::with_capacity(ordered.len());
+                let mut movable: Vec<MuxTarget> = Vec::with_capacity(ordered.len());
+                for e in ordered {
+                    let (label, tooltip) = row_label(e, info);
+                    if e.kind != MuxKind::Video {
+                        if let Some(t) = &e.target {
+                            movable.push(t.clone());
+                        }
+                    }
+                    rows.push(MuxRow {
+                        target: e.target.clone(),
+                        kind: e.kind,
+                        label,
+                        tooltip,
+                    });
+                }
+                movable_after = Some(movable);
+                ui.add_space(4.0);
+                {
+                    for (i, row) in rows.iter().enumerate() {
+                        let movable_i = if row.kind == MuxKind::Video {
+                            None
+                        } else {
+                            // Count movable rows above this one.
+                            let c = rows[..i]
+                                .iter()
+                                .filter(|r| r.kind != MuxKind::Video)
+                                .count();
+                            Some(c)
+                        };
+                        ui.horizontal(|ui| {
+                            match movable_i {
+                                Some(mi) => {
+                                    let movable_rows =
+                                        rows.iter().filter(|r| r.kind != MuxKind::Video).count();
+                                    if ui
+                                        .add_enabled(mi > 0, egui::Button::new("↑"))
+                                        .on_hover_text("One slot earlier in the MKV")
+                                        .clicked()
+                                    {
+                                        want_move = Some((mi, -1));
+                                    }
+                                    if ui
+                                        .add_enabled(mi + 1 < movable_rows, egui::Button::new("↓"))
+                                        .on_hover_text("One slot later in the MKV")
+                                        .clicked()
+                                    {
+                                        want_move = Some((mi, 1));
+                                    }
+                                }
+                                None => {
+                                    // The video always stays first: players
+                                    // and tools read it from that slot.
+                                    ui.add_enabled(false, egui::Button::new("↑"));
+                                    ui.add_enabled(false, egui::Button::new("↓"));
+                                }
+                            }
+                            ui.add_sized(
+                                [250.0, 0.0],
+                                egui::Label::new(row.label.clone()).truncate(),
+                            )
+                            .on_hover_text(row.tooltip.clone());
+                            let Some(target) = row.target.as_ref() else {
+                                ui.weak("unnamed track");
+                                return;
+                            };
+                            let mv = &mut self.encode.settings.mux;
+                            let ov = mv.override_mut(target);
+                            // Name
+                            let mut name = ov.name.clone().unwrap_or_default();
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut name)
+                                        .desired_width(110.0)
+                                        .hint_text("title: source's"),
+                                )
+                                .on_hover_text(
+                                    "--track-name: what a player's track menu shows. Leave \
+                                     empty to keep\nthe source's own title (an Opus track \
+                                     takes the title of the audio it\nreplaces unless you \
+                                     type one here).",
+                                )
+                                .changed()
+                            {
+                                ov.name = if name.trim().is_empty() {
+                                    None
+                                } else {
+                                    Some(name)
+                                };
+                            }
+                            // Language
+                            let cur = match ov.language.as_deref() {
+                                None => "lang: source".to_string(),
+                                Some("") => "lang: (custom)".to_string(),
+                                Some(c) => match essencoder_core::languages::name_of(c) {
+                                    Some(n) => match essencoder_core::languages::iso1_of(c) {
+                                        Some(i1) => format!("lang: {c} / {i1} - {n}"),
+                                        None => format!("lang: {c} - {n}"),
+                                    },
+                                    None => format!("lang: {c}"),
+                                },
+                            };
+                            egui::ComboBox::from_id_salt(("mux_lang", i))
+                                .selected_text(egui::RichText::new(cur).weak())
+                                .show_ui(ui, |ui| {
+                                    if ui
+                                        .selectable_label(
+                                            ov.language.is_none(),
+                                            "keep the source's language",
+                                        )
+                                        .clicked()
+                                    {
+                                        ov.language = None;
+                                    }
+                                    let mut picked: Option<&str> = None;
+                                    egui::ScrollArea::vertical()
+                                        .max_height(240.0)
+                                        .show(ui, |ui| {
+                                            for l in essencoder_core::languages::search(
+                                                &self.encode.mux.lang_search,
+                                            ) {
+                                                if ui
+                                                    .selectable_label(
+                                                        ov.language.as_deref() == Some(l.code),
+                                                        format!(
+                                                            "{}{} - {}",
+                                                            l.code,
+                                                            if l.iso1.is_empty() {
+                                                                String::new()
+                                                            } else {
+                                                                format!(" / {}", l.iso1)
+                                                            },
+                                                            l.name
+                                                        ),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    picked = Some(l.code);
+                                                }
+                                            }
+                                        });
+                                    if let Some(code) = picked {
+                                        ov.language = Some(code.to_string());
+                                    }
+                                });
+                            // Default / Forced
+                            flag_combo(ui, ("mux_default", i), "default", &mut ov.default_flag);
+                            flag_combo(ui, ("mux_forced", i), "forced", &mut ov.forced_flag);
+                        });
+                    }
+                }
+                ui.add_space(4.0);
+                ui.weak(
+                    "source = the value already in the file (mkvmerge copies it). default = the \
+                     track\na player picks by itself; forced = a subtitle shown even with \
+                     subtitles off. The order\nonly moves audio and subtitle tracks - the video \
+                     stays first, that is where players\nlook for it. A name or language typed \
+                     here wins over the Opus track's inherited one.",
+                );
+            });
+        // A move rewrites the whole list - that is also what the builder
+        // reads, and stale entries of another movie are ignored there.
+        if let (Some((mi, dir)), Some(mut list)) = (want_move, movable_after) {
+            let to = mi.wrapping_add_signed(dir);
+            if mi < list.len() && to < list.len() {
+                list.swap(mi, to);
+                self.encode.settings.mux.order = list;
+            }
+        }
+    }
+}
+
+/// The Default or Forced three-state combo (source / yes / no).
+fn flag_combo(ui: &mut egui::Ui, id: (&str, usize), label: &'static str, value: &mut Option<bool>) {
+    let cur = match value {
+        None => format!("{label}: source"),
+        Some(true) => format!("{label}: yes"),
+        Some(false) => format!("{label}: no"),
+    };
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(egui::RichText::new(cur).weak())
+        .show_ui(ui, |ui| {
+            if ui
+                .selectable_label(value.is_none(), "keep the source's flag")
+                .clicked()
+            {
+                *value = None;
+            }
+            if ui.selectable_label(*value == Some(true), "yes").clicked() {
+                *value = Some(true);
+            }
+            if ui.selectable_label(*value == Some(false), "no").clicked() {
+                *value = Some(false);
+            }
+        });
+}
+
+/// "fre - DTS-HD MA 5.1 ch" style label (from the probe) plus the
+/// mkvmerge reference in the tooltip; Opus replacements say so.
+fn row_label(e: &MuxOut, info: &essencoder_core::probe::VideoInfo) -> (String, String) {
+    let mut tt = format!("mkvmerge {}", e.reference);
+    if e.delay_ms != 0 {
+        tt.push_str(&format!(", delay {} ms", e.delay_ms));
+    }
+    let label = match e.kind {
+        MuxKind::Video => "Video - the AV1 encode".to_string(),
+        MuxKind::Audio => {
+            let base = e
+                .target
+                .as_ref()
+                .and_then(|t| match t {
+                    MuxTarget::Source(i) => info.audio.iter().find(|a| a.index == *i),
+                    _ => None,
+                })
+                .map(|a| a.describe())
+                .unwrap_or_else(|| "audio".to_string());
+            if e.reference.starts_with("1:") {
+                base
+            } else {
+                tt.push_str(" (from the Opus cache)");
+                format!("{base}  [Opus]")
+            }
+        }
+        MuxKind::Subtitle => match &e.target {
+            Some(MuxTarget::Source(i)) => info
+                .subtitles
+                .iter()
+                .find(|s| s.index == *i)
+                .map(|s| s.describe())
+                .unwrap_or_else(|| "subtitle".to_string()),
+            Some(MuxTarget::External(p)) => {
+                let name = p
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| p.display().to_string());
+                tt = format!("external subtitle file: {}", p.display());
+                format!("{name}  [file]")
+            }
+            _ => "subtitle".to_string(),
+        },
+    };
+    (label, tt)
+}

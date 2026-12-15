@@ -16,6 +16,7 @@ pub mod graincache;
 pub mod hdrcache;
 pub mod ivf;
 pub mod job;
+pub mod languages;
 pub mod lineio;
 pub mod manifest;
 pub mod opuscache;

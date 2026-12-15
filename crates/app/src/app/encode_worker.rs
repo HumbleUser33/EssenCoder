@@ -1466,8 +1466,8 @@ pub(crate) fn spawn_worker(
                             mounts.len()
                         )));
                     }
-                    // Chapters of the movie are kept (the 0.5.0 decision;
-                    // the Muxing page grows the --no-chapters toggle).
+                    // Chapters per the Muxing page (kept unless the user
+                    // turns them off).
                     match essencoder_core::encode::mkvmerge_mux_args(
                         &encode_out,
                         &source,
@@ -1480,7 +1480,7 @@ pub(crate) fn spawn_worker(
                         &mkv_sub_tids,
                         &mounts,
                         tags_xml.as_deref(),
-                        true,
+                        &settings.mux,
                     ) {
                         Err(w) => {
                             let msg = format!("the MKV mux refused: {w}");

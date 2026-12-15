@@ -144,6 +144,8 @@ pub struct EncodeState {
     /// Pids of the audio children of THIS page's job (the page's own
     /// pass has its slot inside `audio_pass`).
     pub audio_pids: Arc<Mutex<Vec<u32>>>,
+    /// Language search box and other widgets state of the Muxing page.
+    pub mux: super::muxing_tab::MuxState,
 }
 
 impl EncodeState {
@@ -604,7 +606,7 @@ impl EssenCoderApp {
                         &tids("subtitles"),
                         &mounts,
                         Some(&tags),
-                        true,
+                        &self.encode.settings.mux,
                     ) {
                         Ok(args) => format!("mkvmerge {}", args.join(" ")),
                         Err(w) => format!("mux: {w}"),
@@ -962,6 +964,33 @@ impl EssenCoderApp {
                     self.push_log(
                         "subtitles page: dropped chosen tracks this source does not have",
                     );
+                }
+                // Muxing references to vanished tracks drop out too: a
+                // move or flag of a track this movie lacks is stale.
+                let ext_paths = self
+                    .encode
+                    .settings
+                    .subs
+                    .external
+                    .iter()
+                    .map(|f| f.path.clone())
+                    .collect::<Vec<_>>();
+                let before =
+                    self.encode.settings.mux.order.len() + self.encode.settings.mux.overrides.len();
+                self.encode.settings.mux.prune_to(|t| {
+                    use essencoder_core::encode::MuxTarget;
+                    match t {
+                        MuxTarget::Video => true,
+                        MuxTarget::Source(i) => {
+                            audio_streams.contains(i) || sub_streams.contains(i)
+                        }
+                        MuxTarget::External(p) => ext_paths.iter().any(|e| e == p),
+                    }
+                });
+                let after =
+                    self.encode.settings.mux.order.len() + self.encode.settings.mux.overrides.len();
+                if after < before {
+                    self.push_log("muxing page: dropped track edits this source does not have");
                 }
                 // The finished-Opus status belongs to the previous file
                 // (a running pass keeps its own state and ends as usual).

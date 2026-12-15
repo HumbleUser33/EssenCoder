@@ -147,6 +147,20 @@ pub fn summary(settings: &EncodeSettings) -> String {
             format!("subs {} chosen +{ext} file(s)", settings.subs.tracks.len())
         }),
     }
+    // Muxing choices surface only when something was touched (an empty
+    // override entry never reaches a saved profile anyway - the page
+    // creates one the moment a widget edits it).
+    if !settings.mux.is_plain() {
+        if !settings.mux.keep_chapters {
+            parts.push("no chapters".to_string());
+        }
+        if !settings.mux.order.is_empty() {
+            parts.push("reordered".to_string());
+        }
+        if !settings.mux.overrides.is_empty() {
+            parts.push("track edits".to_string());
+        }
+    }
     if settings.grain.mode != crate::encode::GrainMode::Off {
         parts.push(format!("grain {:?}", settings.grain.mode));
     }
@@ -383,6 +397,23 @@ mod tests {
             delay_ms: 0,
         });
         assert_eq!(summary(&s), "slow/MKV - CRF 22.5 - subs +1 file(s)");
+    }
+
+    #[test]
+    fn summary_mentions_muxing_edits() {
+        use crate::encode::MuxTarget;
+        let mut s = sample();
+        // The default Muxing page state stays invisible.
+        assert!(s.mux.is_plain());
+        assert_eq!(summary(&s), "slow/MKV - CRF 22.5");
+        s.mux.keep_chapters = false;
+        assert_eq!(summary(&s), "slow/MKV - CRF 22.5 - no chapters");
+        s.mux.order = vec![MuxTarget::Source(4)];
+        s.mux.override_mut(&MuxTarget::Video).default_flag = Some(false);
+        assert_eq!(
+            summary(&s),
+            "slow/MKV - CRF 22.5 - no chapters - reordered - track edits"
+        );
     }
 
     #[test]
