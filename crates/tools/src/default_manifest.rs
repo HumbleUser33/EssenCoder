@@ -60,10 +60,10 @@ pub const DEFAULT_MANIFEST_JSON: &str = r#"{
       "version_args": ["--version"]
     },
     "mkvmerge": {
-      "display_name": "mkvmerge (Dolby Vision MKV record)",
+      "display_name": "mkvmerge (MKV assembly: tracks, chapters, Dolby Vision)",
       "repo": "web:mkvtoolnix",
       "binaries": ["mkvmerge.exe"],
-      "optional": true,
+      "optional": false,
       "asset_glob": "mkvtoolnix-64-bit-*.7z",
       "variant_hints": [],
       "install_dir": "mkvmerge",
@@ -147,6 +147,10 @@ mod tests {
         assert_eq!(mkvmerge.repo, "web:mkvtoolnix");
         assert_eq!(mkvmerge.binaries, ["mkvmerge.exe"]);
         assert_eq!(mkvmerge.asset_glob, "mkvtoolnix-64-bit-*.7z");
-        assert!(mkvmerge.optional);
+        // mkvmerge is NOT optional: since 0.5.0 it writes the final MKV.
+        // (The flag only drives the Tools page's color for a missing row -
+        // an existing user's manifest keeps what it had, the real gate is
+        // the mux itself, which keeps the video and warns.)
+        assert!(!mkvmerge.optional);
     }
 }

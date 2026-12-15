@@ -22,7 +22,7 @@ the same URLs apply to the copies shipped in a pre-filled `tools/` folder.
 | FFT3dNeoCL | GPU denoise plugin (optional) | https://github.com/HumbleUser33/FFT3dNeoCL | GPL-2.0-only |
 | dovi_tool | Dolby Vision RPU handling (optional) | https://github.com/quietvoid/dovi_tool | MIT |
 | hdr10plus_tool | HDR10+ JSON handling (optional) | https://github.com/quietvoid/hdr10plus_tool | MIT |
-| mkvmerge (MKVToolNix, official 64-bit Windows build) | writes the Dolby Vision container record into MKV outputs (optional) | https://mkvtoolnix.download/ (source: https://codeberg.org/mbunkus/mkvtoolnix) | GPL-2.0-only (full source from the links above) |
+| mkvmerge (MKVToolNix, official 64-bit Windows build) | writes the final MKV: video, audio, subtitles, chapters, attachments, Dolby Vision record | https://mkvtoolnix.download/ (source: https://codeberg.org/mbunkus/mkvtoolnix) | GPL-2.0-only (full source from the links above) |
 
 Notes:
 
