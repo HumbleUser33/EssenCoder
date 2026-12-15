@@ -1,0 +1,38 @@
+# Dependency updates. Both ecosystems are weekly and grouped, so the inbox
+# stays small: one pull request per week for the routine Rust bumps, one for
+# the CI actions.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+      time: "03:30"
+      timezone: "UTC"
+    open-prs-limit: 5
+    groups:
+      # Every non-breaking bump in one pull request. A major bump still gets
+      # its own, because majors are the ones that can change an API.
+      semver-compat:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+    commit-message:
+      prefix: "deps"
+      include: "scope"
+
+  # The CI actions are pinned to commit SHAs; Dependabot follows those pins.
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+      time: "03:30"
+      timezone: "UTC"
+    open-prs-limit: 3
+    commit-message:
+      prefix: "ci"
+      include: "scope"

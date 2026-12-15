@@ -1,0 +1,41 @@
+# The three checks every change must pass (see AGENTS.md): rustfmt, clippy
+# with warnings as errors, and the unit tests.
+#
+# Windows only on purpose: `essencoder-runner` talks to the Win32 API
+# (`CREATE_NO_WINDOW`, `WaitForMultipleObjects`, `SetThreadExecutionState`) and
+# the app's whole job is driving Windows binaries. Nothing here needs the
+# bundled `tools/` folder - the unit tests are pure or spawn only stock
+# Windows commands - so a clean checkout is enough.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: windows-latest
+    steps:
+      # Pinned to a commit SHA, not a moving tag: CI installs and runs the code
+      # this file names, and a tag can be re-pointed by anyone who gets write
+      # access upstream (see SECURITY.md).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Toolchain
+        run: |
+          rustup component add clippy rustfmt
+          rustc --version
+          cargo --version
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Tests
+        run: cargo test --workspace
