@@ -73,29 +73,54 @@ queue with a GUI. These differences are deliberate and stay:
    cache and the `.lwi` index cache have no upstream counterpart.
 4. **Parallelism.** Multiple scoring workers (`sample_chunks`) and the optional
    segmented fast pass (`core::ivf`) exist only here.
-5. **Scene detection.** Both use the encoder's own keyframes. The app still
-   reads them with ffprobe for now; reading them from the IVF directly (the
-   upstream OBU walk) is the next phase - it removes a tool dependency and is
-   strictly cheaper, and ffprobe stays as the test oracle.
+5. **Scene detection.** Both use the encoder's own keyframes. The app now
+   reads them from the fast pass's own AV1 stream
+   (`core::ivf::ivf_scenes`, the upstream OBU walk re-implemented, phase 2 of
+   this port) - verified identical to ffprobe's `skip_frame nokey` list on a
+   real fast pass, with ffprobe kept as the fallback and the test oracle.
+
+## Measured: the final CRF enters the analysis cache key (2026-12-15)
+
+`scripts/probe-boost-crf-reuse.ps1` (4 real clips: a DV/HDR cut, its tonemapped
+SDR twin, a 2-min SDR film cut, a 90 s SDR cut; CRF 24 / 30 / 36; the rule was
+agreed before measuring: a median |decision change| above 0.25 CRF puts the CRF
+in the key):
+
+| case | scenes | worst median \|dAdj\| | worst share > 0.5 CRF | sign flips | verdict |
+|---|---|---|---|---|---|
+| riddick-hdr | 10 | 1.375 | 70 % | 3/10 | CRF in the signature |
+| riddick-sdr | 10 | 1.375 | 70 % | 2/10 | CRF in the signature |
+| cyrano-2min | 23 | 0.5 | 43.5 % | 1/23 | CRF in the signature |
+| sample2-90s | 22 | 0.625 | 50 % | 0/22 | CRF in the signature |
+
+The **scene list never moved** (0 boundary differences in every pair), so the
+fast pass's keyframes stay cache-safe; what moves is the set of scores. The
+per-frame delta is mostly uniform (its mean tracks the CRF step), but the part
+that is not (stdev 0.14 - 0.45 dB) is exactly what shifts the scene medians the
+formula compares - and multiplied by 4 that is a whole CRF. v2.0's ratio
+formula divided this by the mean score (~25-40 dB), which is why the same
+probe said "reuse across any CRF" back then (`docs/boost-crf-reuse.md`).
+
+Implementation: `analysis_signature` gained `crf={:.2}`. Consequences, all
+intended: changing the final CRF re-runs the fast pass and the scoring;
+`aggressive` / `unshackle` still reuse (they act after the cache); profiles,
+output names and resume at the same CRF still reuse. `test-boost.ps1` §12 pins
+both directions (same CRF reuses, another CRF re-analyses).
 
 ## Open questions - to measure before anything else flips
 
 Nothing below changes behaviour yet; each one gets a number, and the default
-follows the number (the same rule as the rest of the roadmap):
+follows the number (the same rule as the rest of the roadmap). The first open
+question of this list - whether the final CRF belongs in the cache signature -
+was measured on 2026-12-15 and answered above.
 
-1. **Does the analysis still not depend on the final CRF?** v2.0's
-   conclusion (`docs/boost-crf-reuse.md`) was about a *ratio*, which cancels a
-   uniform dB shift. v2.1 uses a *difference*, so a CRF-dependent shift no
-   longer cancels in the arithmetic - it cancels only if the shift is the same
-   for every scene. `scripts/probe-boost-crf-reuse.ps1` re-run under the new
-   formula decides whether the final CRF must join the cache signature.
-2. **`sample_step` 1 vs 3**: zones difference and wall-clock cost on real
+1. **`sample_step` 1 vs 3**: zones difference and wall-clock cost on real
    sources.
-3. **Fast pass: `--speed faster` vs upstream's `--preset 10`** (preset 10 is
+2. **Fast pass: `--speed faster` vs upstream's `--preset 10`** (preset 10 is
    the slowest preset, "VOD"; `--speed` overrides the preset, so an option
    must send `--preset` *instead of* `--speed`): scene count, per-frame
    scores, time.
-4. **Does v2.1 actually flatten the per-scene quality?** A/B on one film:
+3. **Does v2.1 actually flatten the per-scene quality?** A/B on one film:
    constant CRF vs v2.0 zones vs v2.1 zones, measured as the standard
    deviation of the per-scene XPSNR of the *final* encode - which is what
    "quality consistency" claims to do, and the metric the author calibrated on.

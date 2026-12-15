@@ -5,15 +5,20 @@
 //! frame against it - together they cost a large share of a movie's encode.
 //! What they produce, though, is only a per-scene quality number and the scene
 //! list, and both depend on the source, the encoder, the geometry that was
-//! actually encoded and the analysis settings - **not** on the final CRF, the
-//! `--aggressive` or the `--unshackle` choice. That was measured, not assumed:
-//! see `docs/boost-crf-reuse.md` (4 sources, 65 scenes, a 12-step CRF spread:
-//! median decision change <= 0.25 CRF, nothing above 0.5, scene list identical)
-//! and the probe `scripts/probe-boost-crf-reuse.ps1`.
+//! actually encoded and the analysis settings - including the final CRF,
+//! because the fast pass runs at the job's CRF. The fast pass is what makes
+//! the scores CRF-specific under v2.1's formula, and that was measured, not
+//! assumed: `docs/auto-boost-v21.md` (the v2.1 probe: a 12-step CRF spread
+//! moves per-scene decisions by a median of up to 1.375 CRF, so the CRF
+//! entered the key) and `docs/boost-crf-reuse.md` (the same probe under the
+//! old v2.0 ratio maths, where reuse across any CRF *was* safe - kept as the
+//! record).
 //!
-//! So a re-encode with a new CRF, another profile or a different output name
-//! must not pay for the analysis again: the samples and the scene list are
-//! kept here, and the zones are re-derived with the CRF of the moment.
+//! So a re-encode at the same CRF - another profile, a different output
+//! name, or a resume - must not pay for the analysis again: the samples and
+//! the scene list are kept here, and the zones are re-derived from them
+//! (with the `aggressive` / `unshackle` choice of the moment, which stays
+//! out of the key).
 //!
 //! Files live in `data/boostcache/` (portable): one `.json` payload per
 //! analysis plus one `.meta.json` stamp. An entry is valid only while the
@@ -35,7 +40,9 @@ use crate::hdrcache::{fnv1a64, stamp_of};
 /// The cache key of an analysis: everything that changes the per-frame
 /// scores or the scene list, expressed exactly as the fast pass sees it.
 ///
-/// - the analysis knobs: metric, sampling step, fast-pass speed;
+/// - the analysis knobs: sampling step, fast-pass speed, **and the final
+///   CRF** - the fast pass is encoded at the job's CRF, so its scores are
+///   CRF-specific (see the measured note below);
 /// - what was encoded: the encode `.vpy` script text (filters with all
 ///   their parameters, resize, in-pipeline crop) or, without filters, the
 ///   encoder's own `--crop` value;
@@ -43,13 +50,18 @@ use crate::hdrcache::{fnv1a64, stamp_of};
 ///   `--mbr` cap, custom args) - they change the fast-pass bitstream the
 ///   metric compares against.
 ///
-/// Deliberately **not** in the signature, and this is the measured part
-/// (`docs/boost-crf-reuse.md`): the final CRF, and the `aggressive` /
-/// `unshackle` zone-maths flags - over 4 sources and 65 scenes a 12-step
-/// CRF spread changed no scene boundary and moved no per-scene decision
-/// by more than 0.5 CRF (median <= 0.25). Also not in it: the output
-/// name, and `fastpass_parallel` - reusing an analysis made with fewer
-/// segment keyframes is always valid (it just keeps that scene list).
+/// The CRF enters the key because of a measurement, and it reversed the
+/// old verdict: under v2.0's ratio formula a 12-step CRF spread moved no
+/// decision by more than 0.5 CRF (`docs/boost-crf-reuse.md`), but v2.1's
+/// absolute dB difference (multiplier 4) makes the same spread move
+/// per-scene decisions by a median of up to 1.375 CRF, 70% of scenes over
+/// 0.5 - reusing another CRF's scores would shift the zones by about a
+/// CRF (`docs/auto-boost-v21.md`, `scripts/probe-boost-crf-reuse.ps1`).
+/// Still NOT in it, and measured safe both ways: the `aggressive` /
+/// `unshackle` zone-maths flags (they scale the correction after the
+/// cache), the output name, and `fastpass_parallel` - reusing an analysis
+/// made with fewer segment keyframes is always valid (it just keeps that
+/// scene list).
 ///
 /// The source and the encoder binaries are the stamps, not the signature.
 pub fn analysis_signature(
@@ -69,7 +81,8 @@ pub fn analysis_signature(
     // order - and any future filter is covered without touching this line.
     let filters = serde_json::to_string(&settings.filters).unwrap_or_default();
     format!(
-        "algo={ALGO_VERSION};step={};fast={};feed={feed};tune={};mbr={};custom={};filters={filters}",
+        "algo={ALGO_VERSION};crf={:.2};step={};fast={};feed={feed};tune={};mbr={};custom={};filters={filters}",
+        settings.crf,
         boost.sample_step_clamped(),
         boost.fast_speed_clamped().as_str(),
         settings.tune.as_flag(),
@@ -98,9 +111,9 @@ pub struct Analysis {
     pub samples: Vec<f64>,
     /// Scene starts (the fast pass keyframes): sorted, the first is 0.
     pub keyframes: Vec<u64>,
-    /// Display only: the CRF the original fast pass was encoded at, so the
-    /// log can tell the user what the reused numbers came from. Zones are
-    /// always re-derived with the CRF of the moment.
+    /// Display only: the CRF the fast pass was encoded at. It is part of the
+    /// lookup key, so a hit always matches the job's own CRF - the number is
+    /// kept for the log line naming where the scores came from.
     pub crf: f64,
 }
 
@@ -123,9 +136,10 @@ pub struct Entry {
     pub encoder: PathBuf,
     pub encoder_size: u64,
     pub encoder_mtime: (u64, u32),
-    /// What the analysis actually saw, built by the caller (metric, sampling
-    /// step, fast-pass speed, the geometry: crop/resize/filters and the
-    /// encoder options that reach the fast pass). **No final CRF.**
+    /// What the analysis actually saw, built by the caller (the CRF, the
+    /// sampling step, fast-pass speed, the geometry: crop/resize/filters and
+    /// the encoder options that reach the fast pass). The final CRF IS part
+    /// of it (v2.1 measurement - see `analysis_signature`).
     pub signature: String,
     /// Display only: how many scenes this entry covers.
     pub scenes: usize,
@@ -431,13 +445,14 @@ mod tests {
     }
 
     #[test]
-    fn the_final_crf_and_the_zone_flags_leave_the_signature_alone() {
-        // The measured part (docs/boost-crf-reuse.md): a re-encode that
-        // only changes the CRF, the aggressiveness or the preset speed of
-        // the FINAL pass must hit the cached analysis.
+    fn the_zone_maths_flags_leave_the_signature_alone() {
+        // Aggressive / unshackle / force-new change how the zones are DERIVED
+        // from the scores (or whether the cache is consulted at all), never
+        // the scores themselves: a re-encode with a different choice reuses
+        // the analysis and re-runs the maths. (The CRF, by contrast, IS in
+        // the key - the v2.1 measurement, see the test below.)
         let base = analysis_signature(&EncodeSettings::default(), None, None);
         let other = EncodeSettings {
-            crf: 42.0,
             speed: crate::encode::Speed::Faster,
             boost: crate::boost::AutoBoostSettings {
                 aggressive: true,
@@ -461,11 +476,28 @@ mod tests {
     }
 
     #[test]
+    fn the_crf_is_part_of_the_key() {
+        // The measured v2.1 decision (docs/auto-boost-v21.md): a 12-step CRF
+        // spread moves per-scene decisions by a median of up to 1.375 CRF,
+        // so another CRF's scores must never be served. v2.0's ratio maths
+        // did not need this - do not "optimise" it away without re-measuring.
+        let hi = EncodeSettings {
+            crf: 36.0,
+            ..Default::default()
+        };
+        assert_ne!(
+            analysis_signature(&EncodeSettings::default(), None, None),
+            analysis_signature(&hi, None, None)
+        );
+    }
+
+    #[test]
     fn everything_the_fast_pass_actually_sees_changes_the_signature() {
         let base = analysis_signature(&EncodeSettings::default(), None, None);
         type Case = (&'static str, fn(&mut EncodeSettings));
         let cases: Vec<Case> = vec![
             ("step", |s| s.boost.sample_step = 1),
+            ("crf", |s| s.crf = 36.0),
             ("fast speed", |s| {
                 s.boost.fast_speed = crate::encode::Speed::Medium
             }),

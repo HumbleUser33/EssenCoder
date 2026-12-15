@@ -14,7 +14,9 @@
 //! and anything truncated or inconsistent is a hard error - silently
 //! dropping frames would corrupt the zones built from the result.
 
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::fs::File;
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::path::Path;
 
 const IVF_MAGIC: &[u8; 4] = b"DKIF";
 const IVF_HEADER_LEN: usize = 32;
@@ -34,23 +36,23 @@ fn u64le(b: &[u8]) -> u64 {
     u64::from_le_bytes(b[..8].try_into().expect("8 bytes"))
 }
 
-fn read_header<R: Read>(r: &mut R, segment: usize) -> Result<[u8; IVF_HEADER_LEN], String> {
+/// The 32-byte IVF header, validated. The message is unlabelled on purpose:
+/// callers prefix it with what they were reading.
+fn dkif_header<R: Read>(r: &mut R) -> Result<[u8; IVF_HEADER_LEN], String> {
     let mut h = [0u8; IVF_HEADER_LEN];
     r.read_exact(&mut h)
-        .map_err(|e| format!("segment {segment}: reading the IVF header: {e}"))?;
+        .map_err(|e| format!("reading the IVF header: {e}"))?;
     if &h[0..4] != IVF_MAGIC {
-        return Err(format!(
-            "segment {segment}: not an IVF file (magic is {:?})",
-            &h[0..4]
-        ));
+        return Err(format!("not an IVF file (magic is {:?})", &h[0..4]));
     }
     if u16le(&h[6..8]) as usize != IVF_HEADER_LEN {
-        return Err(format!(
-            "segment {segment}: IVF header length {} is not 32",
-            u16le(&h[6..8])
-        ));
+        return Err(format!("IVF header length {} is not 32", u16le(&h[6..8])));
     }
     Ok(h)
+}
+
+fn read_header<R: Read>(r: &mut R, segment: usize) -> Result<[u8; IVF_HEADER_LEN], String> {
+    dkif_header(r).map_err(|e| format!("segment {segment}: {e}"))
 }
 
 /// Everything in a header except the frame count: fourcc, dimensions,
@@ -151,6 +153,176 @@ pub fn concat_ivf_segments<R: Read, W: Write + Seek>(
     out.write_all(&(total as u32).to_le_bytes())
         .map_err(|e| format!("writing the merged frame count: {e}"))?;
     Ok(total)
+}
+
+/// What the Auto-Boost stages need out of a fast-pass IVF: the **frame index
+/// of every keyframe** (the scene list the encoder itself produced, upstream
+/// `ranges`) and the total **frame count**.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IvfScenes {
+    /// Keyframe frame indices, ascending; a real encode always starts at 0.
+    pub keyframes: Vec<u64>,
+    /// Frames in the file (the walk's own count, not the header's claim).
+    pub frames: u64,
+}
+
+/// AV1 OBU types (4-bit field of the OBU header byte).
+const OBU_FRAME: u8 = 3;
+const OBU_FRAME_HEADER: u8 = 6;
+
+/// Reads the keyframe list and the frame count of an AV1 IVF **from the
+/// bitstream itself** - the way upstream Auto-Boost-Essential v2.1 parses
+/// `fastpass.ivf` (`parse_ivf_info`), re-implemented in Rust.
+///
+/// Why not ffprobe: the app would spawn a decoder over the whole multi-GB
+/// fast pass to ask the same question, and the answer only needs the OBU
+/// header bits. The payload bytes are skipped with a seek, so the cost is
+/// one sequential read of the file plus a handful of bytes per OBU.
+///
+/// Per frame the OBU walk mirrors upstream exactly: header byte (type, the
+/// extension bit, the has-size bit), an optional extension byte, a 7-bit
+/// varint payload length when present (`size - pos` when not), and for a
+/// FRAME / FRAME_HEADER OBU the first payload byte: bit 7
+/// `show_existing_frame`, bits 6-5 `frame_type`, and `frame_type == 0` is a
+/// keyframe. Frame numbers come from the walk's own counter (upstream
+/// behaviour, and the fast pass always carries consecutive pts).
+pub fn ivf_scenes(path: &Path) -> Result<IvfScenes, String> {
+    let file = File::open(path).map_err(|e| format!("opening {}: {e}", path.display()))?;
+    let mut rdr = BufReader::with_capacity(256 * 1024, file);
+    let header = dkif_header(&mut rdr).map_err(|e| format!("{}: {e}", path.display()))?;
+    let declared = u32le(&header[FRAMES_OFFSET..FRAMES_OFFSET + 4]) as u64;
+
+    let mut keyframes: Vec<u64> = Vec::new();
+    let mut frames: u64 = 0;
+    let mut one = [0u8; 1];
+    loop {
+        // End of file exactly at a frame boundary is the normal stop (the
+        // same trick the merge uses); one stray byte means a truncated file.
+        match rdr.read_exact(&mut one) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(format!("{}: reading a frame header: {e}", path.display())),
+        }
+        let mut rest = [0u8; FRAME_HEADER_LEN - 1];
+        rdr.read_exact(&mut rest).map_err(|e| {
+            format!(
+                "{}: truncated frame header after {frames} frames: {e}",
+                path.display()
+            )
+        })?;
+        let size = u32le(&[one[0], rest[0], rest[1], rest[2]]) as usize;
+        if size == 0 {
+            return Err(format!(
+                "{}: frame {frames} has a zero-length payload",
+                path.display()
+            ));
+        }
+        let key = frame_is_keyframe(&mut rdr, size).map_err(|e| {
+            format!(
+                "{}: frame {frames} truncated ({size} bytes expected): {e}",
+                path.display()
+            )
+        })?;
+        if key {
+            keyframes.push(frames);
+        }
+        frames += 1;
+    }
+
+    if frames == 0 {
+        return Err(format!("{} contains no frames", path.display()));
+    }
+    if declared != frames {
+        // The encoder rewrites this field when it closes the file, so a
+        // difference means a truncated or hand-edited stream: better a loud
+        // failure than zones built on a frame count nothing agrees with.
+        return Err(format!(
+            "{}: header declares {declared} frames but {frames} are complete",
+            path.display()
+        ));
+    }
+    Ok(IvfScenes { keyframes, frames })
+}
+
+/// True when one IVF frame payload carries a keyframe. See [`ivf_scenes`]
+/// True when one IVF frame's OBU sequence carries a keyframe. See
+/// [`ivf_scenes`] for the syntax. Only the OBU headers are read: each
+/// OBU's length is in the stream, so its content is skipped with a seek,
+/// and on `Ok` the reader is ALWAYS left at the payload's end - a malformed
+/// OBU ends the walk (keeping the flag found so far, as upstream) but never
+/// desynchronises the next frame. A stream with no FRAME / FRAME_HEADER OBU
+/// at all (or a broken varint) reads as "not a keyframe", never as a key.
+fn frame_is_keyframe<R: Read + Seek>(r: &mut R, size: usize) -> Result<bool, io::Error> {
+    let mut pos = 0usize; // payload bytes consumed
+                          // Last frame OBU wins, as upstream: a packet should hold exactly one,
+                          // so the choice never matters for our own files.
+    let mut key = false;
+    let mut b = [0u8; 1];
+    while pos < size {
+        r.read_exact(&mut b)?;
+        pos += 1;
+        let b0 = b[0];
+        let obu_type = (b0 >> 3) & 0x0F;
+        if (b0 >> 2) & 1 == 1 {
+            // obu_extension_flag
+            if pos >= size {
+                break;
+            }
+            r.read_exact(&mut b)?;
+            pos += 1;
+        }
+        let obu_size: usize = if (b0 >> 1) & 1 == 1 {
+            // obu_has_size_field: a 7-bit varint
+            let mut value = 0usize;
+            let mut shift = 0u32;
+            loop {
+                if pos >= size {
+                    break; // the varint runs past the payload: end the walk
+                }
+                r.read_exact(&mut b)?;
+                pos += 1;
+                value |= ((b[0] & 0x7F) as usize)
+                    .checked_shl(shift)
+                    .unwrap_or(usize::MAX);
+                if b[0] & 0x80 == 0 {
+                    break;
+                }
+                shift += 7;
+                if shift > 28 {
+                    value = usize::MAX; // absurd length: end the walk
+                    break;
+                }
+            }
+            value
+        } else {
+            size - pos // unsized OBU: everything up to the frame's end
+        };
+        let data_start = pos;
+        if (obu_type == OBU_FRAME || obu_type == OBU_FRAME_HEADER) && obu_size > 0 && pos < size {
+            r.read_exact(&mut b)?;
+            pos += 1;
+            let show_existing_frame = (b[0] >> 7) & 0x01;
+            if show_existing_frame == 0 {
+                let frame_type = (b[0] >> 5) & 0x03;
+                key = frame_type == 0;
+            }
+        }
+        // Skip to the next OBU by its length - the content is never copied.
+        let end = data_start.saturating_add(obu_size);
+        if end > size {
+            break; // the OBU claims more bytes than the frame payload has
+        }
+        if end > pos {
+            r.seek(SeekFrom::Current((end - pos) as i64))?;
+            pos = end;
+        }
+    }
+    // A walk that ended early (malformed OBU) still leaves the reader where
+    // the next frame header starts.
+    if pos < size {
+        r.seek(SeekFrom::Current((size - pos) as i64))?;
+    }
+    Ok(key)
 }
 
 #[cfg(test)]
@@ -273,5 +445,175 @@ mod tests {
         let mut out = io::Cursor::new(Vec::new());
         let err = concat_ivf_segments(&mut srcs, &mut out).unwrap_err();
         assert!(err.contains("not an IVF"), "{err}");
+    }
+
+    // --- keyframe reading (the Auto-Boost scene list) ---------------------
+
+    /// Writes one AV1 OBU: header byte (type / extension / has-size), the
+    /// extension byte when flagged, a 7-bit varint length when has-size,
+    /// then the body. SVT always writes sized OBUs; the unsized path is the
+    /// spec's and costs one branch.
+    fn obu(obu_type: u8, body: &[u8], ext: bool, sized: bool) -> Vec<u8> {
+        let mut v = vec![(obu_type << 3) | (u8::from(ext) * 4) | (u8::from(sized) * 2)];
+        if ext {
+            v.push(0b0100_0000); // temporal_id = 1, spatial_id = 0
+        }
+        if sized {
+            let mut n = body.len();
+            loop {
+                let b = (n & 0x7F) as u8;
+                n >>= 7;
+                v.push(if n > 0 { b | 0x80 } else { b });
+                if n == 0 {
+                    break;
+                }
+            }
+        }
+        v.extend_from_slice(body);
+        v
+    }
+
+    /// One IVF frame payload shaped like the encoder's: a temporal delimiter,
+    /// optionally a sequence header, then the FRAME (or FRAME_HEADER) OBU
+    /// whose first payload byte is `show_existing_frame` (bit 7) followed by
+    /// `frame_type` (bits 6-5, 0 = key).
+    fn frame_payload(first_byte: u8, obu_type: u8, ext: bool, sized: bool, seq: bool) -> Vec<u8> {
+        let mut v = obu(1, &[], false, true); // OBU_TEMPORAL_DELIMITER
+        if seq {
+            v.extend(obu(2, &[0x0a, 0x05, 0x05], false, true)); // OBU_SEQUENCE_HEADER
+        }
+        v.extend(obu(obu_type, &[first_byte, 0x11, 0x22, 0x33], ext, sized));
+        v
+    }
+
+    /// A unique temp folder per call (deleted when the test ends - a test
+    /// fixture, not a user file).
+    struct TmpDir(std::path::PathBuf);
+    impl TmpDir {
+        fn new(name: &str) -> Self {
+            let p = std::env::temp_dir().join(format!(
+                "essencoder-ivf-{name}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+        fn file(&self, name: &str, bytes: &[u8]) -> std::path::PathBuf {
+            let path = self.0.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        }
+    }
+    impl Drop for TmpDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn scenes_of(payloads: &[Vec<u8>]) -> IvfScenes {
+        let refs: Vec<&[u8]> = payloads.iter().map(|p| p.as_slice()).collect();
+        let bytes = ivf(3840, 2160, &refs, 0);
+        let tmp = TmpDir::new("scenes");
+        let path = tmp.file("fastpass.ivf", &bytes);
+        ivf_scenes(&path).unwrap()
+    }
+
+    #[test]
+    fn reads_the_keyframes_from_the_obu_stream() {
+        let key = |ext: bool| frame_payload(0b0000_0000, OBU_FRAME, ext, true, false);
+        // Frame 0 key (with the sequence header a real keyframe packet
+        // carries), 1 inter, 2 key with an extension byte, 3 inter written as
+        // a FRAME_HEADER OBU, 4 key with an unsized (rest-of-packet) OBU.
+        let payloads = vec![
+            {
+                let mut v = obu(1, &[], false, true);
+                v.extend(obu(2, &[0x0a, 0x05, 0x05], false, true));
+                v.extend(obu(OBU_FRAME, &[0x00, 0x11], false, true));
+                v
+            },
+            frame_payload(0b0010_0000, OBU_FRAME, false, true, false),
+            key(true),
+            frame_payload(0b0010_0000, OBU_FRAME_HEADER, false, true, false),
+            frame_payload(0b0000_0000, OBU_FRAME, false, false, false),
+        ];
+        let scenes = scenes_of(&payloads);
+        assert_eq!(scenes.frames, 5);
+        assert_eq!(scenes.keyframes, vec![0, 2, 4]);
+    }
+
+    #[test]
+    fn a_show_existing_frame_is_not_a_keyframe() {
+        // Bit 7 set: the frame reuses a buffered one, so the frame_type bits
+        // that follow mean nothing - reading them anyway would report a key.
+        let payloads = vec![
+            frame_payload(0b1000_0000, OBU_FRAME, false, true, false),
+            frame_payload(0b1110_0000, OBU_FRAME, false, true, false),
+        ];
+        let scenes = scenes_of(&payloads);
+        assert!(scenes.keyframes.is_empty(), "{scenes:?}");
+    }
+
+    #[test]
+    fn a_payload_without_a_frame_obu_is_not_a_keyframe() {
+        // Padding and metadata only: no FRAME / FRAME_HEADER OBU to read.
+        let payloads = vec![
+            obu(1, &[], false, true),
+            obu(8, &[0; 16], false, true),      // OBU_PADDING
+            obu(5, &[0x04, 0x01], false, true), // OBU_METADATA
+        ];
+        let scenes = scenes_of(&payloads);
+        assert_eq!(scenes.frames, 3);
+        assert!(scenes.keyframes.is_empty(), "{scenes:?}");
+    }
+
+    #[test]
+    fn a_truncated_file_is_an_error_not_a_short_answer() {
+        let key = frame_payload(0x00, OBU_FRAME, false, true, false);
+        let inter = frame_payload(0x20, OBU_FRAME, false, true, false);
+        let mut bytes = ivf(1920, 800, &[&key, &inter], 0);
+        // Cut the last frame in half: the header still claims 2 frames, so a
+        // silent "1 frame" would be a wrong frame count and a wrong zone end.
+        let keep = bytes.len() - inter.len() / 2;
+        bytes.truncate(keep);
+        let tmp = TmpDir::new("cut");
+        let path = tmp.file("cut.ivf", &bytes);
+        let err = ivf_scenes(&path).unwrap_err();
+        assert!(err.contains("truncated"), "{err}");
+    }
+
+    #[test]
+    fn a_frame_count_that_disagrees_is_an_error() {
+        // Two complete frames behind a header that claims three: the encoder
+        // rewrites that field, so a difference means the file is not what the
+        // stages think it is.
+        let key = frame_payload(0x00, OBU_FRAME, false, true, false);
+        let mut bytes = ivf(1920, 800, &[&key, &key], 0);
+        bytes[FRAMES_OFFSET] = 3;
+        let tmp = TmpDir::new("count");
+        let path = tmp.file("count.ivf", &bytes);
+        let err = ivf_scenes(&path).unwrap_err();
+        assert!(err.contains("declares 3 frames but 2"), "{err}");
+    }
+
+    #[test]
+    fn a_broken_varint_does_not_loop_or_claim_a_key() {
+        // has-size set, the length varint never terminates.
+        let payloads = vec![vec![
+            (OBU_FRAME << 3) | 2, // FRAME, has_size
+            0x80,
+            0x80,
+            0x80,
+            0x80,
+            0x80,
+            0x80,
+            0x00,
+        ]];
+        let scenes = scenes_of(&payloads);
+        assert_eq!(scenes.frames, 1);
+        assert!(scenes.keyframes.is_empty(), "{scenes:?}");
     }
 }

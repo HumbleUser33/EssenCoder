@@ -674,11 +674,13 @@ if (-not (Test-Path $doviExe) -or -not (Test-Path $dvClip)) {
 Log ""
 
 # ---------------------------------------------------------------------------
-# 12. The analysis cache itself: a second encode of the same source - other
-#     output name, other CRF - must skip both passes; and a leftover abtemp
-#     folder made with OTHER settings must be refused, not resumed.
+# 12. The analysis cache itself: a second encode of the same source - same
+#     CRF, other output name - must skip both passes; another CRF must
+#     re-analyse (the v2.1 measurement put the CRF in the cache key); and a
+#     leftover abtemp folder made with OTHER settings must be refused, not
+#     resumed.
 # ---------------------------------------------------------------------------
-Log "## 12. analysis cache (any CRF, guarded resume)"
+Log "## 12. analysis cache (same CRF, guarded resume)"
 Clear-BoostCache
 $outC1 = Join-Path $work 'cache-a.webm'
 $jobC1 = Join-Path $work 'cache-a.job.json'
@@ -692,7 +694,7 @@ Check ($encC1 -match 'Auto-Boost: analysis cached') 'cold run stored the analysi
 
 $outC2 = Join-Path $work 'cache-b.webm'
 $jobC2 = Join-Path $work 'cache-b.job.json'
-[IO.File]::WriteAllText($jobC2, (New-BoostJob 1021 $outC2 $true 0 $false 36.0), $utf8NoBom)
+[IO.File]::WriteAllText($jobC2, (New-BoostJob 1021 $outC2 $true), $utf8NoBom)
 cmd /c "`"$exe`" --headless `"$jobC2`"" 1> (Join-Path $work 'cache-b.out.txt') 2> (Join-Path $work 'cache-b.err.txt')
 $codeC2 = $LASTEXITCODE
 $encC2 = ((Get-Content (Join-Path $work 'cache-b.out.txt') -ErrorAction SilentlyContinue) -join "`n")
@@ -703,6 +705,19 @@ Check ($encC2 -notmatch 'Auto-Boost 1/4') 'warm run skipped the fast pass'
 Check ($encC2 -notmatch 'Auto-Boost 2/4') 'warm run skipped the scoring'
 Check ($encC2 -match '--zones [\d]+,[\d]+,') 'warm run still produced zones'
 Check (-not (Test-Path (Join-Path $work 'cache-b.abtemp'))) 'a reused analysis leaves no temp folder'
+
+# The v2.1 measurement (docs/auto-boost-v21.md): the scores are made at the
+# job's CRF, so another CRF must NOT be served the cached analysis.
+$outC2b = Join-Path $work 'cache-b36.webm'
+$jobC2b = Join-Path $work 'cache-b36.job.json'
+[IO.File]::WriteAllText($jobC2b, (New-BoostJob 1025 $outC2b $true 0 $false 36.0), $utf8NoBom)
+cmd /c "`"$exe`" --headless `"$jobC2b`"" 1> (Join-Path $work 'cache-b36.out.txt') 2> (Join-Path $work 'cache-b36.err.txt')
+$codeC2b = $LASTEXITCODE
+$encC2b = ((Get-Content (Join-Path $work 'cache-b36.out.txt') -ErrorAction SilentlyContinue) -join "`n")
+Check ($codeC2b -eq 0 -and $encC2b -match 'FINAL ok=true') 'other-CRF job ok' "exit=$codeC2b"
+Check ($encC2b -notmatch 'reusing the cached analysis') 'another CRF is not served the cached analysis'
+Check ($encC2b -match 'Auto-Boost 1/4: fast pass') 'another CRF really re-runs the fast pass'
+Check ($encC2b -match 'Auto-Boost: analysis cached') 'the other-CRF analysis is stored too'
 
 # Same output name as the cold run but a different geometry (a resize,
 # which forces the vspipe pipe - a crop would add the encoder's own

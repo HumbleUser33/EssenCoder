@@ -19,6 +19,14 @@
 # First measured 2026-12-11 under the v2.0 ratio maths (docs/boost-crf-
 # reuse.md); re-issued 2026-12-15 for the v2.1 port (docs/auto-boost-v21.md).
 #
+# MEASURED 2026-12-15 (v2.1, this script): 4 sources (2 HDR, 1 tonemapped SDR,
+# 1 long SDR) x CRF 24/30/36, 65 scenes - the scene LIST never moved, but the
+# boost DECISION moves by a median of up to 1.375 CRF (up to 70% of scenes
+# over 0.5 CRF). Rule agreed before measuring: median > 0.25 CRF -> the CRF
+# enters boostcache::analysis_signature, which it now does. Re-run this probe
+# whenever the fast pass, the metric or the multiplier changes: a flatter
+# operating point could take the CRF back out of the key.
+#
 # MEASURED FACT THAT SHAPED THE PROTOCOL (2026-12-11): with HDR/PQ content
 # the Essential encoder prints "HDR content with PQ transfer detected,
 # switching to PQ-optimized curve" and the CRF scale then maps to a much
@@ -85,7 +93,7 @@ $ALL_CASES = @(
     [pscustomobject]@{ Key = 'riddick-sdr'; File = 'Test-samples\Riddick-ORIG.mkv'; Start = 0; Sec = 60; Sdr = $true },
     # The long one (the source is 205 s): the scene-count workhorse.
     [pscustomobject]@{ Key = 'cyrano-2min'; File = 'Test-samples\Cyrano-ORIG.mkv'; Start = 0; Sec = 120; Sdr = $false },
-    [pscustomobject]@{ Key = 'sample2-90s'; File = 'Test-samples\Sample2.mkv'; Start = 0; Sec = 90; Sdr = $false }
+    [pscustomobject]@{ Key = 'sample2-90s'; File = 'Test-samples\Sample2-ORIG.mkv'; Start = 0; Sec = 90; Sdr = $false }
 )
 $crfList = @($Crfs -split '[,\s]+' | Where-Object { $_ } | ForEach-Object { [int]$_ })
 if ($crfList.Count -lt 2) { throw 'at least two CRFs are needed to compare (-Crfs 24,30,36)' }

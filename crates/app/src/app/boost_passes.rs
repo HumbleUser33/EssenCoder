@@ -9,10 +9,12 @@
 //!
 //! Once an analysis has finished, its samples and scene list go to the
 //! shared cache (`data/boostcache`, see [`essencoder_core::boostcache`])
-//! and the fast pass file is dropped: the next encode of the same source -
-//! any CRF, any profile, any output name - starts straight at the zone
-//! maths. The `abtemp` folder keeps working as before for interrupted
-//! jobs; its state file carries the same cache signature, so a folder
+//! and the fast pass file is dropped: the next encode of the same source
+//! at the same CRF - another profile or output name - starts straight at
+//! the zone maths (the scores are made at the job's CRF, so changing it
+//! re-runs the analysis - measured, see boostcache). The `abtemp` folder
+//! keeps working as before for interrupted jobs; its state file carries
+//! the same cache signature, so a folder
 //! left by *different* settings is never silently resumed.
 
 use std::path::{Path, PathBuf};
@@ -1264,11 +1266,40 @@ pub fn run_stages(
         )));
         let started = std::time::Instant::now();
         run_fast_pass(ctx, &fastpass)?;
-        let ffprobe = ctx
-            .ffprobe
-            .ok_or("ffprobe is needed for the Auto-Boost stages")?;
-        let nframes = probe_frame_count(ffprobe, &fastpass)?;
-        state.nframes = nframes;
+        // The frame count AND the scene list come straight out of the fast
+        // pass's own AV1 stream (`ivf::ivf_scenes`, the same OBU walk
+        // upstream v2.1 does) - no ffprobe child decoding a multi-gigabyte
+        // file. A stream the walk cannot read (or with no keyframe at frame
+        // 0, which no real encode produces) falls back to ffprobe, the tool
+        // that answered this question for years - an unreadable analysis is
+        // worth a slower encode, not a failed one.
+        let scenes = match essencoder_core::ivf::ivf_scenes(&fastpass) {
+            Ok(s) if s.keyframes.first() == Some(&0) => Some(s),
+            Ok(_) => {
+                (ctx.send)(WorkerEvent::EncodeLine(
+                    "Auto-Boost: the fast pass stream has no keyframe at frame 0 - asking ffprobe instead"
+                        .to_string(),
+                ));
+                None
+            }
+            Err(e) => {
+                (ctx.send)(WorkerEvent::EncodeLine(format!(
+                    "Auto-Boost: cannot read the scene list from the fast pass stream ({e}) - asking ffprobe instead"
+                )));
+                None
+            }
+        };
+        if let Some(s) = scenes {
+            state.nframes = s.frames;
+            state.keyframes = s.keyframes;
+        } else {
+            let ffprobe = ctx
+                .ffprobe
+                .ok_or("ffprobe is needed for the Auto-Boost stages")?;
+            state.nframes = probe_frame_count(ffprobe, &fastpass)?;
+            state.keyframes = probe_keyframes(ffprobe, &fastpass)?;
+        }
+        let nframes = state.nframes;
         state.stage = 1;
         save_state(&dir, &state)?;
         // The fps here tracks the FFT3D driver-state anomaly (see
@@ -1374,17 +1405,21 @@ pub fn run_stages(
         // later resume) must expand the samples with the same value.
         state.sample_step = step;
         state.stage = 2;
-        // Probe the scene list now: it comes from the fast pass, which is
-        // dropped from disk below once the analysis is recorded - a resume
-        // (and the cache) must never need the bitstream itself.
-        let kfprobe = ctx
-            .ffprobe
-            .ok_or("ffprobe is needed for the Auto-Boost stages")?;
-        state.keyframes = probe_keyframes(kfprobe, &fastpass)?;
+        // The scene list comes from the fast pass, which is dropped from
+        // disk below once the analysis is recorded - a resume (and the
+        // cache) must never need the bitstream itself. Stage 1 reads it
+        // from the IVF stream; a resume from a state file written before
+        // that (keyframes empty) still asks ffprobe here.
+        if state.keyframes.is_empty() {
+            let kfprobe = ctx
+                .ffprobe
+                .ok_or("ffprobe is needed for the Auto-Boost stages")?;
+            state.keyframes = probe_keyframes(kfprobe, &fastpass)?;
+        }
         save_state(&dir, &state)?;
         // Hand the numbers to the shared cache - samples + scene list,
-        // never the multi-GB fast pass: the next encode of this source,
-        // at any CRF, starts straight at the zone maths.
+        // never the multi-GB fast pass: the next encode of this source at
+        // the same CRF starts straight at the zone maths.
         if let Some(key) = &cache_key {
             let samples = scores_from_props_json(
                 &std::fs::read_to_string(&props).map_err(|e| format!("reading props.json: {e}"))?,
@@ -1398,7 +1433,7 @@ pub fn run_stages(
             };
             match boostcache::store(&cache_dir, ctx.source, ctx.encoder, key, &analysis) {
                 Ok(_) => (ctx.send)(WorkerEvent::EncodeLine(
-                    "Auto-Boost: analysis cached - re-encoding this source at another CRF will skip the fast pass and the scoring".to_string(),
+                    "Auto-Boost: analysis cached - re-encoding this source at the same CRF will skip the fast pass and the scoring".to_string(),
                 )),
                 Err(err) => (ctx.send)(WorkerEvent::EncodeLine(format!(
                     "Auto-Boost: could not cache the analysis ({err}) - this encode is unaffected"

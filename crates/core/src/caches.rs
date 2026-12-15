@@ -85,8 +85,8 @@ impl CacheKind {
                 "film-grain analyses (every frame read once), kept so re-encodes skip the analysis"
             }
             CacheKind::Boost => {
-                "Auto-Boost analyses (per-scene scores + scene list), kept so a new CRF or \
-                 profile skips the fast pass and the scoring"
+                "Auto-Boost analyses (per-scene scores + scene list), kept so re-encoding at \
+                 the same CRF with another profile skips the fast pass and the scoring"
             }
             CacheKind::AutoFit => {
                 "auto FFT3D fittings (brightness probe over a few frames), kept so re-encodes \

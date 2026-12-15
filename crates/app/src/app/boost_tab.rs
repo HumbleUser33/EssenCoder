@@ -295,9 +295,11 @@ impl EssenCoderApp {
                             )
                             .on_hover_text(
                                 "Every finished analysis is kept in the app's cache, so\n\
-                                 re-encoding the same source (other CRF, profile or output\n\
-                                 name) skips the fast pass and the scoring. Check this to\n\
-                                 redo both anyway - the fresh results replace the cached\n\
+                                 re-encoding the same source (same CRF, other profile or\n\
+                                 output name) skips the fast pass and the scoring. The\n\
+                                 scores are made at the job's CRF, so a different CRF\n\
+                                 re-runs the analysis. Check this to redo both anyway -\n\
+                                 the fresh results replace the cached\n\
                                  ones. One-shot: the box un-checks itself as soon as an\n\
                                  encode or a queued job takes it, and profiles never store\n\
                                  it.",
@@ -308,7 +310,7 @@ impl EssenCoderApp {
 
                 if self.encode.settings.boost.enabled {
                     let boost_hint = if self.encode.settings.rate_control == RateControl::Crf {
-                        "Encodes a fast analysis pass first, scores each scene against the source with XPSNR, then shifts that scene's CRF around your base value: hard scenes get more bits, easy ones fewer. The analysis files stay in a '<name>.abtemp' folder next to the output, so a cancelled job resumes where it stopped. A finished analysis is also cached (data/boostcache) - re-encoding the same source at another CRF or profile starts straight at the encode; force a redo with the box above, and the Tools page lists or clears the caches. Needs the vs-zip plugin (Tools page / install script)."
+                        "Encodes a fast analysis pass first, scores each scene against the source with XPSNR, then shifts that scene's CRF around your base value: hard scenes get more bits, easy ones fewer. The analysis files stay in a '<name>.abtemp' folder next to the output, so a cancelled job resumes where it stopped. A finished analysis is also cached (data/boostcache) - re-encoding the same source at the same CRF (other profile or output name) starts straight at the encode; a different CRF re-runs the analysis, because the scores are made at the job's CRF. Force a redo with the box above, and the Tools page lists or clears the caches. Needs the vs-zip plugin (Tools page / install script)."
                     } else {
                         "Auto-Boost only works with CRF rate control - switch 'Rate control' back to CRF on the AV1 page or turn it off."
                     };

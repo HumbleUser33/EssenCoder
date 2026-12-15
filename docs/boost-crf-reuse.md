@@ -16,6 +16,15 @@ Measured 2026-12-11, probe `scripts/probe-boost-crf-reuse.ps1`, raw report
 > per-scene gaps move" has to be answered again under the new multiplier.
 > The verdict below is kept as the record of what was measured, and the cache
 > carries `ALGO_VERSION`, so v2.0 entries are never served to v2.1 either way.
+>
+> **The v2.1 answer (same probe, re-run 2026-12-15):** the verdict **flipped**.
+> The scene list stayed identical (0 boundary differences), but the per-scene
+> boost decision moved by a median of up to **1.375 CRF** across the 12-step
+> spread (up to 70 % of scenes over 0.5 CRF, sign flips in 2 of 4 cases) -
+> above the 0.25 threshold the rule agreed before measuring. So the final CRF
+> is now **part of** `boostcache::analysis_signature` (`crf={:.2}`): changing
+> the CRF re-runs the fast pass and the scoring. The full table and the reading
+> of the numbers: `docs/auto-boost-v21.md`.
 
 ## Why this matters
 
