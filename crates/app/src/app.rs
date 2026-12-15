@@ -19,6 +19,7 @@ mod profiles_tab;
 mod progress_ui;
 mod queue_tab;
 mod resize_tab;
+mod subs_tab;
 mod tools_tab;
 mod video_tab;
 mod vs_probe;
@@ -114,6 +115,7 @@ enum Section {
     Tools,
     Video,
     Audio,
+    Subs,
     Crop,
     Denoise,
     Resize,
@@ -125,10 +127,11 @@ enum Section {
 }
 
 impl Section {
-    const ALL: [Section; 11] = [
+    const ALL: [Section; 12] = [
         Section::Tools,
         Section::Video,
         Section::Audio,
+        Section::Subs,
         Section::Crop,
         Section::Denoise,
         Section::Resize,
@@ -147,6 +150,7 @@ impl Section {
             Section::Denoise => "Denoise",
             Section::Resize => "Resize",
             Section::Audio => "Audio",
+            Section::Subs => "Subtitles",
             Section::Av1 => "AV1",
             Section::Grain => "Grain",
             Section::AutoBoost => "Auto-Boost",
@@ -642,6 +646,7 @@ impl EssenCoderApp {
             Section::Denoise => self.denoise_tab(ui),
             Section::Resize => self.resize_tab(ui),
             Section::Audio => self.audio_tab(ui),
+            Section::Subs => self.subs_tab(ui),
             Section::Av1 => self.av1_tab(ui),
             Section::Grain => self.grain_tab(ui),
             Section::AutoBoost => self.boost_tab(ui),
@@ -746,6 +751,7 @@ fn section_hint(section: Section) -> &'static str {
         Section::Denoise => "FFT3dNeoCL GPU denoise parameters",
         Section::Resize => "target size and kernel, filter order",
         Section::Audio => "which audio tracks the MKV keeps, delay, optional Opus re-encode",
+        Section::Subs => "which subtitles the MKV keeps, external files, delay",
         Section::Av1 => "codec: speed, tune, container, rate control",
         Section::Grain => "encoder grain: film grain, photon noise, grain tables",
         Section::AutoBoost => "per-scene quality equalising (CRF zones)",
@@ -1001,7 +1007,8 @@ mod tests {
     #[test]
     fn every_page_renders_with_a_loaded_setup() {
         use essencoder_core::encode::{
-            AudioMode, AudioSettings, AudioTrack, Container, GrainMode, RateControl, Zone,
+            AudioMode, AudioSettings, AudioTrack, Container, GrainMode, RateControl, SubFile,
+            SubMode, SubSettings, SubTrack, Zone,
         };
         use essencoder_core::probe::{Chapter, HdrInfo, MasteringDisplay, Track};
 
@@ -1033,13 +1040,22 @@ mod tests {
                 sample_rate: Some(48_000),
                 bit_rate_kbps: Some(3891),
             }],
-            subtitles: vec![Track {
-                index: 2,
-                codec: "srt".to_string(),
-                language: Some("fre".to_string()),
-                forced: true,
-                ..Default::default()
-            }],
+            subtitles: vec![
+                Track {
+                    index: 2,
+                    codec: "srt".to_string(),
+                    language: Some("fre".to_string()),
+                    forced: true,
+                    ..Default::default()
+                },
+                Track {
+                    index: 3,
+                    codec: "ass".to_string(),
+                    language: Some("eng".to_string()),
+                    title: Some("Commentary".to_string()),
+                    ..Default::default()
+                },
+            ],
             chapters: vec![
                 Chapter {
                     start_secs: 0.0,
@@ -1115,6 +1131,20 @@ mod tests {
         app.encode.audio_pass.done = 2;
         app.encode.audio_pass.total = 6;
         app.encode.audio_pass.label = "audio track 1 of 2: converting to FLAC".to_string();
+        // Subtitles page in Select mode: the first source subtitle ticked
+        // with a delay, and one external file added, so the checkboxes, the
+        // delay widget and the file row all draw.
+        app.encode.settings.subs = SubSettings {
+            mode: SubMode::Select,
+            tracks: vec![SubTrack {
+                stream_index: 2,
+                delay_ms: 300,
+            }],
+            external: vec![SubFile {
+                path: std::path::PathBuf::from("C:\\subs\\Commentary.srt"),
+                delay_ms: 0,
+            }],
+        };
         // Crop page: a full-frame preview so the interactive 1:1 view,
         // the pan sliders and the crop-line overlay all draw.
         app.encode.crop.preview_frame = Some(essencoder_core::crop::CroppedFrame {

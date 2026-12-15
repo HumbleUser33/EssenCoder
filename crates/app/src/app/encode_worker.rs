@@ -1431,6 +1431,33 @@ pub(crate) fn spawn_worker(
                         .as_ref()
                         .map(|info| info.audio.clone())
                         .unwrap_or_default();
+                    let probe_subs: Vec<essencoder_core::probe::Track> = video
+                        .as_ref()
+                        .map(|info| info.subtitles.clone())
+                        .unwrap_or_default();
+                    // An external subtitle file that vanished since it was
+                    // added (moved, cleaned up) is skipped with a log line:
+                    // a subtitle must never cost the movie, like the audio
+                    // fallbacks (items 28 and 42). mkvmerge would otherwise
+                    // refuse the whole call over one missing input.
+                    let mut subs = settings.subs.clone();
+                    let mut dropped_subs = 0;
+                    subs.external.retain(|f| {
+                        let ok = f.path.is_file();
+                        if !ok {
+                            dropped_subs += 1;
+                            log.line(&format!(
+                                "mux: subtitle file not found, skipped: {}",
+                                f.path.display()
+                            ));
+                        }
+                        ok
+                    });
+                    if dropped_subs > 0 {
+                        send(WorkerEvent::EncodeLine(format!(
+                            "mux: {dropped_subs} subtitle file(s) not found, skipped"
+                        )));
+                    }
                     let mounts =
                         audio_pass::opus_mounts(&settings.audio, video.as_ref(), &audio_ready);
                     if !mounts.is_empty() {
@@ -1446,7 +1473,9 @@ pub(crate) fn spawn_worker(
                         &source,
                         final_out,
                         &settings.audio,
+                        &subs,
                         &probe_audio,
+                        &probe_subs,
                         &mkv_audio_tids,
                         &mkv_sub_tids,
                         &mounts,

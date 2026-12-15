@@ -133,6 +133,20 @@ pub fn summary(settings: &EncodeSettings) -> String {
             parts.push(format!("audio {} chosen", settings.audio.tracks.len()));
         }
     }
+    // Subtitles only show up when they deviate from "copy every source
+    // track, no extra files" (the default and the pre-0.5.0 behavior).
+    let ext = settings.subs.external.len();
+    match settings.subs.mode {
+        crate::encode::SubMode::All if ext == 0 => {}
+        crate::encode::SubMode::All => parts.push(format!("subs +{ext} file(s)")),
+        crate::encode::SubMode::None if ext == 0 => parts.push("no subs".to_string()),
+        crate::encode::SubMode::None => parts.push(format!("subs {ext} file(s) only")),
+        crate::encode::SubMode::Select => parts.push(if ext == 0 {
+            format!("subs {} chosen", settings.subs.tracks.len())
+        } else {
+            format!("subs {} chosen +{ext} file(s)", settings.subs.tracks.len())
+        }),
+    }
     if settings.grain.mode != crate::encode::GrainMode::Off {
         parts.push(format!("grain {:?}", settings.grain.mode));
     }
@@ -333,6 +347,42 @@ mod tests {
             summary(&s),
             "slow/MKV - CRF 22.5 - denoise 2 - boost 1 in 1"
         );
+    }
+
+    #[test]
+    fn summary_mentions_subtitles_choices() {
+        use crate::encode::{SubFile, SubMode, SubSettings, SubTrack};
+        let mut s = sample();
+        // The default (every source subtitle, no file) stays invisible:
+        // exactly the pre-0.5.0 behavior, nothing worth a line.
+        assert_eq!(s.subs, SubSettings::default());
+        assert_eq!(summary(&s), "slow/MKV - CRF 22.5");
+        s.subs.mode = SubMode::None;
+        assert_eq!(summary(&s), "slow/MKV - CRF 22.5 - no subs");
+        s.subs.external.push(SubFile {
+            path: std::path::PathBuf::from("C:\\s.eng.srt"),
+            delay_ms: 0,
+        });
+        assert_eq!(summary(&s), "slow/MKV - CRF 22.5 - subs 1 file(s) only");
+        s.subs.mode = SubMode::Select;
+        s.subs.tracks.push(SubTrack {
+            stream_index: 4,
+            delay_ms: 0,
+        });
+        assert_eq!(
+            summary(&s),
+            "slow/MKV - CRF 22.5 - subs 1 chosen +1 file(s)"
+        );
+        s.subs.external.clear();
+        assert_eq!(summary(&s), "slow/MKV - CRF 22.5 - subs 1 chosen");
+        // All copies everything: invisible unless files were added too.
+        s.subs.mode = SubMode::All;
+        assert_eq!(summary(&s), "slow/MKV - CRF 22.5");
+        s.subs.external.push(SubFile {
+            path: std::path::PathBuf::from("C:\\s.eng.srt"),
+            delay_ms: 0,
+        });
+        assert_eq!(summary(&s), "slow/MKV - CRF 22.5 - subs +1 file(s)");
     }
 
     #[test]

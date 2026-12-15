@@ -580,6 +580,15 @@ impl EssenCoderApp {
                         .as_ref()
                         .map(|i| i.audio.clone())
                         .unwrap_or_default();
+                    let probe_subs: Vec<_> = self
+                        .encode
+                        .info
+                        .as_ref()
+                        .map(|i| i.subtitles.clone())
+                        .unwrap_or_default();
+                    // Mirror the worker's skip of vanished subtitle files.
+                    let mut subs = self.encode.settings.subs.clone();
+                    subs.external.retain(|f| f.path.is_file());
                     // The tags XML is written whenever the temp file
                     // carries the encoder version (always, in practice).
                     let tags = dyn_meta_temp_path(&encoder_out, "essencoder-tags.xml");
@@ -588,7 +597,9 @@ impl EssenCoderApp {
                         source,
                         final_out,
                         &self.encode.settings.audio,
+                        &subs,
                         &probe_audio,
+                        &probe_subs,
                         &tids("audio"),
                         &tids("subtitles"),
                         &mounts,
@@ -940,6 +951,17 @@ impl EssenCoderApp {
                     .prune_to(|i| audio_streams.contains(&i));
                 if self.encode.settings.audio.tracks.len() < before {
                     self.push_log("audio page: dropped chosen tracks this source does not have");
+                }
+                let sub_streams = info.subtitles.iter().map(|t| t.index).collect::<Vec<_>>();
+                let before = self.encode.settings.subs.tracks.len();
+                self.encode
+                    .settings
+                    .subs
+                    .prune_to(|i| sub_streams.contains(&i));
+                if self.encode.settings.subs.tracks.len() < before {
+                    self.push_log(
+                        "subtitles page: dropped chosen tracks this source does not have",
+                    );
                 }
                 // The finished-Opus status belongs to the previous file
                 // (a running pass keeps its own state and ends as usual).

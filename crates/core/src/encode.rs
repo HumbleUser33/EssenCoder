@@ -385,6 +385,66 @@ impl AudioSettings {
     }
 }
 
+/// Which of the source's subtitle tracks land in the MKV (the Subtitles
+/// page). The same three choices as [`AudioMode`], and they only apply to
+/// the source: the page's external files ride along in every mode.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SubMode {
+    /// Every source subtitle is copied - the default, and exactly what the
+    /// app did before the Subtitles page existed (old jobs and profiles
+    /// without a `subs` field load as this).
+    #[default]
+    All,
+    /// No subtitle from the source (external files, if any, still land in
+    /// the MKV - tick this and add none for a subtitle-free file).
+    None,
+    /// Only the ticked tracks, in container order, each with an optional
+    /// delay.
+    Select,
+}
+
+/// One chosen source subtitle track: the ffprobe stream index of the
+/// source (the number the Video page lists) plus a delay in milliseconds -
+/// positive = the subtitle appears later than the picture (measured with
+/// the bundled mkvmerge v104: `--sync` lands verbatim in the track's
+/// start_time).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubTrack {
+    pub stream_index: u32,
+    pub delay_ms: i32,
+}
+
+/// One external subtitle file added on the Subtitles page: anything
+/// mkvmerge reads as a subtitle (`.srt`, `.ass`/`.ssa`, VobSub `.idx`/`.sub`,
+/// Blu-ray `.sup`, WebVTT `.vtt`, ...) - it converts text formats itself,
+/// no ffmpeg step anywhere. A delay shifts it exactly like a source track.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubFile {
+    pub path: std::path::PathBuf,
+    pub delay_ms: i32,
+}
+
+/// The Subtitles page choices, carried by profiles and queue jobs like
+/// every other setting.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SubSettings {
+    pub mode: SubMode,
+    /// Only meaningful in `Select` mode.
+    pub tracks: Vec<SubTrack>,
+    /// Files added beside the source's own subtitles, in list order (the
+    /// order they land in the MKV after the source tracks).
+    pub external: Vec<SubFile>,
+}
+
+impl SubSettings {
+    /// Keep only the selections the source actually has subtitle tracks
+    /// for (the same rule as [`AudioSettings::prune_to`]).
+    pub fn prune_to(&mut self, stream_indexes: impl Fn(u32) -> bool) {
+        self.tracks.retain(|t| stream_indexes(t.stream_index));
+    }
+}
+
 /// Rate mode of the Opus encoder (StaxRip: Mode). VBR is the codec's
 /// default and StaxRip's; CBR exists for strict streaming setups.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -695,7 +755,7 @@ pub struct EncodeSettings {
     pub speed: Speed,
     /// `--tune` optimization target (encoder default: PSNR).
     pub tune: Tune,
-    /// Final output container (WebM natively, MKV via ffmpeg copy-mux).
+    /// Final output container (WebM natively, MKV via the mkvmerge mux).
     pub container: Container,
     pub rate_control: RateControl,
     /// CRF value, supports 0.25 steps (v4.3.x quarter-step CRF).
@@ -716,6 +776,9 @@ pub struct EncodeSettings {
     /// Source audio tracks kept by the MKV mux (Audio page); ignored for
     /// WebM, which carries video only.
     pub audio: AudioSettings,
+    /// Source subtitles kept by the MKV mux and external subtitle files
+    /// (Subtitles page); ignored for WebM like the audio.
+    pub subs: SubSettings,
     /// Extra encoder options typed by the user on the AV1 page. They are
     /// appended last: measured with the bundled v4.3.1-fast, when an option
     /// appears twice the encoder keeps the *last* value (`--crf 20 --crf 45`
@@ -747,6 +810,7 @@ impl Default for EncodeSettings {
             filters: FilterSettings::default(),
             boost: crate::boost::AutoBoostSettings::default(),
             audio: AudioSettings::default(),
+            subs: SubSettings::default(),
             custom_args: String::new(),
         }
     }
@@ -1630,21 +1694,26 @@ pub fn mkvmerge_encoder_tag_xml(encoder: &str) -> String {
 /// `None` passes `-A`, and `Select` lists the chosen tracks' TIDs:
 /// mapped from the ffprobe stream index by pairing the probe's audio
 /// list with `mkv_audio_tids`, both in container order - a position
-/// mismatch is refused, never guessed. A per-track delay is
-/// `--sync <TID>:<ms>` (positive = plays later, the Audio page's
-/// promise; the same value the old `-itsoffset` carried).
-/// `--track-order` pins video → audio → subtitles so a replaced Opus
-/// track keeps its slot beside the audio instead of landing after the
-/// subtitles. `Err` names the first unselectable track - a wrong audio
-/// choice beats a silent one, and the worker's video-only fallback
-/// (item 28) keeps the finished encode.
-#[allow(clippy::too_many_arguments)] // one parameter per mux input kind (tracks, Opus, tags, chapters)
+/// mismatch is refused, never guessed. The subtitles follow the exact
+/// same rule (`SubSettings`, the Subtitles page; `-S` /
+/// `--subtitle-tracks`); `external` files are added as their own inputs
+/// after the Opus mounts, in list order, and land after the source's
+/// subtitles. A per-track delay is `--sync <TID>:<ms>` (positive =
+/// plays later, measured to land verbatim in the track's start_time;
+/// the same value the old `-itsoffset` carried). `--track-order` pins
+/// video → audio → subtitles so a replaced Opus track keeps its slot
+/// beside the audio instead of landing after the subtitles. `Err` names
+/// the first unselectable track - a wrong choice beats a silent one,
+/// and the worker's video-only fallback (item 28) keeps the encode.
+#[allow(clippy::too_many_arguments)] // one parameter per mux input kind (audio, subs, Opus, tags, chapters)
 pub fn mkvmerge_mux_args(
     video: &std::path::Path,
     source: &std::path::Path,
     output: &std::path::Path,
     audio: &AudioSettings,
+    subs: &SubSettings,
     probe_audio: &[crate::probe::Track],
+    probe_subs: &[crate::probe::Track],
     mkv_audio_tids: &[u32],
     mkv_sub_tids: &[u32],
     opus: &[OpusMount<'_>],
@@ -1716,6 +1785,60 @@ pub fn mkvmerge_mux_args(
         }
     }
 
+    // Subtitles as they land in the output (mkvmerge reference, delay):
+    // the kept source tracks first (container order), then the external
+    // files in list order. Each external file is its own input; the file
+    // ids continue after the Opus mounts.
+    let mut sub_out: Vec<(String, i32)> = Vec::new();
+    let mut kept_subs: Vec<u32> = Vec::new();
+    match subs.mode {
+        SubMode::All => {
+            for tid in mkv_sub_tids {
+                sub_out.push((format!("1:{tid}"), 0));
+            }
+        }
+        SubMode::None => {}
+        SubMode::Select => {
+            let mut sel: Vec<&SubTrack> = subs.tracks.iter().collect();
+            sel.sort_by_key(|t| t.stream_index);
+            // The same positional pairing as the audio: ffprobe index ->
+            // mkvmerge TID, refusal over guessing.
+            if probe_subs.len() != mkv_sub_tids.len() {
+                return Err(format!(
+                    "the probe sees {} subtitle track(s), mkvmerge sees {} - cannot map them safely",
+                    probe_subs.len(),
+                    mkv_sub_tids.len()
+                ));
+            }
+            for t in &sel {
+                let tid = probe_subs
+                    .iter()
+                    .position(|p| p.index == t.stream_index)
+                    .and_then(|i| mkv_sub_tids.get(i))
+                    .copied();
+                match tid {
+                    Some(tid) => {
+                        kept_subs.push(tid);
+                        sub_out.push((format!("1:{tid}"), t.delay_ms));
+                    }
+                    None => {
+                        return Err(format!(
+                            "chosen subtitle track {} is not in the source",
+                            t.stream_index
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    let mut external_subs: Vec<(u32, &SubFile)> = Vec::new();
+    let sub_file_base = 2 + opus_files.len() as u32;
+    for (k, f) in subs.external.iter().enumerate() {
+        let file = sub_file_base + k as u32;
+        external_subs.push((file, f));
+        sub_out.push((format!("{file}:0"), f.delay_ms));
+    }
+
     let mut args = vec![
         "--ui-language".to_string(),
         "en".to_string(),
@@ -1751,7 +1874,22 @@ pub fn mkvmerge_mux_args(
             src.extend(["--audio-tracks".to_string(), list.join(",")]);
         }
     }
-    for (r, delay) in &audio_out {
+    // The subtitles follow the same exclusion rule (the Subtitles page).
+    match subs.mode {
+        SubMode::None => src.push("-S".to_string()),
+        SubMode::Select => {
+            if kept_subs.is_empty() {
+                src.push("-S".to_string());
+            } else {
+                let list: Vec<String> = kept_subs.iter().map(|t| t.to_string()).collect();
+                src.extend(["--subtitle-tracks".to_string(), list.join(",")]);
+            }
+        }
+        SubMode::All => {}
+    }
+    // Delays of every track still coming from the source (audio and
+    // subtitles; the external files' delays are written at their mounts).
+    for (r, delay) in audio_out.iter().chain(sub_out.iter()) {
         if *delay != 0 {
             if let Some(tid) = r.strip_prefix("1:") {
                 src.extend(["--sync".to_string(), format!("{tid}:{delay}")]);
@@ -1782,11 +1920,22 @@ pub fn mkvmerge_mux_args(
         args.push(m.path.display().to_string());
     }
 
+    // Files after the Opus mounts, the external subtitle files: mkvmerge
+    // reads every subtitle format itself (text formats are converted by
+    // mkvtoolnix, `.sup`/VobSub pass as image subtitles) - no ffmpeg
+    // anywhere. Options written before a path are scoped to that input.
+    for (_, f) in &external_subs {
+        if f.delay_ms != 0 {
+            args.extend(["--sync".to_string(), format!("0:{}", f.delay_ms)]);
+        }
+        args.push(f.path.display().to_string());
+    }
+
     // Output order: video, audio (source order, replacements in place),
-    // subtitles.
+    // subtitles (kept source tracks, then the external files).
     let mut order: Vec<String> = vec!["0:0".to_string()];
     order.extend(audio_out.iter().map(|(r, _)| r.clone()));
-    order.extend(mkv_sub_tids.iter().map(|t| format!("1:{t}")));
+    order.extend(sub_out.iter().map(|(r, _)| r.clone()));
     args.extend(["--track-order".to_string(), order.join(",")]);
     Ok(args)
 }
@@ -2276,6 +2425,7 @@ mod tests {
             filters: Default::default(),
             boost: Default::default(),
             audio: Default::default(),
+            subs: Default::default(),
         }
     }
 
@@ -2303,20 +2453,31 @@ mod tests {
         assert!(joined.contains("--crf 28"), "{joined}");
     }
 
-    fn probe_track(index: u32) -> crate::probe::Track {
+    fn probe_track(index: u32, codec: &str) -> crate::probe::Track {
         crate::probe::Track {
             index,
-            codec: "eac3".into(),
+            codec: codec.into(),
             ..Default::default()
         }
     }
 
     /// Probe audio at ffprobe indices 2, 3, 5 -> mkvmerge TIDs 1, 2, 4
-    /// (the shift a rip with a cover-art attachment produces), plus one
-    /// subtitle (TID 6). mkvmerge's file id for the source is always 1.
-    fn mux_fixture() -> (Vec<crate::probe::Track>, Vec<u32>, Vec<u32>) {
+    /// (the shift a rip with a cover-art attachment produces), and one
+    /// subtitle (ffprobe 7 -> TID 6). mkvmerge's file id for the source
+    /// is always 1.
+    fn mux_fixture() -> (
+        Vec<crate::probe::Track>,
+        Vec<crate::probe::Track>,
+        Vec<u32>,
+        Vec<u32>,
+    ) {
         (
-            vec![probe_track(2), probe_track(3), probe_track(5)],
+            vec![
+                probe_track(2, "eac3"),
+                probe_track(3, "truehd"),
+                probe_track(5, "dts"),
+            ],
+            vec![probe_track(7, "subrip")],
             vec![1, 2, 4],
             vec![6],
         )
@@ -2326,7 +2487,7 @@ mod tests {
     fn mux_audio_modes_mkvmerge() {
         let p = std::path::Path::new;
         let (v, s, o) = (p("v.webm"), p("C:\\src.mkv"), p("C:\\out.mkv"));
-        let (probe, tids, subs) = mux_fixture();
+        let (probe, psubs, tids, subs) = mux_fixture();
         // Default (All): mkvmerge copies every audio/subtitle of the
         // source by itself - only the exclusions and the order pin appear.
         let all = mkvmerge_mux_args(
@@ -2334,7 +2495,9 @@ mod tests {
             s,
             o,
             &AudioSettings::default(),
+            &SubSettings::default(),
             &probe,
+            &psubs,
             &tids,
             &subs,
             &[],
@@ -2356,9 +2519,22 @@ mod tests {
             tracks: Vec::new(),
             opus: Default::default(),
         };
-        let args = mkvmerge_mux_args(v, s, o, &none, &probe, &tids, &subs, &[], None, true)
-            .unwrap()
-            .join(" ");
+        let args = mkvmerge_mux_args(
+            v,
+            s,
+            o,
+            &none,
+            &SubSettings::default(),
+            &probe,
+            &psubs,
+            &tids,
+            &subs,
+            &[],
+            None,
+            true,
+        )
+        .unwrap()
+        .join(" ");
         assert!(args.contains("-A"), "{args}");
         assert!(args.contains("--track-order 0:0,1:6"), "{args}");
         // Chapters off (the Muxing toggle) lands on the source file.
@@ -2367,7 +2543,9 @@ mod tests {
             s,
             o,
             &AudioSettings::default(),
+            &SubSettings::default(),
             &probe,
+            &psubs,
             &tids,
             &subs,
             &[],
@@ -2386,9 +2564,22 @@ mod tests {
             tracks: Vec::new(),
             opus: Default::default(),
         };
-        let args = mkvmerge_mux_args(v, s, o, &empty, &probe, &tids, &subs, &[], None, true)
-            .unwrap()
-            .join(" ");
+        let args = mkvmerge_mux_args(
+            v,
+            s,
+            o,
+            &empty,
+            &SubSettings::default(),
+            &probe,
+            &psubs,
+            &tids,
+            &subs,
+            &[],
+            None,
+            true,
+        )
+        .unwrap()
+        .join(" ");
         assert!(
             args.contains("-A") && args.contains("--track-order 0:0,1:6"),
             "{args}"
@@ -2399,7 +2590,7 @@ mod tests {
     fn mux_select_maps_probe_indices_to_mkvmerge_tids() {
         let p = std::path::Path::new;
         let (v, s, o) = (p("v.webm"), p("C:\\src.mkv"), p("C:\\out.mkv"));
-        let (probe, tids, subs) = mux_fixture();
+        let (probe, psubs, tids, subs) = mux_fixture();
         // Chosen by ffprobe index (5: +250 ms, 3: none, 2: -100 ms): they
         // sort to probe order 2, 3, 5 and map onto mkvmerge TIDs 1, 2, 4.
         let sel = AudioSettings {
@@ -2420,9 +2611,22 @@ mod tests {
             ],
             opus: Default::default(),
         };
-        let args = mkvmerge_mux_args(v, s, o, &sel, &probe, &tids, &subs, &[], None, true)
-            .unwrap()
-            .join(" ");
+        let args = mkvmerge_mux_args(
+            v,
+            s,
+            o,
+            &sel,
+            &SubSettings::default(),
+            &probe,
+            &psubs,
+            &tids,
+            &subs,
+            &[],
+            None,
+            true,
+        )
+        .unwrap()
+        .join(" ");
         assert!(args.contains("--audio-tracks 1,2,4"), "{args}");
         // Delays are per source track, positive plays later.
         assert!(args.contains("--sync 1:-100"), "{args}");
@@ -2435,7 +2639,7 @@ mod tests {
     fn mux_select_refuses_tracks_it_cannot_map() {
         let p = std::path::Path::new;
         let (v, s, o) = (p("v.webm"), p("C:\\src.mkv"), p("C:\\out.mkv"));
-        let (probe, tids, subs) = mux_fixture();
+        let (probe, psubs, tids, subs) = mux_fixture();
         // The mux-fallback trigger: a chosen stream the source lacks.
         let bad = AudioSettings {
             mode: AudioMode::Select,
@@ -2445,8 +2649,21 @@ mod tests {
             }],
             opus: Default::default(),
         };
-        let err = mkvmerge_mux_args(v, s, o, &bad, &probe, &tids, &subs, &[], None, true)
-            .expect_err("must not mux a ghost track");
+        let err = mkvmerge_mux_args(
+            v,
+            s,
+            o,
+            &bad,
+            &SubSettings::default(),
+            &probe,
+            &psubs,
+            &tids,
+            &subs,
+            &[],
+            None,
+            true,
+        )
+        .expect_err("must not mux a ghost track");
         assert!(err.contains("audio track 999"), "{err}");
         // A probe and an identify that disagree on the audio count could
         // map every later choice onto the wrong track - refused, not guessed.
@@ -2458,8 +2675,21 @@ mod tests {
             }],
             opus: Default::default(),
         };
-        let err = mkvmerge_mux_args(v, s, o, &sel, &probe, &[1], &subs, &[], None, true)
-            .expect_err("a track-count mismatch must be loud");
+        let err = mkvmerge_mux_args(
+            v,
+            s,
+            o,
+            &sel,
+            &SubSettings::default(),
+            &probe,
+            &psubs,
+            &[1],
+            &subs,
+            &[],
+            None,
+            true,
+        )
+        .expect_err("a track-count mismatch must be loud");
         assert!(err.contains("cannot map them safely"), "{err}");
     }
 
@@ -2467,7 +2697,7 @@ mod tests {
     fn mux_opus_files_replace_their_source_tracks() {
         let p = std::path::Path::new;
         let (v, s, o) = (p("v.webm"), p("C:\\src.mkv"), p("C:\\out.mkv"));
-        let (probe, tids, subs) = mux_fixture();
+        let (probe, psubs, tids, subs) = mux_fixture();
         // ffprobe track 2 (100 ms, replaced), 3 (0, copied), 5 (100 ms,
         // replaced): the finished Opus files take inputs 2 and 3, the
         // source keeps only TID 2, and the output order keeps each
@@ -2504,9 +2734,22 @@ mod tests {
                 title: None,
             },
         ];
-        let args = mkvmerge_mux_args(v, s, o, &sel, &probe, &tids, &subs, &opus, None, true)
-            .unwrap()
-            .join(" ");
+        let args = mkvmerge_mux_args(
+            v,
+            s,
+            o,
+            &sel,
+            &SubSettings::default(),
+            &probe,
+            &psubs,
+            &tids,
+            &subs,
+            &opus,
+            None,
+            true,
+        )
+        .unwrap()
+        .join(" ");
         // The source keeps exactly the one copied track (TID 2 of 1,2,4).
         assert!(args.contains("--audio-tracks 2"), "{args}");
         // Options scoped to the mount they precede: identity first, then
@@ -2533,13 +2776,15 @@ mod tests {
         // leaves no ENCODER tag behind.
         let p = std::path::Path::new;
         let (v, s, o) = (p("v.webm"), p("C:\\src.mkv"), p("C:\\out.mkv"));
-        let (probe, tids, subs) = mux_fixture();
+        let (probe, psubs, tids, subs) = mux_fixture();
         let args = mkvmerge_mux_args(
             v,
             s,
             o,
             &AudioSettings::default(),
+            &SubSettings::default(),
             &probe,
+            &psubs,
             &tids,
             &subs,
             &[],
@@ -2570,7 +2815,9 @@ mod tests {
             s,
             o,
             &AudioSettings::default(),
+            &SubSettings::default(),
             &probe,
+            &psubs,
             &tids,
             &subs,
             &[],
@@ -2580,6 +2827,253 @@ mod tests {
         .unwrap()
         .join(" ");
         assert!(!plain.contains("--tags"), "{plain}");
+    }
+
+    #[test]
+    fn mux_subtitle_modes_and_select_mapping() {
+        let p = std::path::Path::new;
+        let (v, s, o) = (p("v.webm"), p("C:\\src.mkv"), p("C:\\out.mkv"));
+        let (probe, psubs, tids, subs) = mux_fixture();
+        let audio = AudioSettings::default();
+        // None: the source contributes no subtitle at all.
+        let none = SubSettings {
+            mode: SubMode::None,
+            tracks: Vec::new(),
+            external: Vec::new(),
+        };
+        let args = mkvmerge_mux_args(
+            v,
+            s,
+            o,
+            &audio,
+            &none,
+            &probe,
+            &psubs,
+            &tids,
+            &subs,
+            &[],
+            None,
+            true,
+        )
+        .unwrap()
+        .join(" ");
+        assert!(args.contains("-S"), "{args}");
+        assert!(
+            args.contains("--track-order 0:0,1:1,1:2,1:4"),
+            "no subtitle in the order: {args}"
+        );
+        // Select: ffprobe 7 maps to TID 6 (the positional pairing), with
+        // its delay on the source file.
+        let sel = SubSettings {
+            mode: SubMode::Select,
+            tracks: vec![
+                SubTrack {
+                    stream_index: 99,
+                    delay_ms: 0,
+                },
+                SubTrack {
+                    stream_index: 7,
+                    delay_ms: -200,
+                },
+            ],
+            external: Vec::new(),
+        };
+        let err = mkvmerge_mux_args(
+            v,
+            s,
+            o,
+            &audio,
+            &sel,
+            &probe,
+            &psubs,
+            &tids,
+            &subs,
+            &[],
+            None,
+            true,
+        )
+        .expect_err("a chosen subtitle the source lacks must not be muxed");
+        assert!(err.contains("subtitle track 99"), "{err}");
+        let sel = SubSettings {
+            mode: SubMode::Select,
+            tracks: vec![SubTrack {
+                stream_index: 7,
+                delay_ms: -200,
+            }],
+            external: Vec::new(),
+        };
+        let args = mkvmerge_mux_args(
+            v,
+            s,
+            o,
+            &audio,
+            &sel,
+            &probe,
+            &psubs,
+            &tids,
+            &subs,
+            &[],
+            None,
+            true,
+        )
+        .unwrap()
+        .join(" ");
+        assert!(args.contains("--subtitle-tracks 6"), "{args}");
+        assert!(args.contains("--sync 6:-200"), "{args}");
+        assert!(!args.contains("-S "), "{args}");
+        // An empty selection drops every source subtitle.
+        let empty = SubSettings {
+            mode: SubMode::Select,
+            tracks: Vec::new(),
+            external: Vec::new(),
+        };
+        let args = mkvmerge_mux_args(
+            v,
+            s,
+            o,
+            &audio,
+            &empty,
+            &probe,
+            &psubs,
+            &tids,
+            &subs,
+            &[],
+            None,
+            true,
+        )
+        .unwrap()
+        .join(" ");
+        assert!(
+            args.contains("-S") && args.contains("--track-order 0:0,1:1,1:2,1:4"),
+            "{args}"
+        );
+        // A probe and an identify that disagree on the subtitle count are
+        // refused, exactly like the audio.
+        let err = mkvmerge_mux_args(
+            v,
+            s,
+            o,
+            &audio,
+            &sel,
+            &probe,
+            &psubs,
+            &tids,
+            &[],
+            &[],
+            None,
+            true,
+        )
+        .expect_err("a subtitle track-count mismatch must be loud");
+        assert!(err.contains("subtitle track(s)"), "{err}");
+    }
+
+    #[test]
+    fn mux_external_subtitle_files_are_their_own_inputs() {
+        let p = std::path::Path::new;
+        let (v, s, o) = (p("v.webm"), p("C:\\src.mkv"), p("C:\\out.mkv"));
+        let (probe, psubs, tids, subs) = mux_fixture();
+        let audio = AudioSettings::default();
+        // One kept source subtitle, then the two files: their inputs
+        // start after the Opus mounts (2 here), each delay rides on its
+        // own mount, and the order lists them after the source subtitle.
+        let sset = SubSettings {
+            mode: SubMode::All,
+            tracks: Vec::new(),
+            external: vec![
+                SubFile {
+                    path: p("C:\\subs\\forced.srt").to_path_buf(),
+                    delay_ms: 250,
+                },
+                SubFile {
+                    path: p("C:\\subs\\commentary.ass").to_path_buf(),
+                    delay_ms: 0,
+                },
+            ],
+        };
+        let args = mkvmerge_mux_args(
+            v,
+            s,
+            o,
+            &audio,
+            &sset,
+            &probe,
+            &psubs,
+            &tids,
+            &subs,
+            &[],
+            None,
+            true,
+        )
+        .unwrap()
+        .join(" ");
+        assert!(
+            args.contains("--sync 0:250 C:\\subs\\forced.srt C:\\subs\\commentary.ass"),
+            "{args}"
+        );
+        assert!(
+            args.contains("--track-order 0:0,1:1,1:2,1:4,1:6,2:0,3:0"),
+            "{args}"
+        );
+        // Subtitles None from the source, the files still come along
+        // (-S only ever sits on the source file).
+        let sset = SubSettings {
+            mode: SubMode::None,
+            tracks: Vec::new(),
+            external: vec![SubFile {
+                path: p("C:\\subs\\forced.srt").to_path_buf(),
+                delay_ms: 0,
+            }],
+        };
+        let args = mkvmerge_mux_args(
+            v,
+            s,
+            o,
+            &audio,
+            &sset,
+            &probe,
+            &psubs,
+            &tids,
+            &subs,
+            &[],
+            None,
+            true,
+        )
+        .unwrap()
+        .join(" ");
+        assert!(args.contains("-S"), "{args}");
+        assert!(args.contains("--track-order 0:0,1:1,1:2,1:4,2:0"), "{args}");
+        // With Opus mounts, the subtitle files continue the input numbering.
+        let audio_sel = AudioSettings {
+            mode: AudioMode::Select,
+            tracks: vec![AudioTrack {
+                stream_index: 2,
+                delay_ms: 0,
+            }],
+            opus: Default::default(),
+        };
+        let opus = [OpusMount {
+            stream_index: 2,
+            path: p("C:\\cache\\a.opus"),
+            language: None,
+            title: None,
+        }];
+        let sset = SubSettings {
+            mode: SubMode::None,
+            tracks: Vec::new(),
+            external: vec![SubFile {
+                path: p("C:\\subs\\x.srt").to_path_buf(),
+                delay_ms: 0,
+            }],
+        };
+        let args = mkvmerge_mux_args(
+            v, s, o, &audio_sel, &sset, &probe, &psubs, &tids, &subs, &opus, None, true,
+        )
+        .unwrap()
+        .join(" ");
+        assert!(
+            args.contains("--track-order 0:0,2:0,3:0"),
+            "opus 2:0 then the subtitle file 3:0: {args}"
+        );
     }
 
     #[test]
