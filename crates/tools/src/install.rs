@@ -10,30 +10,64 @@ use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
 
 use crate::gh;
+use crate::pins::{self, Decision, UnknownFingerprint};
 use crate::update::{InstalledInfo, UpdatePlan};
 
+/// What said the bytes were right, before anything was unpacked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trust {
+    /// A fingerprint this build ships with, or the project's own checksum.
+    Verified(pins::Verified),
+    /// Nothing vouched for it and the user confirmed the printed sha256.
+    UserConfirmed,
+}
+
+impl Trust {
+    /// Wording for the log line.
+    pub fn label(self) -> String {
+        match self {
+            Trust::Verified(v) => format!("verified against {}", v.label()),
+            Trust::UserConfirmed => "accepted because you confirmed this fingerprint".to_string(),
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct InstallReport {
     pub tool_id: String,
     pub tag: String,
     pub sha256: String,
+    pub verified: Trust,
     pub install_dir: PathBuf,
 }
 
-/// Full install flow for one plan. `on_progress(bytes)` is forwarded from
-/// the download. Steps: download to `data/downloads`, sha256, extract to
-/// a staging folder, swap it in as `tools/<install_dir>`, record metadata.
-pub fn install_release(
-    plan: &UpdatePlan,
-    tools_root: &Path,
-    data_dir: &Path,
-    on_progress: &mut dyn FnMut(u64),
-) -> Result<InstallReport> {
+/// Where a downloaded artifact waits: `data/downloads/<asset name>`.
+fn archive_path(data_dir: &Path, asset_name: &str) -> Result<PathBuf> {
     let downloads = data_dir.join("downloads");
     std::fs::create_dir_all(&downloads)?;
     // The plan's name is already sanitized where the plan is built; doing it
     // again here keeps a hand-built `UpdatePlan` from writing outside
     // `data/downloads`.
-    let archive = downloads.join(safe_asset_name(&plan.asset_name)?);
+    Ok(downloads.join(safe_asset_name(asset_name)?))
+}
+
+/// Full install flow for one plan. `on_progress(bytes)` is forwarded from the
+/// download, `on_log` receives what the verification did. Steps: download to
+/// `data/downloads`, **verify the fingerprint**, extract to a staging folder,
+/// check the tree is contained, swap it in as `tools/<install_dir>`, record
+/// metadata.
+///
+/// An artifact with no known fingerprint is NOT installed: the error is an
+/// [`UnknownFingerprint`] carrying its sha256, and the downloaded file is kept
+/// so [`install_confirmed`] can finish without downloading 100 MB twice.
+pub fn install_release(
+    plan: &UpdatePlan,
+    tools_root: &Path,
+    data_dir: &Path,
+    on_progress: &mut dyn FnMut(u64),
+    on_log: &mut dyn FnMut(&str),
+) -> Result<InstallReport> {
+    let archive = archive_path(data_dir, &plan.asset_name)?;
 
     let bytes = gh::download(&plan.url, &archive, on_progress)
         .with_context(|| format!("downloading {}", plan.asset_name))?;
@@ -45,13 +79,70 @@ pub fn install_release(
         );
     }
     let sha256 = sha256_of_file(&archive)?;
+    let trust = match verify(plan, &sha256, on_log) {
+        Ok(trust) => trust,
+        Err(err) => {
+            let unknown = err.downcast_ref::<UnknownFingerprint>().is_some();
+            if !unknown {
+                // A refused artifact never stays around and was never
+                // unpacked; the message says why. An unknown one is kept
+                // deliberately: the user may still confirm this exact file.
+                let _ = std::fs::remove_file(&archive);
+            }
+            return Err(err);
+        }
+    };
+    finish(plan, tools_root, &archive, sha256, trust)
+}
 
+/// Second half of the flow, after the user confirmed an unknown fingerprint.
+/// The confirmed sha256 must still be the sha256 of the kept file: if the
+/// bytes moved underneath us, something else wrote into `data/downloads` and
+/// the install stops rather than re-deciding.
+pub fn install_confirmed(
+    plan: &UpdatePlan,
+    tools_root: &Path,
+    data_dir: &Path,
+    confirmed_sha256: &str,
+) -> Result<InstallReport> {
+    let archive = archive_path(data_dir, &plan.asset_name)?;
+    if !archive.is_file() {
+        bail!(
+            "{} is no longer in data/downloads - run the install again to download it",
+            plan.asset_name
+        );
+    }
+    let sha256 = sha256_of_file(&archive)?;
+    if !sha256.eq_ignore_ascii_case(confirmed_sha256.trim()) {
+        let _ = std::fs::remove_file(&archive);
+        bail!(
+            "the downloaded file is no longer the one you confirmed ({sha256} now, you confirmed \
+             {confirmed_sha256}) - refusing, run the install again"
+        );
+    }
+    finish(plan, tools_root, &archive, sha256, Trust::UserConfirmed)
+}
+
+/// Drop a kept-but-declined download (the user cancelled the confirm step).
+pub fn discard_download(plan: &UpdatePlan, data_dir: &Path) {
+    if let Ok(archive) = archive_path(data_dir, &plan.asset_name) {
+        let _ = std::fs::remove_file(&archive);
+    }
+}
+
+fn finish(
+    plan: &UpdatePlan,
+    tools_root: &Path,
+    archive: &Path,
+    sha256: String,
+    trust: Trust,
+) -> Result<InstallReport> {
     let target = tools_root.join(&plan.install_dir);
     let staging = tools_root.join(format!(".staging-{}", plan.tool_id));
     let _ = std::fs::remove_dir_all(&staging);
     std::fs::create_dir_all(&staging)?;
 
-    let extract_result = extract(&archive, &staging);
+    let extract_result = extract(archive, &staging);
     if let Err(err) = extract_result {
         let _ = std::fs::remove_dir_all(&staging);
         return Err(err);
@@ -65,7 +156,7 @@ pub fn install_release(
 
     activate(&staging, &target)?;
 
-    std::fs::remove_file(&archive).ok();
+    std::fs::remove_file(archive).ok();
 
     let installed = InstalledInfo {
         tool_id: plan.tool_id.clone(),
@@ -81,8 +172,80 @@ pub fn install_release(
         tool_id: plan.tool_id.clone(),
         tag: plan.latest_tag.clone(),
         sha256,
+        verified: trust,
         install_dir: target,
     })
+}
+
+/// What the bytes that arrived are allowed to be, judged **before** anything
+/// is unpacked (see [`crate::pins`]). `log` narrates the decision so a
+/// refusal is never a mystery in the app log.
+fn verify(plan: &UpdatePlan, sha256: &str, log: &mut dyn FnMut(&str)) -> Result<Trust> {
+    let pinned = pins::Pins::embedded().expected(&plan.tool_id, &plan.latest_tag, &plan.asset_name);
+    // The pin is the value an attacker cannot change, so when one exists no
+    // file the release itself publishes is even fetched.
+    let upstream = match (pinned.is_none(), &plan.checksum_asset, &plan.checksum_url) {
+        (true, Some(name), Some(url)) => match fetch_checksum(url, &plan.asset_name) {
+            Ok(Some(expected)) => Some(expected),
+            Ok(None) => {
+                log(&format!(
+                    "{} does not name {} - falling back to asking you",
+                    name, plan.asset_name
+                ));
+                None
+            }
+            Err(err) => {
+                // No verdict from upstream: not a green light either.
+                log(&format!(
+                    "could not read {name} ({err:#}) - falling back to asking you"
+                ));
+                None
+            }
+        },
+        (true, _, _) => {
+            log("this project publishes no checksum for this artifact");
+            None
+        }
+        (false, _, _) => None,
+    };
+    decide(plan, sha256, pinned, upstream.as_deref())
+}
+
+/// The pure half of [`verify`], so every branch is unit-tested.
+fn decide(
+    plan: &UpdatePlan,
+    sha256: &str,
+    pinned: Option<&str>,
+    upstream: Option<&str>,
+) -> Result<Trust> {
+    match pins::judge(pinned, upstream, sha256) {
+        Decision::Accepted(verified) => Ok(Trust::Verified(verified)),
+        Decision::Mismatch(m) => bail!(
+            "FINGERPRINT MISMATCH for {} ({}): expected {} by {}, the file that arrived is {} - \
+             it was not installed",
+            plan.asset_name,
+            plan.latest_tag,
+            m.expected,
+            m.source,
+            sha256
+        ),
+        Decision::Unknown => Err(UnknownFingerprint {
+            tool_id: plan.tool_id.clone(),
+            asset: plan.asset_name.clone(),
+            sha256: sha256.to_string(),
+        }
+        .into()),
+    }
+}
+
+/// The sha256 a project's own checksum file claims for `asset` (`None` when
+/// the file simply does not mention it).
+fn fetch_checksum(url: &str, asset: &str) -> Result<Option<String>> {
+    // 1 MiB is generous: the largest measured one (BtbN, every build of a
+    // rolling release) is a few hundred KB.
+    let bytes = gh::download_bytes(url, 1024 * 1024)?;
+    let text = String::from_utf8_lossy(&bytes);
+    Ok(pins::parse_checksums(&text, asset))
 }
 
 /// `sha256 <file>` as lowercase hex.
@@ -411,6 +574,103 @@ mod tests {
             Err(err) => eprintln!("skipping the symlink half of the test: {err}"),
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_pinned_hit_and_a_miss_and_nothing_known_decide_differently() {
+        let plan = UpdatePlan {
+            tool_id: "dovi_tool".into(),
+            display_name: "dovi_tool (Dolby Vision)".into(),
+            action: "update",
+            current_version: None,
+            current_tag: None,
+            latest_tag: "1.7.2".into(),
+            asset_name: "dovi_tool-1.7.2-x86_64-pc-windows-msvc.zip".into(),
+            url: "https://example.invalid/a.zip".into(),
+            size: 900_000,
+            install_dir: "dovi_tool".into(),
+            binaries: vec!["dovi_tool.exe".into()],
+            checksum_asset: None,
+            checksum_url: None,
+        };
+        // A pin this build carries, matching: installed, and the log says where
+        // the expectation came from.
+        let ok = decide(&plan, "aa", Some("AA"), None).unwrap();
+        assert_eq!(ok, Trust::Verified(pins::Verified::Pinned));
+        assert!(
+            ok.label().contains("shipped with EssenCoder"),
+            "{}",
+            ok.label()
+        );
+        // A pin, not matching: a hard refusal naming both values.
+        let err = decide(&plan, "bb", Some("aa"), Some("bb"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("FINGERPRINT MISMATCH"), "{err}");
+        assert!(err.contains("expected aa"), "{err}");
+        assert!(err.contains("the file that arrived is bb"), "{err}");
+        // Nothing known at all: the typed error the app turns into its
+        // confirm step (and `install_release` keeps the file for).
+        let err = decide(&plan, "cc", None, None).unwrap_err();
+        let unknown = err
+            .downcast_ref::<UnknownFingerprint>()
+            .expect("the unknown case must carry its own type");
+        assert_eq!(unknown.sha256, "cc");
+        assert!(format!("{unknown}").contains("no fingerprint"), "{unknown}");
+        // The upstream-only path is reported with its own wording.
+        let ok = decide(&plan, "dd", None, Some("dd")).unwrap();
+        assert_eq!(ok, Trust::Verified(pins::Verified::Upstream));
+        assert!(ok.label().contains("checksum file"), "{}", ok.label());
+    }
+
+    #[test]
+    fn confirming_installs_the_kept_file_and_only_that_file() {
+        let dir = std::env::temp_dir().join("essencoder-confirm");
+        let _ = std::fs::remove_dir_all(&dir);
+        let data = dir.join("data");
+        let plan = UpdatePlan {
+            tool_id: "dovi_tool".into(),
+            display_name: "dovi_tool (Dolby Vision)".into(),
+            action: "install",
+            current_version: None,
+            current_tag: None,
+            latest_tag: "1.7.2".into(),
+            asset_name: "dovi_tool.zip".into(),
+            url: "https://example.invalid/a.zip".into(),
+            size: 3,
+            install_dir: "dovi_tool".into(),
+            binaries: vec!["dovi_tool.exe".into()],
+            checksum_asset: None,
+            checksum_url: None,
+        };
+        // No file on disk (the user let it expire / cleaned data/): say so.
+        let err = install_confirmed(&plan, &dir.join("tools"), &data, "aa")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no longer in data/downloads"), "{err}");
+
+        // A different file arrived since the question was asked: refuse, and
+        // do not leave the surprising bytes behind.
+        std::fs::create_dir_all(data.join("downloads")).unwrap();
+        let kept = data.join("downloads").join("dovi_tool.zip");
+        std::fs::write(&kept, b"new").unwrap();
+        let other = sha256_of_file(&kept).unwrap();
+        let err = install_confirmed(&plan, &dir.join("tools"), &data, "aa")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no longer the one you confirmed"), "{err}");
+        assert!(!kept.exists(), "a refused file is deleted");
+
+        // The confirmed bytes are still there: the sha check passes (the
+        // install then fails on the fake archive, which is the point - the
+        // hash gate is what this test covers, and `other` proves it).
+        std::fs::write(&kept, b"new").unwrap();
+        let err = install_confirmed(&plan, &dir.join("tools"), &data, &other).unwrap_err();
+        assert!(
+            !err.to_string().contains("confirmed"),
+            "the hash must pass: {err}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

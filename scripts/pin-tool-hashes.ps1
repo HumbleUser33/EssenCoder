@@ -1,0 +1,259 @@
+# Pin the fingerprints of the tool artifacts this build ships with.
+#
+# EssenCoder verifies every update against `crates/tools/pinned-assets.json`
+# BEFORE extracting it (crates/tools/src/pins.rs): the table is compiled into
+# the exe, so an attacker who can only change the release or the network
+# cannot make the app accept different bytes. This script rebuilds that table
+# from the live release APIs.
+#
+# Run it before a release, then commit the JSON:
+#   powershell -ExecutionPolicy Bypass -File scripts\pin-tool-hashes.ps1
+#   powershell ... -Tools ffmpeg,svt-av1        # a subset
+#   powershell ... -DryRun                      # print, write nothing
+#   powershell ... -Check                       # CI: verify what is pinned, write
+#                                               # nothing, exit 2 if an artifact
+#                                               # no longer hashes the same
+#
+# What is deliberately NOT pinned: an asset upstream rebuilds under the same
+# tag and name (tag "latest" - BtbN's ffmpeg). A pin there would refuse the
+# next legitimate build instead of protecting anything; those artifacts ride
+# on the project's own checksum file (`checksums.sha256`), which the installer
+# reads too.
+#
+# Cost: one download per pinned artifact (~100 MB total).
+param(
+    [string[]]$Tools = @(),
+    [switch]$DryRun,
+    [switch]$Check
+)
+$ErrorActionPreference = 'Stop'
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+$root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
+$outFile = Join-Path $root 'crates\tools\pinned-assets.json'
+$tmp = Join-Path $env:LOCALAPPDATA 'Temp\essencoder-pin'
+$hdr = @{ 'User-Agent' = 'EssenCoder-pin'; 'Accept' = 'application/vnd.github+json' }
+
+function Sha256([string]$path) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    $fs = [IO.File]::OpenRead($path)
+    try { (([BitConverter]::ToString($sha.ComputeHash($fs))) -replace '-', '').ToLower() }
+    finally { $fs.Dispose() }
+}
+
+# The manifest lives in Rust source so it cannot be edited after the build:
+# lift the JSON blob out of it.
+function Read-Manifest {
+    $src = Get-Content -Raw (Join-Path $root 'crates\tools\src\default_manifest.rs')
+    if ($src -notmatch '(?s)DEFAULT_MANIFEST_JSON: &str = r#"(.*?)"#;') {
+        throw 'could not find the manifest JSON'
+    }
+    ConvertFrom-Json ($Matches[1].Trim())
+}
+
+# Releases newest-first, in the shape the app sees (gh::list_releases).
+function Get-Releases([string]$repo) {
+    if ($repo -like 'web:mkvtoolnix') {
+        $page = (Invoke-WebRequest -UseBasicParsing `
+                -Uri 'https://mkvtoolnix.download/downloads.html' -Headers $hdr).Content
+        # Newest = the numeric parts padded to a fixed width (the same rule
+        # as gh.rs::parse_mkvtoolnix_links, which builds the URL from the
+        # version rather than trusting an href).
+        $bestVer = $null; $bestKey = ''
+        foreach ($m in [regex]::Matches($page, 'mkvtoolnix-64-bit-([0-9][0-9.]*)\.7z')) {
+            $ver = $m.Groups[1].Value
+            if ($ver.Length -gt 20 -or $ver -notmatch '^[\d.]+$') { continue }
+            $key = ((($ver -split '\.') | ForEach-Object { $_.PadLeft(6, '0') }) -join '.')
+            if ($key -gt $bestKey) { $bestKey = $key; $bestVer = $ver }
+        }
+        if (-not $bestVer) { throw 'the mkvtoolnix page lists no 64-bit Windows .7z' }
+        $ver = $bestVer
+        return , @([pscustomobject]@{ tag_name = $ver; prerelease = $false; draft = $false;
+                    assets = @([pscustomobject]@{ name = "mkvtoolnix-64-bit-$ver.7z";
+                                                  size = 0 }) })
+    }
+    $api = if ($repo -like 'codeberg:*') {
+        "https://codeberg.org/api/v1/repos/$($repo -replace '^codeberg:','')/releases?limit=20"
+    } else {
+        "https://api.github.com/repos/$repo/releases?per_page=20"
+    }
+    $rel = Invoke-RestMethod -Uri $api -Headers $hdr
+    , @($rel | Where-Object { -not $_.draft })
+}
+
+# The same asset choice the app makes (glob, case-insensitive); every
+# matching asset is pinned, so a user on another CPU variant is covered too.
+function Select-Matching($release, [string]$glob) {
+    $patterns = $glob -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ }
+    @($release.assets | Where-Object {
+        $n = $_.name
+        (@($patterns | Where-Object { $n -like $_ }).Count -gt 0)
+    })
+}
+
+function JsonEscape([string]$s) {
+    $s -replace '\\', '\\\\' -replace '"', '\"'
+}
+
+# Hand-rolled serializer: sorted keys, two-space indent, LF endings. The
+# table is a committed file, so it must diff cleanly from run to run (the
+# ConvertTo-Json indentation would reflow the whole file on every entry).
+function Sorted-Json([hashtable]$pins) {
+    $note = 'sha256 (hex) of the release artifacts this EssenCoder build was verified against. ' +
+        'Generated by scripts/pin-tool-hashes.ps1; the installer refuses an artifact that does ' +
+        'not match, and asks the user to confirm one it has never seen.'
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $lines.Add('{')
+    $lines.Add('  "schema_version": 1,')
+    $lines.Add('  "note": "' + (JsonEscape $note) + '",')
+    if ($pins.Count -eq 0) {
+        $lines.Add('  "pins": {}')
+    } else {
+        $lines.Add('  "pins": {')
+        $tools = @($pins.Keys | Sort-Object)
+        foreach ($ti in 0..($tools.Count - 1)) {
+            $tool = $tools[$ti]
+            $tags = @($pins[$tool].Keys | Sort-Object)
+            $toolComma = if ($ti -lt $tools.Count - 1) { ',' } else { '' }
+            if ($tags.Count -eq 0) {
+                $lines.Add('    "' + (JsonEscape $tool) + '": {}' + $toolComma)
+                continue
+            }
+            $lines.Add('    "' + (JsonEscape $tool) + '": {')
+            foreach ($gi in 0..($tags.Count - 1)) {
+                $tag = $tags[$gi]
+                $assets = @($pins[$tool][$tag].Keys | Sort-Object)
+                $tagComma = if ($gi -lt $tags.Count - 1) { ',' } else { '' }
+                if ($assets.Count -eq 0) {
+                    $lines.Add('      "' + (JsonEscape $tag) + '": {}' + $tagComma)
+                    continue
+                }
+                $lines.Add('      "' + (JsonEscape $tag) + '": {')
+                foreach ($ai in 0..($assets.Count - 1)) {
+                    $a = $assets[$ai]
+                    $assetComma = if ($ai -lt $assets.Count - 1) { ',' } else { '' }
+                    $lines.Add(
+                        '        "' + (JsonEscape $a) + '": "' + $pins[$tool][$tag][$a] + '"' + $assetComma
+                    )
+                }
+                $lines.Add('      }' + $tagComma)
+            }
+            $lines.Add('    }' + $toolComma)
+        }
+        $lines.Add('  }')
+    }
+    $lines.Add('}')
+    ($lines -join "`n") + "`n"
+}
+
+$manifest = Read-Manifest
+if (-not (Test-Path $tmp)) { New-Item -ItemType Directory -Path $tmp | Out-Null }
+
+# Keep what is already pinned: the table is a history, and an old release
+# stays valid for a user who updates late. A file that does not parse (a bad
+# edit, a half-written run) is set aside rather than losing the run: the
+# rebuild simply starts from nothing.
+$pins = @{}
+if (Test-Path $outFile) {
+    $existing = $null
+    try {
+        $existing = Get-Content -Raw $outFile | ConvertFrom-Json
+    } catch {
+        $rescue = "$outFile.unparsable"
+        Copy-Item $outFile $rescue -Force
+        Write-Warning "$outFile does not parse ($_): starting from an empty table, the old text is in $rescue"
+    }
+    if ($existing -and $existing.pins) {
+        foreach ($tool in $existing.pins.PSObject.Properties) {
+            $pins[$tool.Name] = @{}
+            foreach ($tag in $tool.Value.PSObject.Properties) {
+                $pins[$tool.Name][$tag.Name] = @{}
+                foreach ($a in $tag.Value.PSObject.Properties) {
+                    $pins[$tool.Name][$tag.Name][$a.Name] = $a.Value
+                }
+            }
+        }
+    }
+}
+
+$added = 0; $skipped = @(); $changed = @(); $fresh = @()
+foreach ($tool in ($manifest.tools.PSObject.Properties | Sort-Object Name)) {
+    $id = $tool.Name
+    $info = $tool.Value
+    if ($Tools.Count -and ($Tools -notcontains $id)) { continue }
+    Write-Host "== $id ($($info.repo))"
+    $releases = Get-Releases $info.repo
+    $chosen = $null
+    foreach ($r in $releases) {
+        if ($r.prerelease) { continue }
+        $m = @(Select-Matching $r $info.asset_glob)
+        if ($m.Count) { $chosen = @{ release = $r; assets = $m }; break }
+    }
+    if (-not $chosen) {
+        Write-Host "   SKIP: no release matches the glob '$($info.asset_glob)'"
+        $skipped += "$id (glob)"
+        continue
+    }
+    $tag = $chosen.release.tag_name
+    if ($tag -eq 'latest') {
+        Write-Host "   SKIP: tag 'latest' is rebuilt under the same name - the installer verifies it against the project's own checksums.sha256 instead"
+        $skipped += "$id (moving asset)"
+        continue
+    }
+    foreach ($asset in $chosen.assets) {
+        $dest = Join-Path $tmp $asset.name
+        Write-Host ("   {0}  {1:N1} MB" -f $asset.name, ($asset.size / 1MB))
+        try {
+            # GitHub and Codeberg both give a direct download URL; only the
+            # scraped `web:` source needs its URL rebuilt from the version.
+            $dl = if ($info.repo -like 'web:*') {
+                "https://mkvtoolnix.download/windows/releases/$tag/$($asset.name)"
+            } else {
+                $asset.browser_download_url
+            }
+            Invoke-WebRequest -UseBasicParsing -Uri $dl -Headers $hdr -OutFile $dest
+        } catch {
+            Write-Host "   FAIL: download: $($_.Exception.Message)"
+            $skipped += "$id/$($asset.name) (download)"
+            continue
+        }
+        $sha = Sha256 $dest
+        if (-not $pins.ContainsKey($id)) { $pins[$id] = @{} }
+        if (-not $pins[$id].ContainsKey($tag)) { $pins[$id][$tag] = @{} }
+        $prev = $pins[$id][$tag][$asset.name]
+        if ($prev -and $prev -ne $sha) {
+            Write-Host "   DRIFT: $tag/$($asset.name) no longer hashes to what this build pinned!"
+            $changed += "$id/$tag/$($asset.name)"
+        }
+        elseif (-not $prev) { $fresh += "$id/$tag/$($asset.name)" }
+        if (-not $Check) { $pins[$id][$tag][$asset.name] = $sha }
+        $added++
+        Remove-Item $dest -Force -ErrorAction SilentlyContinue
+    }
+}
+
+if ($changed.Count) {
+    # Bytes replaced under a tag and a file name that were already pinned:
+    # that is exactly what a hijacked release or a silent rebuild looks like.
+    Write-Host "`nDRIFT - $($changed.Count) artifact(s) changed after being pinned:"
+    $changed | ForEach-Object { Write-Host "   $_" }
+    Write-Host "Check with the project before shipping; the app would refuse these files."
+    exit 2
+}
+if ($fresh.Count) {
+    Write-Host "`nnewest release not in the committed table yet (run without -Check before a release):"
+    $fresh | ForEach-Object { Write-Host "   $_" }
+}
+
+$json = Sorted-Json $pins
+# Never write what the app cannot parse: the table is compiled in.
+try { $null = $json | ConvertFrom-Json } catch { Write-Error "generated JSON does not parse: $_"; exit 3 }
+if ($DryRun -or $Check) {
+    $mode = if ($Check) { 'check' } else { 'dry run' }
+    Write-Host "`n--- $mode, $outFile NOT written ---"
+    Write-Host $json
+} else {
+    [IO.File]::WriteAllText($outFile, ($json -replace "`r`n", "`n"), (New-Object System.Text.UTF8Encoding($false)))
+    Write-Host "`nwrote $outFile ($added artifact(s) hashed this run)"
+}
+if ($skipped.Count) { Write-Host "not pinned: $($skipped -join ', ')" }

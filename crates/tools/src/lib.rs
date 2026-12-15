@@ -7,6 +7,7 @@ pub mod discover;
 pub mod gh;
 pub mod install;
 pub mod paths;
+pub mod pins;
 pub mod update;
 
 pub use discover::{binary_path, discover_tools_parallel, placeholder_status, ToolStatus};

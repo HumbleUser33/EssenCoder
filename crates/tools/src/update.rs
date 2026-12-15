@@ -118,6 +118,12 @@ pub struct UpdatePlan {
     /// Manifest binary names (relative to `install_dir`), so the install
     /// can record their hashes for future verification.
     pub binaries: Vec<String>,
+    /// The release's own checksum side-car for `asset_name`
+    /// (`checksums.sha256` or `<asset_name>.sha256`), when the project
+    /// publishes one. The installer reads it when no fingerprint of this
+    /// build covers the artifact.
+    pub checksum_asset: Option<String>,
+    pub checksum_url: Option<String>,
 }
 
 /// Picks the release + asset that should be installed on this machine.
@@ -232,6 +238,16 @@ pub fn plan_updates(
                     essencoder_core::version::short_version(&release.tag_name)
                 );
             }
+            // A remote string used as a file name and as the sha256 lookup
+            // key: only its plain file name is kept.
+            let asset_name = crate::install::safe_asset_name(&asset.name).with_context(|| {
+                format!(
+                    "{id}: release asset {:?} is not a plain file name",
+                    asset.name
+                )
+            })?;
+            // The side-car that can vouch for it, in the same release.
+            let checksum = gh::checksum_source(&release.assets, &asset.name);
             Ok(UpdatePlan {
                 tool_id: id.clone(),
                 display_name: info.display_name.clone(),
@@ -239,18 +255,14 @@ pub fn plan_updates(
                 current_version: status.and_then(|s| s.version.clone()),
                 current_tag: installed.map(|i| i.tag),
                 latest_tag: release.tag_name.clone(),
-                // A remote string used as a file name and as the sha256 lookup
-                // key: only its plain file name is kept.
-                asset_name: crate::install::safe_asset_name(&asset.name).with_context(|| {
-                    format!(
-                        "{id}: release asset {:?} is not a plain file name",
-                        asset.name
-                    )
-                })?,
+                asset_name,
                 url: asset.browser_download_url.clone(),
                 size: asset.size,
+
                 install_dir: info.install_dir.clone(),
                 binaries: info.binaries.clone(),
+                checksum_asset: checksum.as_ref().map(|(name, _)| name.clone()),
+                checksum_url: checksum.as_ref().map(|(_, url)| url.clone()),
             })
         })
         .collect()

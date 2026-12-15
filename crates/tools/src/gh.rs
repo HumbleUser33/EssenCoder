@@ -165,6 +165,41 @@ fn cmp_version_parts(a: &[u64], b: &[u64]) -> std::cmp::Ordering {
     std::cmp::Ordering::Equal
 }
 
+/// The asset of the same release that can vouch for `chosen` (its name and
+/// download URL), decided by [`crate::pins::pick_checksum_asset`]: the
+/// `<chosen>.sha256` sibling, else a `checksums.sha256` summary.
+pub fn checksum_source(assets: &[GhAsset], chosen: &str) -> Option<(String, String)> {
+    let names: Vec<String> = assets.iter().map(|a| a.name.clone()).collect();
+    let picked = crate::pins::pick_checksum_asset(&names, chosen)?;
+    assets
+        .iter()
+        .find(|a| a.name == picked)
+        .map(|a| (a.name.clone(), a.browser_download_url.clone()))
+}
+
+/// A small side-car file (a checksum) into memory. Anything over `max_bytes`
+/// is refused: this is called with a URL from a release API, and a huge
+/// "checksum file" must not be able to make the app allocate wildly.
+pub fn download_bytes(url: &str, max_bytes: u64) -> Result<Vec<u8>> {
+    let mut resp = ureq::get(url)
+        .header("User-Agent", USER_AGENT)
+        .call()
+        .with_context(|| format!("fetching {url}"))?;
+    if resp.status().is_server_error() {
+        anyhow::bail!("fetch failed: HTTP {} for {url}", resp.status());
+    }
+    let mut buf = Vec::new();
+    resp.body_mut()
+        .as_reader()
+        .take(max_bytes + 1)
+        .read_to_end(&mut buf)
+        .with_context(|| format!("reading {url}"))?;
+    if buf.len() as u64 > max_bytes {
+        anyhow::bail!("{url} is bigger than {max_bytes} bytes, which is not a checksum file");
+    }
+    Ok(buf)
+}
+
 /// Download `url` to `dest`, streaming (release archives are ~100 MB).
 /// Calls `on_progress(bytes_downloaded)` roughly per chunk.
 /// Returns the number of bytes written.

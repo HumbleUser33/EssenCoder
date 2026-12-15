@@ -4,3 +4,6 @@
 /dist
 /Test-samples
 *.old
+# pin-tool-hashes.ps1 sets a table aside under this name when it cannot parse
+# it (so a run is never lost); it is never the file the build should use.
+crates/tools/*.unparsable

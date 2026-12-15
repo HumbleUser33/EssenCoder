@@ -88,6 +88,81 @@ impl EssenCoderApp {
         });
         ui.separator();
 
+        // What an install actually checks, so the confirm step below is never
+        // a surprise (and never the app's silent decision).
+        ui.label(
+            egui::RichText::new(
+                "Every download is compared with a fingerprint shipped inside EssenCoder, or with \
+                 the checksum the project publishes itself. A file neither can vouch for is not \
+                 installed until you confirm its hash - the app runs what it installs.",
+            )
+            .weak(),
+        );
+
+        // ---- an artifact nothing could vouch for -------------------------
+        // The download is kept on disk (see `install_release`), so this is a
+        // decision about the bytes that already arrived, not a new download.
+        let mut confirm_unknown: Option<bool> = None;
+        if let Some((plan, sha256)) = self.pending_fingerprint.clone() {
+            egui::Frame::new()
+                .fill(egui::Color32::from_rgb(60, 40, 20))
+                .stroke(egui::Stroke::new(
+                    1.0,
+                    egui::Color32::from_rgb(240, 180, 100),
+                ))
+                .show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "No known fingerprint for {} ({})",
+                            plan.display_name, plan.latest_tag
+                        ))
+                        .strong(),
+                    );
+                    ui.label(
+                        "EssenCoder has no fingerprint for this file compiled in, and the \
+                         project published no checksum for it either. Check the hash below \
+                         against the project's own release page before installing: the app \
+                         runs what it installs.",
+                    );
+                    ui.monospace(format!("sha256 {sha256}"));
+                    if ui.button("Copy hash").clicked() {
+                        ui.ctx().copy_text(sha256.clone());
+                    }
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!("downloaded from {}", plan.url))
+                                .weak()
+                                .small(),
+                        )
+                        .wrap(),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(egui::Button::new(
+                                egui::RichText::new("Install anyway")
+                                    .color(egui::Color32::from_rgb(240, 180, 100)),
+                            ))
+                            .on_hover_text(
+                                "you compared this hash with the project's own release page and \
+                                 it matches - install these exact bytes",
+                            )
+                            .clicked()
+                        {
+                            confirm_unknown = Some(true);
+                        }
+                        if ui.button("Cancel and delete").clicked() {
+                            confirm_unknown = Some(false);
+                        }
+                    });
+                });
+            ui.add_space(6.0);
+        }
+        match confirm_unknown {
+            Some(true) => self.confirm_fingerprint(ctx),
+            Some(false) => self.decline_fingerprint(),
+            None => {}
+        }
+
         // ---- tool table --------------------------------------------------
         // Clone what we display so the row buttons can mutate app state.
         let statuses = self.statuses.clone();

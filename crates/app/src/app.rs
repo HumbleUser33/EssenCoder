@@ -50,6 +50,12 @@ pub enum WorkerEvent {
         bytes: u64,
     },
     Installed(Box<InstallReport>),
+    /// A download whose fingerprint no known source vouches for: the app
+    /// shows the hash and asks before installing it (`pins.rs`).
+    UnknownFingerprint {
+        plan: Box<UpdatePlan>,
+        sha256: String,
+    },
     Error {
         context: String,
         error: String,
@@ -169,6 +175,9 @@ pub struct EssenCoderApp {
     /// The X was clicked while an encode ran: the confirmation dialog is
     /// open and the window close has been cancelled (see `close_guard`).
     confirm_close: bool,
+    /// A download nothing could vouch for: `(plan, sha256)`, kept on disk so
+    /// confirming installs it without downloading again (see `pins`).
+    pending_fingerprint: Option<(UpdatePlan, String)>,
     log: Vec<String>,
     section: Section,
     encode: EncodeState,
@@ -237,6 +246,7 @@ impl Default for EssenCoderApp {
             scan_busy: false,
             keep_awake: false,
             confirm_close: false,
+            pending_fingerprint: None,
             log: Vec::new(),
             section: Section::Tools,
             encode,
@@ -393,7 +403,8 @@ impl EssenCoderApp {
         ) {
             Ok(info) => {
                 self.push_log(format!(
-                    "adopted manual {tool_id}: recorded as {} ({} binary hash(es))",
+                    "adopted manual {tool_id}: recorded as {} ({} binary hash(es)) - files you \
+                     copied yourself are never fingerprint-checked, only downloads",
                     info.tag,
                     info.binaries.len()
                 ));
@@ -407,6 +418,11 @@ impl EssenCoderApp {
     fn start_install(&mut self, ctx: &egui::Context, plan: UpdatePlan) {
         if self.busy.is_some() {
             return;
+        }
+        if self.pending_fingerprint.is_some() {
+            // A new install supersedes the file that was waiting for an
+            // answer: it is deleted rather than left undiscoverable.
+            self.decline_fingerprint();
         }
         self.busy = Some(plan.tool_id.clone());
         self.progress_bytes = 0;
@@ -424,22 +440,93 @@ impl EssenCoderApp {
                 tx.send(WorkerEvent::Progress { bytes }).ok();
                 ctx.request_repaint();
             };
+            let mut on_log = |line: &str| {
+                tx.send(WorkerEvent::Info(format!("verify: {line}"))).ok();
+                ctx.request_repaint();
+            };
             let result = essencoder_tools::install::install_release(
                 &plan,
                 &tools_root,
                 &data_dir,
                 &mut on_progress,
+                &mut on_log,
             );
             match result {
                 Ok(report) => tx.send(WorkerEvent::Installed(Box::new(report))).ok(),
-                Err(err) => tx
-                    .send(WorkerEvent::Error {
+                Err(err) => {
+                    if let Some(unknown) =
+                        err.downcast_ref::<essencoder_tools::pins::UnknownFingerprint>()
+                    {
+                        // Nothing vouched for these bytes: the UI asks, and
+                        // the file stays in data/downloads for the answer.
+                        tx.send(WorkerEvent::UnknownFingerprint {
+                            plan: Box::new(plan),
+                            sha256: unknown.sha256.clone(),
+                        })
+                        .ok()
+                    } else {
+                        tx.send(WorkerEvent::Error {
+                            context: format!("install {}", plan.tool_id),
+                            error: format!("{err:#}"),
+                        })
+                        .ok()
+                    }
+                }
+            }
+        });
+    }
+
+    /// The user checked the hash upstream and accepts it: install the file
+    /// that is already on disk (never a second download - the bytes must be
+    /// the ones that were shown).
+    fn confirm_fingerprint(&mut self, ctx: &egui::Context) {
+        let Some((plan, sha256)) = self.pending_fingerprint.take() else {
+            return;
+        };
+        self.busy = Some(plan.tool_id.clone());
+        self.progress_bytes = 0;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        let tools_root = essencoder_tools::paths::tools_dir();
+        let data_dir = essencoder_tools::paths::data_dir();
+        self.push_log(format!(
+            "installing {} on your confirmation (sha256 {sha256})",
+            plan.asset_name
+        ));
+        std::thread::spawn(move || {
+            let result = essencoder_tools::install::install_confirmed(
+                &plan,
+                &tools_root,
+                &data_dir,
+                &sha256,
+            );
+            match result {
+                Ok(report) => {
+                    tx.send(WorkerEvent::Installed(Box::new(report))).ok();
+                    ctx.request_repaint();
+                }
+                Err(err) => {
+                    tx.send(WorkerEvent::Error {
                         context: format!("install {}", plan.tool_id),
                         error: format!("{err:#}"),
                     })
-                    .ok(),
+                    .ok();
+                    ctx.request_repaint();
+                }
             }
         });
+    }
+
+    /// The user declined: the kept download is deleted (it can be 100 MB).
+    fn decline_fingerprint(&mut self) {
+        let Some((plan, sha256)) = self.pending_fingerprint.take() else {
+            return;
+        };
+        essencoder_tools::install::discard_download(&plan, &essencoder_tools::paths::data_dir());
+        self.push_log(format!(
+            "NOT installed {} ({}): you did not confirm sha256 {sha256} - the download was deleted",
+            plan.asset_name, plan.latest_tag
+        ));
     }
 
     fn drain_events(&mut self, ctx: &egui::Context) {
@@ -467,10 +554,22 @@ impl EssenCoderApp {
                         report.tag,
                         report.install_dir.display()
                     ));
-                    self.push_log(format!("sha256 {}", report.sha256));
+                    self.push_log(format!(
+                        "sha256 {} ({})",
+                        report.sha256,
+                        report.verified.label()
+                    ));
                     self.busy = None;
                     self.plans.retain(|p| p.tool_id != report.tool_id);
                     self.start_tools_scan(ctx);
+                }
+                WorkerEvent::UnknownFingerprint { plan, sha256 } => {
+                    self.busy = None;
+                    self.push_log(format!(
+                        "UNKNOWN fingerprint for {} ({}) - sha256 {sha256}",
+                        plan.asset_name, plan.latest_tag
+                    ));
+                    self.pending_fingerprint = Some((*plan, sha256));
                 }
                 WorkerEvent::Error { context, error } => {
                     self.push_log(format!("ERROR [{context}]: {error}"));
@@ -1229,5 +1328,51 @@ mod tests {
         });
         out.textures_delta.clear();
         assert!(app.confirm_close, "no click: the dialog stays open");
+    }
+
+    /// An artifact nothing vouched for has to be presented clearly (its hash
+    /// readable and copyable) and a "Cancel" must really forget it.
+    #[test]
+    fn the_tools_page_asks_about_an_unknown_fingerprint() {
+        let plan = UpdatePlan {
+            tool_id: "test-unknown".into(),
+            display_name: "Test tool".into(),
+            action: "install",
+            current_version: None,
+            current_tag: None,
+            latest_tag: "9.9".into(),
+            asset_name: "essencoder-test-unknown.zip".into(),
+            url: "https://example.invalid/essencoder-test-unknown.zip".into(),
+            size: 0,
+            install_dir: "test-unknown".into(),
+            binaries: vec![],
+            checksum_asset: None,
+            checksum_url: None,
+        };
+        let sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let mut app = EssenCoderApp {
+            pending_fingerprint: Some((plan, sha.to_string())),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let ctx = ui.ctx().clone();
+            app.page(ui, &ctx, Section::Tools);
+        });
+        out.textures_delta.clear();
+        assert!(
+            app.pending_fingerprint.is_some(),
+            "no click: the question stays on screen"
+        );
+
+        // Declining forgets it and logs why (the file itself is a test-only
+        // name, `discard_download` simply finds nothing to delete).
+        app.decline_fingerprint();
+        assert!(app.pending_fingerprint.is_none());
+        assert!(
+            app.log.iter().any(|l| l.contains("NOT installed")),
+            "the refusal must be in the log: {:?}",
+            app.log
+        );
     }
 }
