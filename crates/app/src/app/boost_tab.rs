@@ -120,21 +120,22 @@ impl EssenCoderApp {
 
                             ui.label("Scoring precision")
                                 .on_hover_text(
-                                    "How many frames the scoring stage measures with XPSNR:\n\
-                                     every frame (what upstream v2.1 does), every 2nd, or\n\
-                                     1 in 3. Each scene is then judged by the MEDIAN of the\n\
-                                     frames it holds, which barely moves when frames are\n\
-                                     skipped - so the coarser steps cost much less time for\n\
-                                     nearly the same zones. Only the scoring stage pays; the\n\
-                                     final encode is unaffected. Applies to new analysis runs\n\
-                                     (a resumed job keeps the step of its existing scores).",
+                                    "How many frames the scoring stage measures with XPSNR.\n\
+                                     Every frame is the default (upstream v2.1's choice, and\n\
+                                     the measured one: scoring 1 in 3 kept every scene's\n\
+                                     median shift under 0.2 dB but moved a few scenes' CRF\n\
+                                     correction by up to 1 CRF across a rounding line). 1 in\n\
+                                     2 / 1 in 3 stay available: only the scoring stage pays,\n\
+                                     the final encode is unaffected. Applies to new analysis\n\
+                                     runs (a resumed job keeps the step of its existing\n\
+                                     scores).",
                                 );
                             egui::ComboBox::from_id_salt("boost_step_combo")
                                 .selected_text(sample_step_label(
                                     self.encode.settings.boost.sample_step,
                                 ))
                                 .show_ui(ui, |ui| {
-                                    for step in [3u32, 2, 1] {
+                                    for step in [1u32, 2, 3] {
                                         ui.selectable_value(
                                             &mut self.encode.settings.boost.sample_step,
                                             step,

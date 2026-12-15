@@ -331,7 +331,7 @@ mod tests {
         s.boost.enabled = true;
         assert_eq!(
             summary(&s),
-            "slow/MKV - CRF 22.5 - denoise 2 - boost 1 in 3"
+            "slow/MKV - CRF 22.5 - denoise 2 - boost 1 in 1"
         );
     }
 

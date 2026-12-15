@@ -115,6 +115,11 @@ output sizes with a tolerance), never the fast pass or output bytes.
 
 ## Decision for the cache (phases that follow)
 
+> **Corrected 2026-12-15 (v2.1):** the re-measurement under v2.1's maths put
+> the final CRF **into** the signature - see `docs/auto-boost-v21.md`. What
+> holds unchanged: the scene list is CRF-stable, `aggressive` / `unshackle`
+> stay free, and the storage rules below are exactly what shipped.
+
 1. Signature: source path + size + mtime; `SvtAv1EncApp` stamp; the encode
    geometry (`crop` / resize / denoise and its parameters, bit depth); the
    metric; the sample step; the fast-pass speed. **No final CRF.**

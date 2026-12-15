@@ -64,11 +64,11 @@ queue with a GUI. These differences are deliberate and stay:
    be analysed). EssenCoder's fast pass and scoring both run through the same
    VapourSynth script as the encode (`render_boost_vpy`), so a denoised or
    resized movie is scored on exactly what will be encoded.
-2. **`sample_step` stays.** Upstream scores every frame. Sampling is safe here
-   because v2.1 compares **medians**, and a median of 20 samples is about as
-   stable as a median of 60; the step is a speed knob for the scoring stage
-   (1 / 2 / 3 in the Auto-Boost page). Whether to ship 1 as the default is a
-   measurement, not an assumption - see below.
+2. **`sample_step` stays as an option.** Upstream scores every frame, and the
+   measurement below made **1 the shipped default** too. 2 and 3 remain in the
+   Auto-Boost page: v2.1 compares **medians**, so a coarse step barely moves
+   the scene medians themselves - what it can still do is push a scene across
+   a quarter-CRF rounding line (measured, see below).
 3. **Resume and caches.** `boost-state.json`, the analysis cache, the grain
    cache and the `.lwi` index cache have no upstream counterpart.
 4. **Parallelism.** Multiple scoring workers (`sample_chunks`) and the optional
@@ -107,20 +107,46 @@ intended: changing the final CRF re-runs the fast pass and the scoring;
 output names and resume at the same CRF still reuse. `test-boost.ps1` §12 pins
 both directions (same CRF reuses, another CRF re-analyses).
 
+## Measured: the scoring step, the default becomes 1 (2026-12-15)
+
+`scripts/probe-boost-sample-step.ps1` (same kind of clips, CRF 30, one full
+Auto-Boost run per step, rule agreed before measuring: median |decision
+change| <= 0.25 CRF, **no** scene above 0.5 and at most one sign flip
+everywhere, else the default flips to scoring every frame):
+
+| case | scenes | scene-median score noise | median \|dAdj\| | max \|dAdj\| | scenes > 0.5 CRF | verdict |
+|---|---|---|---|---|---|---|
+| riddick-hdr | 10 | 0.009 dB (max 0.046) | 0 | 0.25 | 0 % | neutral |
+| cyrano-2min | 23 | 0.021 dB (max 0.19) | 0 | **1.0** | **8.7 %** | **NOT neutral** |
+| sample2-90s | 22 | 0.012 dB (max 0.065) | 0 | 0.25 | 0 % | neutral |
+
+The story has the same shape as the CRF one: scoring 1 in 3 keeps every scene
+**median** within ~0.02 dB (max 0.19), which sounds free - until the x4
+multiplier and the quarter-CRF rounding get their turn. Two scenes of Cyrano
+sat close enough to a rounding line that the noise flipped their instruction
+by up to a full CRF, exactly the case the pre-announced rule guards against.
+The scene lists were identical again.
+
+Implementation: `METRIC_SAMPLE_STEP` (the default of `AutoBoostSettings`) is
+now **1**. The measured wall price was 0 to +1 s on these clips (XPSNR
+scoring is fast; only very long filtered sources pay much). `BoostState`'s
+serde fallback for old `.abtemp` state files WITHOUT the `sample_step` field
+stays pinned to 3 - those old scores really were taken every 3rd frame.
+The combo on the Auto-Boost page lists 1 first, and
+`probe-boost-crf-reuse.ps1` now records "sample step: default (1)".
+
 ## Open questions - to measure before anything else flips
 
 Nothing below changes behaviour yet; each one gets a number, and the default
-follows the number (the same rule as the rest of the roadmap). The first open
-question of this list - whether the final CRF belongs in the cache signature -
-was measured on 2026-12-15 and answered above.
+follows the number (the same rule as the rest of the roadmap). The first two
+open questions of this list were measured on 2026-12-15 and answered above
+(the final CRF joins the cache signature; the scoring default became 1).
 
-1. **`sample_step` 1 vs 3**: zones difference and wall-clock cost on real
-   sources.
-2. **Fast pass: `--speed faster` vs upstream's `--preset 10`** (preset 10 is
+1. **Fast pass: `--speed faster` vs upstream's `--preset 10`** (preset 10 is
    the slowest preset, "VOD"; `--speed` overrides the preset, so an option
    must send `--preset` *instead of* `--speed`): scene count, per-frame
    scores, time.
-3. **Does v2.1 actually flatten the per-scene quality?** A/B on one film:
+2. **Does v2.1 actually flatten the per-scene quality?** A/B on one film:
    constant CRF vs v2.0 zones vs v2.1 zones, measured as the standard
    deviation of the per-scene XPSNR of the *final* encode - which is what
    "quality consistency" claims to do, and the metric the author calibrated on.

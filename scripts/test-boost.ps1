@@ -203,7 +203,10 @@ Check ($encText4 -match '8 parallel workers') 'log reports the worker count'
 Check ($encText4 -match 'LSMAS indexes prepared') 'LSMAS indexes primed before the workers'
 Check ($encText4 -notmatch 'Unexpected end of file|failed to get video track') 'no LSMAS index corruption'
 $abtempPar = Join-Path $work 'parallel.abtemp'
-$expectedSamples = [int][Math]::Ceiling([double]$srcFrames / 3)
+# The default scoring step is now 1 (every frame, upstream v2.1's choice,
+# measured 2026-12-15 by scripts/probe-boost-sample-step.ps1), so props.json
+# holds one sample per frame.
+$expectedSamples = [int]$srcFrames
 $propsPar = $null
 if (Test-Path (Join-Path $abtempPar 'props.json')) {
     $propsPar = Get-Content (Join-Path $abtempPar 'props.json') -Raw | ConvertFrom-Json

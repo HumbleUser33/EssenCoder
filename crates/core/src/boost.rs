@@ -40,9 +40,13 @@ use crate::encode::{format_quarter, Speed, Zone};
 /// knob because scoring is the dominant Auto-Boost cost on a feature
 /// (`docs/scoring-parallel-vship.md`), and v2.1's reference is a
 /// **median** - robust to sampling in a way the old 15th percentile was
-/// not. The step/precision trade-off is measured in
-/// `docs/auto-boost-v21.md`.
-pub(crate) const METRIC_SAMPLE_STEP: u64 = 3;
+/// not. The step is measured too (`scripts/probe-boost-sample-step.ps1`,
+/// 2026-12-15): 1-in-3 kept every scene MEDIAN shift under 0.2 dB, but on
+/// one source 2 of 23 scenes crossed a quarter-CRF rounding line and moved
+/// the encoder's instruction by up to 1.0 CRF - so the shipped default is 1,
+/// upstream's choice; 2 and 3 stay for anyone who wants to pay less time
+/// for that (see `docs/auto-boost-v21.md`).
+pub(crate) const METRIC_SAMPLE_STEP: u64 = 1;
 
 /// Upper bound on parallel scoring workers (each vspipe decodes the
 /// source and the fast pass itself; more is memory for no gain).
@@ -70,8 +74,9 @@ pub struct AutoBoostSettings {
     /// so that variant needs its own option - see docs/auto-boost-v21.md).
     /// Slower choices are clamped up: an analysis is never worth a slow pass.
     pub fast_speed: Speed,
-    /// Frames scored per metric sample (`clip[::N]`). Upstream v2.1 scores
-    /// every frame (1); 2 or 3 trade a little precision for a lot of time.
+    /// Frames scored per metric sample (`clip[::N]`). Default 1 (every
+    /// frame, upstream v2.1's choice - and the measured one, see
+    /// `METRIC_SAMPLE_STEP`); 2 and 3 stay for shorter scoring passes.
     /// The removed `metric` field of earlier versions needs no migration:
     /// serde ignores the key of an old `settings.json` / profile / job file.
     pub sample_step: u32,
@@ -579,7 +584,8 @@ pub struct BoostState {
     /// The metric sampling step props.json was produced with. Stored so a
     /// resume expands the old samples with the right step even if the
     /// setting changed in between; state files written before this field
-    /// existed were made with the upstream 3.
+    /// existed were made with 3 (the shipped default then), so the serde
+    /// fallback below is deliberately NOT the current default.
     #[serde(default = "default_sample_step")]
     pub sample_step: u64,
     /// The scene starts probed from the fast pass (stage 3+ reads them).
@@ -599,8 +605,12 @@ pub struct BoostState {
     pub zones: Vec<Zone>,
 }
 
+/// The fallback for a `boost-state.json` written BEFORE the `sample_step`
+/// field existed. Those scores were produced at the step shipped then (3),
+/// not at today's default - expanding them at 1 would misalign every
+/// sample against the frame grid. Do not "fix" this to METRIC_SAMPLE_STEP.
 fn default_sample_step() -> u64 {
-    METRIC_SAMPLE_STEP
+    3
 }
 
 impl Default for BoostState {
@@ -850,10 +860,11 @@ mod tests {
     #[test]
     fn state_written_before_sample_step_stays_compatible() {
         // Old boost-state.json files have no sample_step: they were
-        // produced with the upstream 3.
+        // produced with 3 (the shipped default then), which is what the
+        // serde fallback pins - NOT the current METRIC_SAMPLE_STEP.
         let old = r#"{"stage":2,"nframes":1507,"zones":[]}"#;
         let state = BoostState::from_json(old).unwrap();
-        assert_eq!(state.sample_step, METRIC_SAMPLE_STEP);
+        assert_eq!(state.sample_step, 3);
     }
 
     #[test]
@@ -871,17 +882,21 @@ mod tests {
 
     #[test]
     fn sample_step_setting_defaults_and_clamps() {
-        assert_eq!(AutoBoostSettings::default().sample_step_clamped(), 3);
-        // Old job files without the field keep the upstream step.
+        // 1 = every frame (upstream v2.1's choice, and the measured default:
+        // the step probe found 1-in-3 moved two scenes up to 1 CRF).
+        assert_eq!(AutoBoostSettings::default().sample_step_clamped(), 1);
+        // Old job files without the field get the shipped default too - a
+        // job re-scores anyway, so no old-samples hazard here (the hazard
+        // is for resume state files, pinned in the test below).
         let legacy: AutoBoostSettings = serde_json::from_str("{}").unwrap();
-        assert_eq!(legacy.sample_step_clamped(), 3);
+        assert_eq!(legacy.sample_step_clamped(), 1);
         assert_eq!(
             AutoBoostSettings {
-                sample_step: 1,
+                sample_step: 3,
                 ..Default::default()
             }
             .sample_step_clamped(),
-            1
+            3
         );
         assert_eq!(
             AutoBoostSettings {
@@ -889,7 +904,7 @@ mod tests {
                 ..Default::default()
             }
             .sample_step_clamped(),
-            3
+            1
         );
         assert_eq!(
             AutoBoostSettings {
@@ -897,7 +912,7 @@ mod tests {
                 ..Default::default()
             }
             .sample_step_clamped(),
-            3
+            1
         );
     }
 

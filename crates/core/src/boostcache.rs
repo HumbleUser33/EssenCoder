@@ -496,7 +496,7 @@ mod tests {
         let base = analysis_signature(&EncodeSettings::default(), None, None);
         type Case = (&'static str, fn(&mut EncodeSettings));
         let cases: Vec<Case> = vec![
-            ("step", |s| s.boost.sample_step = 1),
+            ("step", |s| s.boost.sample_step = 3),
             ("crf", |s| s.crf = 36.0),
             ("fast speed", |s| {
                 s.boost.fast_speed = crate::encode::Speed::Medium

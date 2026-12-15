@@ -152,7 +152,7 @@ function Get-FrameScores([string]$propsPath) {
 
 Log "# Auto-Boost CRF-reuse probe (XPSNR, v2.1 median difference, CRF $($crfList -join '/'))"
 Log ""
-Log "- date: $(Get-Date -Format 'yyyy-MM-dd HH:mm'), encoder: bundled SVT-AV1-Essential, fast speed: Faster, sample step: default (3), no filters"
+Log "- date: $(Get-Date -Format 'yyyy-MM-dd HH:mm'), encoder: bundled SVT-AV1-Essential, fast speed: Faster, sample step: default (1), no filters"
 Log ""
 
 $allCaseVerdicts = @()

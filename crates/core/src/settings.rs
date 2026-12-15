@@ -20,6 +20,13 @@ pub struct AppSettings {
     /// after the upgrade MKV is applied once and the flag is persisted,
     /// so a later deliberate WebM choice is honoured.
     pub mkv_default_applied: bool,
+    /// One-time flip (v2.1 sampling probe, 2026-12-15): the scoring step
+    /// default became 1 (score every frame). An older `settings.json`
+    /// stores the 3 that was simply the default back then, which would
+    /// outlive the change - the first load after the upgrade applies 1
+    /// once and persists the flag, so a later deliberate 2/3 choice is
+    /// honoured (and a manual 1/2 stored before it is never touched).
+    pub sample_step_one_applied: bool,
     /// Last used settings (kept between runs).
     pub encode: crate::encode::EncodeSettings,
 }
@@ -53,6 +60,16 @@ impl AppSettings {
             }
             // Persist immediately: the flip must happen exactly once,
             // even if the app closes before any other save.
+            let _ = s.save(path);
+        }
+        if !s.sample_step_one_applied {
+            s.sample_step_one_applied = true;
+            // The step probe (scripts/probe-boost-sample-step.ps1) showed
+            // 1-in-3 can move the encoder's per-scene CRF by up to 1.0 -
+            // a stored 3 is the old default, not a choice.
+            if s.encode.boost.sample_step == 3 {
+                s.encode.boost.sample_step = 1;
+            }
             let _ = s.save(path);
         }
         s
@@ -164,6 +181,36 @@ mod tests {
         std::fs::write(&path, r#"{ "encode": { "boost": { "scoring_jobs": 4 } } }"#).unwrap();
         let s = AppSettings::load_or_default(&path);
         assert_eq!(s.encode.boost.scoring_jobs, 4);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn migration_turns_the_old_default_step_into_one_once() {
+        let dir = std::env::temp_dir().join("essencoder-test-settings5");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        // A settings.json from the release that still defaulted to step 3.
+        std::fs::write(&path, r#"{ "encode": { "boost": { "sample_step": 3 } } }"#).unwrap();
+        let s = AppSettings::load_or_default(&path);
+        assert_eq!(
+            s.encode.boost.sample_step, 1,
+            "the old stored default becomes 1"
+        );
+        // The flip persisted: a deliberate 3 after the upgrade sticks.
+        let mut again = AppSettings::load_or_default(&path);
+        assert!(again.sample_step_one_applied);
+        again.encode.boost.sample_step = 3;
+        again.save(&path).unwrap();
+        let kept = AppSettings::load_or_default(&path);
+        assert_eq!(
+            kept.encode.boost.sample_step, 3,
+            "a post-upgrade 3 choice must survive"
+        );
+        // A manual 2 stored BEFORE the flip is not the old default: kept.
+        std::fs::write(&path, r#"{ "encode": { "boost": { "sample_step": 2 } } }"#).unwrap();
+        let two = AppSettings::load_or_default(&path);
+        assert_eq!(two.encode.boost.sample_step, 2);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
