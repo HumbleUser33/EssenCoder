@@ -142,13 +142,14 @@ pub(crate) fn grain_table_pass(g: &mut GrainPass) -> Option<PathBuf> {
     ));
     let table = dyn_meta_temp_path(g.encode_out, "grain-temp.tbl");
     g.dyn_temps.push(table.clone());
-    let piped = g.pipeline.is_some();
 
     // 1. Auto mode: the scene-cut list lets the estimator restart per
-    // scene (recommended upstream). Only for direct input - on the
-    // piped path it would cost a second full run of the filter chain,
-    // and v1.1.0 estimates across cuts well on its own.
-    let scenes = if !g.grain.table_diff && g.grain.table_scene_cuts && !piped {
+    // scene ("substantially better", SvtFgEssential's own README). The
+    // detector always reads the SOURCE file - one cheap decode pass, never
+    // the filter chain - and crop, resize and FFT3D all preserve the frame
+    // count and order, so the list stays aligned with the analysed stream
+    // whether the frames arrive from FFMS2, ffmpeg or the pipeline `.vpy`.
+    let scenes = if !g.grain.table_diff && g.grain.table_scene_cuts {
         match g.svt_scd {
             Some(scd) => {
                 let cfg = dyn_meta_temp_path(g.encode_out, "grain-scenes-temp.cfg");

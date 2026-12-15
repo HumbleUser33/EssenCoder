@@ -273,6 +273,16 @@ impl EssenCoderApp {
                     ui.checkbox(&mut f.denoise.enabled, "");
                     ui.strong("Denoise - FFT3dNeoCL (GPU)");
                 });
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(
+                            "With this filter on, the whole encode runs through VapourSynth (the encoder cannot run FFT3D itself). That is also what makes the grain table on the Grain page worth running: it measures the film BEFORE the denoiser removes its grain. With no filter at all, both the analysis pass and the final encode read the source file directly, like the authors' script.",
+                        )
+                        .weak()
+                        .small(),
+                    )
+                    .wrap_mode(egui::TextWrapMode::Wrap),
+                );
 
                 if f.denoise.enabled {
                     egui::Frame::group(ui.style()).show(ui, |ui| {

@@ -606,10 +606,13 @@ pub(crate) fn spawn_worker(
         // `run_stages` starts it right after the fast pass and the
         // single-process LSMAS prime, so it never races index creation;
         // a resume on cached scores falls back to the sequential pass.
-        let overlap_grain = boost_runs
-            && settings.grain.mode == GrainMode::Table
-            && svt_fg.is_some()
-            && settings.grain.overlap_scoring_active(true);
+        // With no FFT3D in the pipeline the analysis is not needed at all
+        // (`table_analysis_needed`): the encoder then analyses the frames
+        // itself through `--film-grain -1`, like upstream's `-fg`.
+        let fft3d = settings.filters.denoise.enabled;
+        let grain_analysis_needed = settings.grain.table_analysis_needed(fft3d);
+        let overlap_grain =
+            boost_runs && svt_fg.is_some() && settings.grain.overlap_scoring_active(true, fft3d);
         let mut grain_table: Option<PathBuf> = None;
         let mut grain_ran_under_scoring = false;
         if boost_runs {
@@ -762,8 +765,11 @@ pub(crate) fn spawn_worker(
         // that already ran under the scoring above left its result in
         // `grain_table`; everything else (option off, resume on cached
         // scores, Difference strength) takes this sequential path.
+        // `grain_analysis_needed` is false for Table/Auto with no FFT3D:
+        // nothing runs here and the encoder's own `--film-grain -1` analysis
+        // (already in the args) models the grain, as upstream's `-fg` does.
         if !grain_ran_under_scoring {
-            grain_table = if settings.grain.mode == GrainMode::Table && sample.is_none() {
+            grain_table = if grain_analysis_needed && sample.is_none() {
                 match svt_fg.as_ref() {
                     Some(fg) => {
                         let ffmpeg = ffprobe
@@ -800,9 +806,15 @@ pub(crate) fn spawn_worker(
                         None
                     }
                 }
-            } else if settings.grain.mode == GrainMode::Table {
+            } else if grain_analysis_needed {
                 send(WorkerEvent::EncodeLine(
                     "test encode: the grain table pre-analysis is skipped (it reads the whole source)"
+                        .to_string(),
+                ));
+                None
+            } else if settings.grain.mode == GrainMode::Table {
+                send(WorkerEvent::EncodeLine(
+                    "grain table (auto): no FFT3D denoise in the pipeline - the encoder analyses the frames it encodes (--film-grain -1); the external pre-analysis only earns its keep when a denoiser removes grain"
                         .to_string(),
                 ));
                 None

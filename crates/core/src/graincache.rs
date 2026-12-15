@@ -71,7 +71,11 @@ pub fn analysis_signature(feed: &str, multiplier: f64, scene_cuts: bool) -> Stri
     } else {
         1.0
     };
-    format!("feed={feed};mult={mult};cuts={scene_cuts}")
+    // v2 (v0.4.0): the scene-cut keyframe list is now handed to the
+    // estimator on the piped path too (it used to be direct-input only), so
+    // a table written without it is not served any more - one re-analysis
+    // per film, and every entry from here on is the better estimate.
+    format!("sig-v2;feed={feed};mult={mult};cuts={scene_cuts}")
 }
 
 /// Data file name: source + signature. A collision cannot serve a wrong

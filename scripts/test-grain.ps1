@@ -7,9 +7,13 @@
 # synthetic testsrc2 noise is rejected by the analyser: 0 frames produce
 # grain parameters), then runs headless jobs:
 #   1. no grain            -> baseline size;
-#   2. grain table (auto)  -> SvtScdEssential + SvtFgEssential pre-analysis,
-#                             encoder gets --fgs-table, output grows (the
-#                             grain costs bits), temps cleaned up;
+#   2. grain table (auto), NO denoiser -> since v0.4.0 the external analysis
+#                             does not run there: the job gets the encoder's
+#                             own Auto-FGS (--film-grain -1 --fgs-seed -1,
+#                             upstream's -fg), no tools, no table, no cache;
+#   2b. grain table (auto) WITH FFT3D -> SvtScdEssential + SvtFgEssential
+#                             pre-analysis, encoder gets --fgs-table (the
+#                             case the pre-analysis exists for);
 #   3. grain table (diff)  -> denoised reference converted to .y4m, analysis
 #                             runs, encoder gets --fgs-table;
 #   4. auto + denoiser on  -> the analysis must NOT run FFT3D: it gets a
@@ -18,10 +22,12 @@
 #   5. diff + denoiser on  -> the --target "denoised copy" is written from
 #                             the filter pipeline, not from the raw source.
 #   6. cancel during the analysis -> one click ends the whole job.
-#   7. analysis cache       -> the section-2 job again must NOT run the
+#   7. analysis cache       -> the section-2b job again must NOT run the
 #                             tools (cached table); a multiplier change and
 #                             diff mode must re-analyse (cache miss / no
 #                             cache for diff).
+# Sections 2b and 4-7 need fft3dneocl.dll: with no denoiser the external
+# analysis never runs, and they measure that analysis.
 # Report -> Test-samples\bench\grain-report.md ; exit code = failures.
 # ============================================================================
 param([switch]$Keep)
@@ -42,7 +48,10 @@ New-Item -ItemType Directory -Force -Path $work | Out-Null
 # Fresh grain cache: the section 7 checks count entries written by THIS
 # run. The debug tree's data folder is the test workspace, not user data.
 $grainCache = Join-Path $root 'target\debug\data\graincache'
-Remove-Item (Join-Path $grainCache '*') -Force -Recurse -ErrorAction SilentlyContinue
+function Clear-GrainCache {
+    Remove-Item (Join-Path $grainCache '*') -Force -Recurse -ErrorAction SilentlyContinue
+}
+Clear-GrainCache
 
 $script:failures = 0
 $script:lines = New-Object System.Collections.Generic.List[string]
@@ -51,6 +60,10 @@ function Check([bool]$ok, [string]$name, [string]$detail = '') {
     if (-not $ok) { $script:failures++ }
     $tag = if ($ok) { 'PASS' } else { 'FAIL' }
     if ($detail) { Log "- [$tag] $name :: $detail" } else { Log "- [$tag] $name" }
+}
+function Skip-Section([string]$name) {
+    Log "- [SKIP] section $name (needs fft3dneocl.dll: since v0.4.0 the external grain analysis only runs when a denoiser is in the pipeline)"
+    Log ""
 }
 function Grain-Energy([string]$path) {
     # cmd /c so ffmpeg's stderr (where the metadata lines are printed)
@@ -83,6 +96,10 @@ $fg = Join-Path $root 'target\debug\tools\svt-av1-companion\SvtFgEssential.exe'
 $scd = Join-Path $root 'target\debug\tools\svt-av1-companion\SvtScdEssential.exe'
 Check (Test-Path $fg) 'SvtFgEssential installed' $fg
 Check (Test-Path $scd) 'SvtScdEssential installed' $scd
+# Since the v0.4.0 rule the external analysis only runs when FFT3D is in the
+# pipeline (GrainSettings::table_analysis_needed), so the sections that
+# measure the tools themselves need the plugin.
+$fft3d = Join-Path $root 'target\debug\tools\vapoursynth\lib\site-packages\vapoursynth\plugins\fft3dneocl.dll'
 
 $dv = Join-Path $root 'Test-samples\Riddick-ORIG.mkv'
 if (-not (Test-Path $dv)) {
@@ -128,18 +145,23 @@ Log "  plain: size=$size1 grain energy=$('{0:N1}' -f $energy1)"
 Log ""
 
 # ---------------------------------------------------------------------------
-# 2. Grain table (Auto mode): SCD scene cuts + SvtFgEssential --strength -1.
+# 2. Grain table (Auto) with NO denoiser: the external analysis is pointless
+#    there (GrainSettings::table_analysis_needed) - the encoder sees the very
+#    frames FFT3D would have denoised and the encode keeps its grain, so a
+#    table would stack grain on grain. The job therefore runs upstream's -fg:
+#    the encoder analyses what it encodes (--film-grain -1 --fgs-seed -1).
+#    No SvtFg/SvtScd call, no table, no cache entry.
 # ---------------------------------------------------------------------------
-Log "## 2. grain table - auto from source"
-$out2 = Join-Path $work 'fgs-auto.webm'
-$job2 = @"
+Log "## 2. grain table (auto) WITHOUT FFT3D = the encoder's own analysis"
+$out2n = Join-Path $work 'fgs-internal.webm'
+$job2n = @"
 {
   "schema_version": 1,
   "jobs": [
     {
       "id": 951,
       "source": "$(& $esc $source)",
-      "output": "$(& $esc $out2)",
+      "output": "$(& $esc $out2n)",
       "settings": {
         "speed": "Fast", "container": "WebM", "rate_control": "Crf", "crf": 30.0,
         "grain": { "mode": "Table", "table_diff": false, "table_scene_cuts": true, "fgs_multiplier": 1.0 }
@@ -149,19 +171,70 @@ $job2 = @"
   ]
 }
 "@
-$r = Run-Job 'fgs-auto' $job2
-Check ($r.code -eq 0 -and $r.text -match 'FINAL ok=true') 'auto table encode ok' "exit=$($r.code)"
-Check ($r.text -match 'detecting scene cuts') 'scene-cut pre-pass ran'
-Check ($r.text -match 'SvtFgEssential --source .* --strength -1 --seed -1') 'FG auto args'
-Check ($r.text -match 'grain table ready: [1-9]\d*/\d+ frames') 'analysis produced grain parameters'
-Check ($r.text -match '--fgs-table \S+grain-temp\.tbl') 'encoder got --fgs-table'
-$size2 = (Get-Item $out2 -ErrorAction SilentlyContinue).Length
-$energy2 = Grain-Energy $out2
-Log "  auto: size=$size2 ($('{0:+0.0;-0.0}%' -f ((($size2 - $size1) / [math]::Max($size1, 1)) * 100))) grain energy=$('{0:N1}' -f $energy2)"
-Check ($size2 -gt $size1) 'table encode is bigger than the baseline' "auto=$size2 plain=$size1"
-$left = Get-ChildItem $work -Filter '*grain*temp*' -ErrorAction SilentlyContinue
-Check ($null -eq $left) 'grain temp files cleaned up' (($left | ForEach-Object Name) -join ', ')
+$r = Run-Job 'fgs-internal' $job2n
+Check ($r.code -eq 0 -and $r.text -match 'FINAL ok=true') 'auto-without-FFT3D job ok' "exit=$($r.code)"
+Check ($r.text -match 'no FFT3D denoise in the pipeline') 'the skip is announced in the log'
+Check ($r.text -notmatch 'SvtFgEssential') 'no external grain analysis ran'
+Check ($r.text -notmatch 'detecting scene cuts') 'no SvtScdEssential pre-pass either'
+Check ($r.text -notmatch '--fgs-table') 'no grain table handed to the encoder'
+Check ($r.text -match '--film-grain -1') 'the encoder got --film-grain -1'
+Check ($r.text -match '--fgs-seed -1') 'with the anti-repetition seed (the authors -fg)'
+Check ((@(Get-ChildItem $grainCache -Filter '*.tbl' -ErrorAction SilentlyContinue)).Count -eq 0) 'no grain analysis cached'
+$size2n = (Get-Item $out2n -ErrorAction SilentlyContinue).Length
+$energy2n = Grain-Energy $out2n
+Log "  internal: size=$size2n grain energy=$('{0:N1}' -f $energy2n) (baseline $size1 / $('{0:N1}' -f $energy1))"
+$left2n = Get-ChildItem $work -Filter '*grain*temp*' -ErrorAction SilentlyContinue
+Check ($null -eq $left2n) 'auto-without-FFT3D temp files cleaned up' (($left2n | ForEach-Object Name) -join ', ')
 Log ""
+
+# ---------------------------------------------------------------------------
+# 2b. Grain table (Auto) WITH FFT3D: the case the pre-analysis exists for -
+#     SCD scene cuts + SvtFgEssential --strength -1 measured BEFORE the
+#     denoiser, encoder embeds the table with --fgs-table.
+# ---------------------------------------------------------------------------
+Log "## 2b. grain table - auto with FFT3D (the external analysis)"
+if (Test-Path $fft3d) {
+    $out2 = Join-Path $work 'fgs-auto.webm'
+    $job2 = @"
+{
+  "schema_version": 1,
+  "jobs": [
+    {
+      "id": 957,
+      "source": "$(& $esc $source)",
+      "output": "$(& $esc $out2)",
+      "settings": {
+        "speed": "Fast", "container": "WebM", "rate_control": "Crf", "crf": 30.0,
+        "grain": { "mode": "Table", "table_diff": false, "table_scene_cuts": true, "fgs_multiplier": 1.0 },
+        "filters": { "denoise": { "enabled": true } }
+      },
+      "state": { "state": "queued" }
+    }
+  ]
+}
+"@
+    # Sections 2b, 4 and 7 share one cache key (same source, same feed,
+    # same grain settings): clear first so this really measures an analysis.
+    Clear-GrainCache
+    $r = Run-Job 'fgs-auto' $job2
+    Check ($r.code -eq 0 -and $r.text -match 'FINAL ok=true') 'auto table encode ok' "exit=$($r.code)"
+    Check ($r.text -match 'detecting scene cuts') 'scene-cut pre-pass ran'
+    Check ($r.text -match 'SvtFgEssential --source .* --strength -1 --seed -1') 'FG auto args'
+    Check ($r.text -match 'grain table ready: [1-9]\d*/\d+ frames') 'analysis produced grain parameters'
+    Check ($r.text -match '--fgs-table \S+grain-temp\.tbl') 'encoder got --fgs-table'
+    Check ($r.text -notmatch '--film-grain') 'no --film-grain next to the table'
+    $size2 = (Get-Item $out2 -ErrorAction SilentlyContinue).Length
+    $energy2 = Grain-Energy $out2
+    # No size assertion against the plain baseline: this encode ALSO denoises,
+    # and a denoised film is much smaller than a plain one - the grain table
+    # is measured against the denoised encode (section 4), not against this.
+    Log "  auto+FFT3D: size=$size2 grain energy=$('{0:N1}' -f $energy2)"
+    $left = Get-ChildItem $work -Filter '*grain*temp*' -ErrorAction SilentlyContinue
+    Check ($null -eq $left) 'grain temp files cleaned up' (($left | ForEach-Object Name) -join ', ')
+    Log ""
+} else {
+    Skip-Section '2b'
+}
 
 # ---------------------------------------------------------------------------
 # 3. Grain table (Difference mode): source vs a denoised copy.
@@ -206,7 +279,6 @@ Log ""
 #    denoises. Skipped when fft3dneocl.dll is not installed.
 # ---------------------------------------------------------------------------
 Log "## 4. grain table - auto with denoiser on (analysis excludes it)"
-$fft3d = Join-Path $root 'target\debug\tools\vapoursynth\lib\site-packages\vapoursynth\plugins\fft3dneocl.dll'
 if (Test-Path $fft3d) {
     $out4 = Join-Path $work 'fgs-auto-filters.webm'
     $job4 = @"
@@ -227,6 +299,9 @@ if (Test-Path $fft3d) {
   ]
 }
 "@
+    # Same cache key as section 2b - wipe it so the geometry-only feed and
+    # the "no FFT3D on the analysis" claims are really measured here.
+    Clear-GrainCache
     $r = Run-Job 'fgs-auto-filters' $job4
     Check ($r.code -eq 0 -and $r.text -match 'FINAL ok=true') 'auto+filters encode ok' "exit=$($r.code)"
     Check ($r.text -match 'grain feed: vspipe -c y4m .*grain-analysis-temp\.vpy') 'analysis fed by the geometry-only vpy'
@@ -289,16 +364,20 @@ if (Test-Path $fft3d) {
 #    a full unwanted encode (exit 0 + output file).
 # ---------------------------------------------------------------------------
 Log "## 6. cancel during the grain analysis (one click)"
-# Dedicated long source: the 4 s clips above finish the whole job (probe,
-# analysis, encode) in ~1.5-2.5 s, before the cancel timer even fires.
-# At 90 s the final pass cannot start before ~8 s (probe + scene cuts +
-# analysis measured), so --cancel-after 3 deterministically lands while
-# the grain stage still runs.
-$source6 = Join-Path $work 'cancel-src.mp4'
-cmd /c "`"$ffmpeg`" -hide_banner -loglevel error -y -ss 20 -t 90 -i `"$dv`" -vf scale=1280:720 -c:v libx264 -preset veryfast -crf 14 -pix_fmt yuv420p -an `"$source6`" 2>&1" |
-    ForEach-Object { Log "  ffmpeg: $_" }
-$out6 = Join-Path $work 'cancel-grain.webm'
-$job6 = @"
+if (-not (Test-Path $fft3d)) {
+    Skip-Section '6'
+} else {
+    # Dedicated long source: the 4 s clips above finish the whole job (probe,
+    # analysis, encode) in ~1.5-2.5 s, before the cancel timer even fires.
+    # At 90 s the final pass cannot start before ~8 s (probe + scene cuts +
+    # analysis measured), so --cancel-after 3 deterministically lands while
+    # the grain stage still runs. FFT3D is on: without a denoiser the analysis
+    # would not run at all (section 2) and there would be nothing to cancel.
+    $source6 = Join-Path $work 'cancel-src.mp4'
+    cmd /c "`"$ffmpeg`" -hide_banner -loglevel error -y -ss 20 -t 90 -i `"$dv`" -vf scale=1280:720 -c:v libx264 -preset veryfast -crf 14 -pix_fmt yuv420p -an `"$source6`" 2>&1" |
+        ForEach-Object { Log "  ffmpeg: $_" }
+    $out6 = Join-Path $work 'cancel-grain.webm'
+    $job6 = @"
 {
   "schema_version": 1,
   "jobs": [
@@ -308,20 +387,22 @@ $job6 = @"
       "output": "$(& $esc $out6)",
       "settings": {
         "speed": "Fast", "container": "WebM", "rate_control": "Crf", "crf": 30.0,
-        "grain": { "mode": "Table", "table_diff": false, "table_scene_cuts": true, "fgs_multiplier": 1.0 }
+        "grain": { "mode": "Table", "table_diff": false, "table_scene_cuts": true, "fgs_multiplier": 1.0 },
+        "filters": { "denoise": { "enabled": true } }
       },
       "state": { "state": "queued" }
     }
   ]
 }
 "@
-$r = Run-Job 'cancel-grain' $job6 '--cancel-after 3'
-Check ($r.code -eq 3 -and $r.text -match 'cancelled=true') 'job ended as cancelled' "exit=$($r.code)"
-Check ($r.text -match 'cancelled during the grain table pre-analysis') 'the cancel stopped it at the grain stage'
-Check (-not (Test-Path $out6)) 'no output written by a cancelled job'
-$left6 = Get-ChildItem $work -Filter '*grain*temp*' -ErrorAction SilentlyContinue
-Check ($null -eq $left6) 'cancelled grain temp files cleaned up' (($left6 | ForEach-Object Name) -join ', ')
-Log ""
+    $r = Run-Job 'cancel-grain' $job6 '--cancel-after 3'
+    Check ($r.code -eq 3 -and $r.text -match 'cancelled=true') 'job ended as cancelled' "exit=$($r.code)"
+    Check ($r.text -match 'cancelled during the grain table pre-analysis') 'the cancel stopped it at the grain stage'
+    Check (-not (Test-Path $out6)) 'no output written by a cancelled job'
+    $left6 = Get-ChildItem $work -Filter '*grain*temp*' -ErrorAction SilentlyContinue
+    Check ($null -eq $left6) 'cancelled grain temp files cleaned up' (($left6 | ForEach-Object Name) -join ', ')
+    Log ""
+}
 
 # ---------------------------------------------------------------------------
 # 7. Auto analysis cache: the section-2 job cached its table (same source,
@@ -331,8 +412,11 @@ Log ""
 #    uses the cache.
 # ---------------------------------------------------------------------------
 Log "## 7. grain analysis cache (auto only)"
+if (-not (Test-Path $fft3d)) {
+    Skip-Section '7'
+} else {
 $cachedTables = @(Get-ChildItem $grainCache -Filter 'fgtable-*.tbl' -ErrorAction SilentlyContinue)
-Check ($cachedTables.Count -ge 1) 'auto analysis was cached after section 2' "dir=$grainCache"
+Check ($cachedTables.Count -ge 1) 'auto analysis is cached by the FFT3D sections' "dir=$grainCache"
 $out7 = Join-Path $work 'fgs-auto-cached.webm'
 $job7 = @"
 {
@@ -344,7 +428,8 @@ $job7 = @"
       "output": "$(& $esc $out7)",
       "settings": {
         "speed": "Fast", "container": "WebM", "rate_control": "Crf", "crf": 30.0,
-        "grain": { "mode": "Table", "table_diff": false, "table_scene_cuts": true, "fgs_multiplier": 1.0 }
+        "grain": { "mode": "Table", "table_diff": false, "table_scene_cuts": true, "fgs_multiplier": 1.0 },
+        "filters": { "denoise": { "enabled": true } }
       },
       "state": { "state": "queued" }
     }
@@ -358,10 +443,10 @@ Check ($r.text -notmatch 'detecting scene cuts') 'scene-cut pre-pass skipped'
 Check ($r.text -notmatch 'grain table ready') 'SvtFgEssential not run on a cache hit'
 Check ($r.text -match '--fgs-table \S+fgtable-[0-9a-f]{16}\.tbl') 'encoder got the cached table directly'
 $size7 = (Get-Item $out7 -ErrorAction SilentlyContinue).Length
-# Same table bytes and settings: only the muxer's random identifiers may
-# differ, so the file sizes must match within a handful of bytes.
-Check ([math]::Abs($size7 - $size2) -le 64) 'cached encode matches the fresh one' "cached=$size7 fresh=$size2"
-Check ($size7 -gt $size1) 'cached encode still bigger than the baseline' "cached=$size7 plain=$size1"
+# Same table bytes and settings. The tolerance is a percentage, not the old
+# 64 bytes: with FFT3D in the pipeline the encode is not reproducible frame
+# to frame (OpenCL), so only the order of magnitude can be pinned.
+Check ([math]::Abs($size7 - $size2) -le [math]::Max(1024, 0.15 * $size2)) 'cached encode matches the fresh one' "cached=$size7 fresh=$size2"
 # A different multiplier produces a different table: must re-analyse.
 $out7b = Join-Path $work 'fgs-auto-mult.webm'
 $job7b = $job7.Replace('"fgs_multiplier": 1.0', '"fgs_multiplier": 0.8').Replace((& $esc $out7), (& $esc $out7b))
@@ -380,6 +465,7 @@ $left7 = Get-ChildItem $work -Filter '*grain*temp*' -ErrorAction SilentlyContinu
 Check ($null -eq $left7) 'cache test temp files cleaned up' (($left7 | ForEach-Object Name) -join ', ')
 Check ((@(Get-ChildItem $grainCache -Filter '*.tmp-*' -ErrorAction SilentlyContinue)).Count -eq 0) 'no half-written cache entries' ($cachedTables.Name -join ', ')
 Log ""
+}
 
 # ---------------------------------------------------------------------------
 # Summary.

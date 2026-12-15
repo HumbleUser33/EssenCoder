@@ -155,7 +155,42 @@ Key facts the implementation relies on:
     logged (`grain feed: ...`, `grain table ready: ... (s, fps)`), and
     the app-level log persists to `data/logs/app.log`.
 
-App behavior: `GrainMode::Table` runs SCD + FG before the final pass,
+11. **The pre-analysis needs the denoiser (2026-12-15, v0.4.0).** Auto
+    strength on a job *without* FFT3D did nothing useful: the tool measures
+    grain on the frames before the denoiser, and with no denoiser those are
+    exactly the frames the encoder encodes - grain included. A table on top
+    of an encode that keeps its grain stacks grain (item 4, "could look
+    ugly"), so such a job now skips SvtScd/SvtFg entirely and lets the
+    encoder handle the grain: `--film-grain -1 --fgs-seed -1`, the exact
+    flags upstream Auto-Boost-Essential's `-fg` adds to its final pass. The
+    encoder's own analysis is free (it runs while encoding) and reads the
+    same frames the encode uses, so resolution and geometry are right by
+    construction. The single source of truth for the rule is
+    `GrainSettings::table_analysis_needed(fft3d_enabled)`: Difference mode
+    is never skipped (it compares the grainy original with a denoised copy
+    by design), the Grain page says what will run in an amber line, and the
+    worker logs the reason once. Related: `--fgs-multiplier` now travels as
+    the exact slider value (the encoder takes a double in 0..=2) instead of
+    being rounded to quarter steps, so the tool path and the encoder path
+    apply the same amplitude for the same setting.
+    Two side effects of the rule, both handled: the scene-cut pre-pass used
+    to be skipped on the piped path (`!piped`), and Auto is now ALWAYS
+    piped - so `SvtScdEssential`, which reads the source file itself (never
+    the filter chain, and frame-count aligned with the analysed stream by
+    crop/resize/FFT3D), runs in both forms now; otherwise the option would
+    simply have become dead. `graincache` went to signature `sig-v2` for the
+    same reason: a table estimated without the keyframe list is not served
+    any more (one re-analysis per film). Measured on the Riddick 4 s 720p
+    cut (`scripts/test-grain.ps1`, sobel YAVG grain energy): no grain mode at
+    all 291,424 B / 71.3; the new internal path (`--film-grain -1 --fgs-seed
+    -1`, no FFT3D) 292,690 B / **75.9** - on real footage the encoder's own
+    analysis does register (item 4's "no measurable effect" was measured on
+    clean and synthetically-noised clips); the external table on an FFT3D
+    encode 249,739 B / 73.5 (smaller because the film is denoised, grain
+    re-added on top).
+
+App behavior: `GrainMode::Table` runs SCD + FG before the final pass when
+the pipeline denoises (otherwise the encoder analyses itself, item 11),
 passes `--fgs-table <temp>` (never `--film-grain`), removes the temps with
 the other dynamic-HDR temps, and skips the pre-analysis for test-sample
 encodes (it reads the whole source). Any failure (tool missing, analysis

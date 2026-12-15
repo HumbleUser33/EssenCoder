@@ -1108,7 +1108,28 @@ mod tests {
         out.textures_delta.clear();
     }
 
-    /// The queue's scheduled-start row must draw both ways: the picker
+    /// The Grain page in both Table/Auto regimes: with FFT3D on the external
+    /// analysis runs, with it off the amber "the analysis will not run" line
+    /// draws instead (`GrainSettings::table_analysis_needed` decides, and the
+    /// page reads exactly that - the unit tests pin the rule).
+    #[test]
+    fn grain_page_renders_both_table_regimes() {
+        let ctx = egui::Context::default();
+        for denoise in [false, true] {
+            let mut app = EssenCoderApp::default();
+            app.encode.settings.grain.mode = essencoder_core::encode::GrainMode::Table;
+            app.encode.settings.grain.table_diff = false;
+            app.encode.settings.grain.overlap_scoring = true;
+            app.encode.settings.filters.denoise.enabled = denoise;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let c = ui.ctx().clone();
+                egui::CentralPanel::default().show(ui, |ui| {
+                    app.page(ui, &c, Section::Grain);
+                });
+            });
+            out.textures_delta.clear();
+        }
+    }
     /// while unarmed, the countdown while a plan waits. (The fire logic
     /// itself is `queue_tick`, tested through its pure time maths in
     /// `core::job::seconds_until` - firing it here would spawn a worker.)

@@ -78,6 +78,11 @@ queue with a GUI. These differences are deliberate and stay:
    (`core::ivf::ivf_scenes`, the upstream OBU walk re-implemented, phase 2 of
    this port) - verified identical to ffprobe's `skip_frame nokey` list on a
    real fast pass, with ffprobe kept as the fallback and the test oracle.
+    The saving is structural rather than a benchmark number: the walk reads
+    OBU headers and seeks over the payloads (never a decode, never a copy),
+    while ffprobe decodes every frame of a file that can be gigabytes. A chat
+    report once quoted "500x" for it - that ratio was never measured, so it
+    is not repeated here.
 
 ## Measured: the final CRF enters the analysis cache key (2026-12-15)
 

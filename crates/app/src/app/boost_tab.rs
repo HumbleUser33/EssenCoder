@@ -94,6 +94,20 @@ impl EssenCoderApp {
                         );
                 });
 
+                // Which path the job will really take (verified in
+                // test-boost.ps1: the no-filter fast pass reads the file,
+                // the FFT3D job is fed by vspipe).
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(
+                            "No filters: the fast pass and the final encode read the source file directly, exactly like the authors' script (native input, crop sent as --crop). VapourSynth only enters the encode when a filter needs it - denoise or resize - plus the XPSNR scoring, which the script also runs through VapourSynth.",
+                        )
+                        .weak()
+                        .small(),
+                    )
+                    .wrap_mode(egui::TextWrapMode::Wrap),
+                );
+
                 if self.encode.settings.boost.enabled {
                     ui.add_space(4.0);
                     egui::Grid::new("boost_settings")

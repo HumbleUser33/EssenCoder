@@ -232,40 +232,69 @@ impl Default for GrainSettings {
 }
 
 impl GrainSettings {
+    /// Whether the Table mode pre-analysis (`SvtFgEssential`, plus
+    /// `SvtScdEssential` for the scene cuts) must actually run.
+    ///
+    /// Auto strength earns its keep only when a **denoiser** is in the
+    /// pipeline: the tool measures grain on the frames BEFORE FFT3D (a
+    /// denoised frame has none left), so with no denoiser it measures
+    /// exactly what the encoder's own `--film-grain -1` analysis sees - and
+    /// an encode that keeps the original grain does not want a table stacked
+    /// on top of it ("could look ugly", `docs/film-grain-findings.md` item
+    /// 4). Without FFT3D the encoder therefore analyses itself, like
+    /// upstream Auto-Boost's `-fg`. Difference mode always needs the tool:
+    /// it compares the grainy original with a denoised copy by construction.
+    pub fn table_analysis_needed(&self, fft3d_enabled: bool) -> bool {
+        self.mode == GrainMode::Table && (self.table_diff || fft3d_enabled)
+    }
+
     /// True when the grain-table pre-analysis may overlap the Auto-Boost
-    /// scoring stage: the option is ticked, Auto-Boost is enabled, the mode
-    /// is Table and the strength is Auto (the Diff strength writes a
-    /// multi-gigabyte denoised copy and saturates the GPU - it always stays
-    /// sequential). Single source of truth: the UI must not re-derive it.
-    pub fn overlap_scoring_active(&self, boost_enabled: bool) -> bool {
-        self.overlap_scoring && boost_enabled && self.mode == GrainMode::Table && !self.table_diff
+    /// scoring stage: the option is ticked, Auto-Boost is enabled, the
+    /// analysis is really needed (see `table_analysis_needed`) and the
+    /// strength is Auto (the Diff strength writes a multi-gigabyte denoised
+    /// copy and saturates the GPU - it always stays sequential). Single
+    /// source of truth: the UI must not re-derive it.
+    pub fn overlap_scoring_active(&self, boost_enabled: bool, fft3d_enabled: bool) -> bool {
+        self.overlap_scoring
+            && boost_enabled
+            && self.table_analysis_needed(fft3d_enabled)
+            && !self.table_diff
+    }
+
+    /// `--film-grain -1` with the optional multiplier / seed: the Auto mode
+    /// itself, and Table/Auto with no denoiser. `seed` None = the encoder's
+    /// own per-frame default.
+    fn auto_fgs_args(&self, seed: Option<i32>) -> Vec<String> {
+        let mut args = vec!["--film-grain".to_string(), "-1".to_string()];
+        if (self.fgs_multiplier - 1.0).abs() > f64::EPSILON {
+            // The encoder takes a plain double in 0..=2, and the Grain page
+            // slider steps by 0.05 - so send the value as it is (the same
+            // number `fg_auto_args` gives SvtFgEssential: one slider, one
+            // amplitude, whether the encoder or the tool analyses).
+            let m = self.fgs_multiplier.clamp(0.0, 2.0);
+            args.extend(["--fgs-multiplier".to_string(), format!("{m}")]);
+        }
+        if let Some(seed) = seed {
+            // Encoder accepts 1-65535, or -1 for its anti-repetition
+            // seed sequence; anything else is clamped into the valid range.
+            let seed = if seed == -1 {
+                -1
+            } else {
+                seed.clamp(1, 65_535)
+            };
+            args.extend(["--fgs-seed".to_string(), seed.to_string()]);
+        }
+        args
     }
 
     /// Flags for the selected mode, per the verified `--full-help` text.
-    pub fn build_args(&self) -> Vec<String> {
+    /// `fft3d_enabled` is whether the encode pipeline denoises: it decides
+    /// what Table/Auto does (see `table_analysis_needed`).
+    pub fn build_args(&self, fft3d_enabled: bool) -> Vec<String> {
         let mut args = Vec::new();
         match self.mode {
             GrainMode::Off => {}
-            GrainMode::Auto => {
-                args.extend(["--film-grain".into(), "-1".into()]);
-                if (self.fgs_multiplier - 1.0).abs() > f64::EPSILON {
-                    args.extend([
-                        "--fgs-multiplier".into(),
-                        format_quarter(self.fgs_multiplier),
-                    ]);
-                }
-                if let Some(seed) = self.fgs_seed {
-                    // Encoder accepts 1-65535, or -1 for its
-                    // anti-repetition seed sequence; anything else is
-                    // clamped into the valid range.
-                    let seed = if seed == -1 {
-                        -1
-                    } else {
-                        seed.clamp(1, 65_535)
-                    };
-                    args.extend(["--fgs-seed".into(), seed.to_string()]);
-                }
-            }
+            GrainMode::Auto => args.extend(self.auto_fgs_args(self.fgs_seed)),
             GrainMode::Manual => {
                 let level = self.manual_level.clamp(1, 50);
                 args.extend(["--film-grain".into(), level.to_string()]);
@@ -283,10 +312,19 @@ impl GrainSettings {
                     args.extend(["--photon-noise-chroma".into(), "1".into()]);
                 }
             }
-            // The pre-analysis pass produces the table at run time; the
+            // Table mode: with a denoiser (or the Diff strength) the
+            // pre-analysis pass produces the table at run time and the
             // worker appends `--fgs-table <path>` once it exists
-            // (`crate::fgtable`). Nothing to emit statically.
-            GrainMode::Table => {}
+            // (`crate::fgtable`) - nothing to emit statically. With no
+            // denoiser the analysis is pointless (see
+            // `table_analysis_needed`) and the encoder analyses the frames
+            // it encodes, exactly like upstream Auto-Boost's `-fg`
+            // (`--film-grain -1 --fgs-seed -1`).
+            GrainMode::Table => {
+                if !self.table_analysis_needed(fft3d_enabled) {
+                    args.extend(self.auto_fgs_args(self.fgs_seed.or(Some(-1))));
+                }
+            }
         }
         args
     }
@@ -1425,7 +1463,7 @@ pub fn build_encode_args_with_zones_cfg(
             args.extend(["--zones".into(), zones]);
         }
     }
-    args.extend(settings.grain.build_args());
+    args.extend(settings.grain.build_args(settings.filters.denoise.enabled));
     if let Some(sample) = sample {
         let skip = (sample.start_seconds.max(0.0) * sample.fps).round() as u64;
         let frames = (sample.duration_seconds.max(0.0) * sample.fps)
@@ -3072,20 +3110,24 @@ mod tests {
             overlap_scoring: true,
             ..Default::default()
         };
-        assert!(t.overlap_scoring_active(true));
+        assert!(t.overlap_scoring_active(true, true));
         assert!(
-            !t.overlap_scoring_active(false),
+            !t.overlap_scoring_active(false, true),
             "no Auto-Boost, nothing to overlap"
+        );
+        assert!(
+            !t.overlap_scoring_active(true, false),
+            "no denoiser: the analysis does not run at all, nothing to overlap"
         );
         t.table_diff = true;
         assert!(
-            !t.overlap_scoring_active(true),
+            !t.overlap_scoring_active(true, true),
             "Diff strength stays sequential"
         );
         t.table_diff = false;
         t.mode = GrainMode::Auto;
         assert!(
-            !t.overlap_scoring_active(true),
+            !t.overlap_scoring_active(true, true),
             "only the Table pre-analysis overlaps"
         );
         // Job/profile files written before the field load with it off.
@@ -3094,6 +3136,82 @@ mod tests {
                 .unwrap()
                 .overlap_scoring
         );
+    }
+
+    #[test]
+    fn table_grain_without_a_denoiser_lets_the_encoder_analyse() {
+        // The external SvtFg/SCD analysis only earns its keep when FFT3D
+        // removes grain: with no denoiser the Table/Auto job gets upstream's
+        // final-pass grain flags instead, and the Difference strength (which
+        // compares two videos) keeps waiting for its table.
+        let table = GrainSettings {
+            mode: GrainMode::Table,
+            ..Default::default()
+        };
+        assert!(table.table_analysis_needed(true));
+        assert!(!table.table_analysis_needed(false));
+        assert_eq!(
+            table.build_args(false).join(" "),
+            "--film-grain -1 --fgs-seed -1"
+        );
+        // The amplitude shown for Table/Auto travels to the internal mode.
+        assert_eq!(
+            GrainSettings {
+                fgs_multiplier: 1.4,
+                ..table.clone()
+            }
+            .build_args(false)
+            .join(" "),
+            "--film-grain -1 --fgs-multiplier 1.4 --fgs-seed -1"
+        );
+        // A seed the user set in the Auto mode survives the switch.
+        assert_eq!(
+            GrainSettings {
+                fgs_seed: Some(4242),
+                ..table.clone()
+            }
+            .build_args(false)
+            .join(" "),
+            "--film-grain -1 --fgs-seed 4242"
+        );
+        // With FFT3D (or Diff) nothing is emitted: the worker appends
+        // `--fgs-table` once the analysis wrote it.
+        assert!(table.build_args(true).is_empty());
+        let diff = GrainSettings {
+            mode: GrainMode::Table,
+            table_diff: true,
+            ..Default::default()
+        };
+        assert!(diff.table_analysis_needed(false));
+        assert!(diff.build_args(false).is_empty());
+        // Through the full builder: the pipeline flag comes from the job.
+        let mut s = settings();
+        s.grain.mode = GrainMode::Table;
+        let joined = build_encode_args(
+            &s,
+            std::path::Path::new("in.mkv"),
+            std::path::Path::new("out.webm"),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .join(" ");
+        assert!(joined.contains("--film-grain -1"), "{joined}");
+        s.filters.denoise.enabled = true;
+        let joined = build_encode_args(
+            &s,
+            std::path::Path::new("in.mkv"),
+            std::path::Path::new("out.webm"),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .join(" ");
+        assert!(!joined.contains("--film-grain"), "{joined}");
     }
 
     #[test]

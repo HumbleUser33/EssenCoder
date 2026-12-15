@@ -135,6 +135,10 @@ $fastCmds = @($enc | Where-Object { $_ -match '-b [^ ]*fastpass[^ ]*\.ivf' })
 Check ($fastCmds.Count -ge 1) 'fast pass command line logged'
 Check (@($fastCmds | Where-Object { $_ -match '--speed' }).Count -eq 0) 'fast pass sends no --speed word' $fastCmds[0]
 Check (@($fastCmds | Where-Object { $_ -match '--preset 10' }).Count -eq $fastCmds.Count) 'fast pass uses the authors preset' $fastCmds[0]
+# No filters at all: the analysis encode reads the source natively (no vspipe
+# child, no y4m pipe), exactly like the upstream script. Only the XPSNR
+# scoring uses VapourSynth - which is what upstream does too.
+Check ($fastCmds[0] -match '^-i \S+\.[A-Za-z0-9]+ ') 'no-filter fast pass reads the source file natively' $fastCmds[0]
 Check ($encText -match 'Auto-Boost 2/4: scoring with XPSNR') 'metrics stage logged'
 Check ($encText -match 'Auto-Boost 3/4: generating CRF zones') 'zone stage logged'
 Check ($encText -match 'Auto-Boost: \d+ scenes') 'zone summary logged'
@@ -299,6 +303,12 @@ if (Test-Path $fft3d) {
     }
     Check ($encText6 -match 'VapourSynth budget \d+ threads, \d+ MiB cache') 'per-worker budget logged'
     Check ($encText6 -match '--zones [\d]+,[\d]+,') 'GPU-denoise run produced zones'
+    # The other half of the contract: with a filter in the pipeline the
+    # analysis encode IS fed by vspipe (`-i -`), because the encoder cannot
+    # run VapourSynth itself.
+    $fastCmdsGpu = @((Get-Content (Join-Path $work 'run6.out.txt') -ErrorAction SilentlyContinue) |
+        Where-Object { $_ -match '-b [^ ]*fastpass[^ ]*\.ivf' })
+    Check ($fastCmdsGpu.Count -ge 1 -and $fastCmdsGpu[0] -match '^-i - ') 'filtered fast pass is fed by vspipe' $fastCmdsGpu[0]
     # Auto count: a single worker (the measured 2026-12-09 decision -
     # past 1 nothing is gained and the grain overlap slows down).
     Clear-BoostCache  # same source and settings as the run above
@@ -446,7 +456,7 @@ if (-not (Test-Path $fgExe) -or -not (Test-Path $dvClip)) {
         "rate_control": "Crf",
         "crf": 30.0,
         "boost": { "enabled": true, "fast_preset": 10, "scoring_jobs": 0, "aggressive": false, "unshackle": false },
-        "filters": { "resize": { "enabled": true, "width": 640, "height": 360, "kernel": "Spline36", "keep_aspect": false } },
+        "filters": { "denoise": { "enabled": true }, "resize": { "enabled": true, "width": 640, "height": 360, "kernel": "Spline36", "keep_aspect": false } },
         "grain": { "mode": "Table", "table_diff": false, "overlap_scoring": $ov }
       },
       "state": { "state": "queued" }

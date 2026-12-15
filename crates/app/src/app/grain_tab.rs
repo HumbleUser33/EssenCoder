@@ -221,8 +221,10 @@ impl EssenCoderApp {
                                          Auto-Boost scoring instead of after it: the job\n\
                                          ends earlier and the analysis gets its own\n\
                                          progress bar under the scoring one. Needs\n\
-                                         Auto-Boost enabled; on a resume with cached\n\
-                                         scores the analysis stays sequential.",
+                                         Auto-Boost enabled and FFT3D on (with no\n\
+                                         denoiser the analysis does not run at all); on\n\
+                                         a resume with cached scores the analysis stays\n\
+                                         sequential.",
                                     );
                                     if !self.encode.settings.boost.enabled {
                                         ui.label(
@@ -246,7 +248,7 @@ impl EssenCoderApp {
                 let grain_hint = match self.encode.settings.grain.mode {
                     GrainMode::Off => "",
                     GrainMode::Auto => {
-                        "Encoder measures the grain in the source and recreates it. Our tests: the effect is very subtle - use film grain for predictable results."
+                        "Encoder measures the grain in the source and recreates it. Our tests: the effect is very subtle - use film grain for predictable results. With a denoiser, choose the grain table instead: it measures the frames *before* FFT3D removes the grain."
                     }
                     GrainMode::Manual => {
                         "Adds synthesized film grain to the image. 2-10 looks natural, 20+ is heavy. Only one grain mode at a time: the encoder disables film grain when photon noise is set."
@@ -262,6 +264,25 @@ impl EssenCoderApp {
                     ui.add(
                         egui::Label::new(egui::RichText::new(grain_hint).weak().small())
                             .wrap_mode(egui::TextWrapMode::Wrap),
+                    );
+                }
+                // Table/Auto without a denoiser: the pre-analysis is skipped
+                // on purpose (GrainSettings::table_analysis_needed) and the
+                // encoder's own Auto-FGS models the grain, as upstream's -fg
+                // does. Say it plainly - the user picked "grain table" and
+                // must not wonder why SvtFgEssential never runs.
+                let g = &self.encode.settings.grain;
+                let g_needs_analysis =
+                    g.table_analysis_needed(self.encode.settings.filters.denoise.enabled);
+                if g.mode == GrainMode::Table && !g.table_diff && !g_needs_analysis {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(
+                                "Denoise (FFT3D) is off: the external analysis is not needed and will NOT run - the encoder analyses the frames it encodes itself (--film-grain -1, the authors' -fg). The grain table earns its keep when a denoiser removes grain: turn Denoise on to use it.",
+                            )
+                            .color(egui::Color32::from_rgb(255, 190, 90)),
+                        )
+                        .wrap_mode(egui::TextWrapMode::Wrap),
                     );
                 }
                 // Measured with the bundled v4.3.1-fast: the encoder itself
