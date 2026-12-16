@@ -456,6 +456,17 @@ pub fn overlay_crosshair() -> egui::Color32 {
     OVERLAY_CROSSHAIR
 }
 
+/// The cut-away shading *inside the loupe*: the preview's dark, lighter,
+/// because the magnified pixels are the whole point of that view.
+pub fn overlay_shade() -> egui::Color32 {
+    egui::Color32::from_black_alpha(90)
+}
+
+/// A small dark box (the loupe's readout) floating over a movie frame.
+pub fn overlay_chip() -> egui::Color32 {
+    egui::Color32::from_black_alpha(170)
+}
+
 /// The loupe's outer frame, drawn over magnified pixels.
 pub fn overlay_edge() -> egui::Color32 {
     OVERLAY_EDGE

@@ -353,7 +353,7 @@ impl EssenCoderApp {
                                 (false, crop_settings.top as f32),
                                 (false, (tex_h - crop_settings.bottom) as f32),
                             ];
-                            let shade = egui::Color32::from_black_alpha(90);
+                            let shade = theme::overlay_shade();
                             let (cl, cr, ct, cb) = (edges[0].1, edges[1].1, edges[2].1, edges[3].1);
                             if cl > lx {
                                 painter.rect_filled(
@@ -484,7 +484,7 @@ impl EssenCoderApp {
                                 bg.min.y -= bg.max.y - (lr.max.y - i);
                                 bg.max.y = lr.max.y - i;
                             }
-                            painter.rect_filled(bg, 2.0, egui::Color32::from_black_alpha(170));
+                            painter.rect_filled(bg, 2.0, theme::overlay_chip());
                             painter.galley(
                                 bg.min + egui::vec2(2.5, 1.5),
                                 galley,

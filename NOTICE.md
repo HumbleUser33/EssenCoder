@@ -24,6 +24,17 @@ the same URLs apply to the copies shipped in a pre-filled `tools/` folder.
 | hdr10plus_tool | HDR10+ JSON handling (optional) | https://github.com/quietvoid/hdr10plus_tool | MIT |
 | mkvmerge (MKVToolNix, official 64-bit Windows build) | writes the final MKV: video, audio, subtitles, chapters, attachments, Dolby Vision record | https://mkvtoolnix.download/ (source: https://codeberg.org/mbunkus/mkvtoolnix) | GPL-2.0-only (full source from the links above) |
 
+Built into the executable (not separate processes, linked in):
+
+| Part | Purpose | Source | License |
+|---|---|---|---|
+| egui / eframe / egui_extras | the interface | https://github.com/emilk/egui | MIT OR Apache-2.0 |
+| Phosphor icons (a 24-glyph subset embedded by `egui-phosphor`) | sidebar marks and button glyphs | https://github.com/amperl/egui-phosphor (icons: https://github.com/phosphor-icons/core) | MIT (both) |
+
+The interface's text faces (Segoe UI, Segoe UI Semibold, Cascadia Mono) are
+read from the user's own `C:\Windows\Fonts` at run time - nothing is copied
+into the package.
+
 Notes:
 
 - The LastBreeze "Auto-Boost-Essential portable" package (GPL-3.0) is **not**
