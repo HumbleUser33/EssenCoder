@@ -25,6 +25,7 @@ mod tools_tab;
 mod video_tab;
 mod vs_probe;
 
+use crate::theme;
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use eframe::egui;
 use essencoder_core::{AppSettings, ToolManifest};
@@ -352,7 +353,9 @@ fn persist_app_log(line: &str) {
 }
 
 impl EssenCoderApp {
-    fn push_log(&mut self, line: impl Into<String>) {
+    /// One line in the app log (the in-window log and `data/logs/app.log`).
+    /// `pub(crate)` so `main` can log the theme/fonts actually loaded.
+    pub(crate) fn push_log(&mut self, line: impl Into<String>) {
         let stamp = essencoder_tools::install::now_utc_ish();
         let line = format!("[{stamp}] {}", line.into());
         persist_app_log(&line);
@@ -717,10 +720,25 @@ impl eframe::App for EssenCoderApp {
         egui::Panel::left("nav")
             .resizable(false)
             .exact_size(124.0)
+            // One step deeper than the page: the two areas separate without
+            // a drawn line (see theme::sidebar_fill).
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::sidebar_fill())
+                    .inner_margin(egui::Margin::symmetric(8, 8)),
+            )
             .show(ui, |ui| {
                 ui.add_space(2.0);
                 for section in Section::ALL {
-                    ui.selectable_value(&mut self.section, section, section.label())
+                    // The current page is the only one in semibold: egui's
+                    // `.strong()` is colour-only (theme.rs), so this is the
+                    // real weight difference the sidebar was missing.
+                    let label = if self.section == section {
+                        theme::strong(section.label())
+                    } else {
+                        egui::RichText::new(section.label())
+                    };
+                    ui.selectable_value(&mut self.section, section, label)
                         .on_hover_text(section_hint(section));
                 }
             });
@@ -753,23 +771,19 @@ impl EssenCoderApp {
     /// can draw it without a `Frame`.
     fn close_confirm_ui(&mut self, ctx: &egui::Context) {
         let mut quit = false;
-        egui::Window::new("Encode in progress")
+        egui::Window::new(theme::heading("Encode in progress"))
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 ui.label("An encode is running.\nQuitting now kills it and the result is lost.");
                 ui.horizontal(|ui| {
-                    if ui
-                        .add(egui::Button::new(egui::RichText::new("Stay").strong()))
-                        .clicked()
-                    {
+                    if ui.add(egui::Button::new(theme::strong("Stay"))).clicked() {
                         self.confirm_close = false;
                     }
                     if ui
                         .add(egui::Button::new(
-                            egui::RichText::new("Quit anyway")
-                                .color(egui::Color32::from_rgb(235, 120, 100)),
+                            egui::RichText::new("Quit anyway").color(theme::danger()),
                         ))
                         .clicked()
                     {
@@ -882,7 +896,7 @@ mod tests {
             for i in 0..40 {
                 app.encode.encoder_log.push(format!("encoder line {i}"));
             }
-            let ctx = egui::Context::default();
+            let ctx = crate::theme::test_context();
             let mut input = egui::RawInput::default();
             let window_h = 700.0;
             input.screen_rect = Some(egui::Rect::from_min_size(
@@ -922,7 +936,7 @@ mod tests {
     #[test]
     fn every_page_renders_when_empty() {
         let mut app = EssenCoderApp::default();
-        let ctx = egui::Context::default();
+        let ctx = crate::theme::test_context();
         for section in Section::ALL {
             app.section = section;
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -956,7 +970,7 @@ mod tests {
             stage: ProgressStage::Scoring,
             first_run: false,
         });
-        let ctx = egui::Context::default();
+        let ctx = crate::theme::test_context();
         for grain in [
             EncodeProgress {
                 frames_done: 610,
@@ -1072,7 +1086,7 @@ mod tests {
         let mut app = EssenCoderApp::default();
         app.encode.running = true;
         app.encode.stage_started_at = Some(std::time::Instant::now());
-        let ctx = egui::Context::default();
+        let ctx = crate::theme::test_context();
         for p in [
             stage_start_first_run(0, ProgressStage::HdrExtract),
             stage_start_first_run(0, ProgressStage::Indexing),
@@ -1333,7 +1347,7 @@ mod tests {
                 }),
             }),
         });
-        let ctx = egui::Context::default();
+        let ctx = crate::theme::test_context();
         let tex = |name: &str| {
             ctx.load_texture(
                 name,
@@ -1390,7 +1404,7 @@ mod tests {
     /// page reads exactly that - the unit tests pin the rule).
     #[test]
     fn grain_page_renders_both_table_regimes() {
-        let ctx = egui::Context::default();
+        let ctx = crate::theme::test_context();
         for denoise in [false, true] {
             let mut app = EssenCoderApp::default();
             app.encode.settings.grain.mode = essencoder_core::encode::GrainMode::Table;
@@ -1418,7 +1432,7 @@ mod tests {
         });
         app.queue.sched_hh = 23;
         app.queue.sched_mm = 30;
-        let ctx = egui::Context::default();
+        let ctx = crate::theme::test_context();
         for armed in [false, true] {
             app.queue.schedule = armed.then_some(queue_tab::ScheduledStart {
                 at: std::time::Instant::now() + std::time::Duration::from_secs(9000),
@@ -1447,7 +1461,7 @@ mod tests {
             if queue_job {
                 app.queue.running_id = Some(7);
             }
-            let ctx = egui::Context::default();
+            let ctx = crate::theme::test_context();
             let mut input = egui::RawInput::default();
             input
                 .viewports
@@ -1470,7 +1484,7 @@ mod tests {
     #[test]
     fn close_x_when_idle_is_not_cancelled() {
         let mut app = EssenCoderApp::default();
-        let ctx = egui::Context::default();
+        let ctx = crate::theme::test_context();
         let mut input = egui::RawInput::default();
         input
             .viewports
@@ -1494,7 +1508,7 @@ mod tests {
         let mut app = EssenCoderApp::default();
         app.encode.running = true;
         app.confirm_close = true;
-        let ctx = egui::Context::default();
+        let ctx = crate::theme::test_context();
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let ctx = ui.ctx().clone();
             egui::CentralPanel::default().show(ui, |ui| {
@@ -1530,7 +1544,7 @@ mod tests {
             pending_fingerprint: Some((plan, sha.to_string())),
             ..Default::default()
         };
-        let ctx = egui::Context::default();
+        let ctx = crate::theme::test_context();
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let ctx = ui.ctx().clone();
             app.page(ui, &ctx, Section::Tools);

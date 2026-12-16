@@ -427,7 +427,7 @@ mod tests {
 
     #[test]
     fn dragging_the_rail_only_walks_quarter_steps() {
-        let ctx = egui::Context::default();
+        let ctx = crate::theme::test_context();
         ctx.set_pixels_per_point(1.0);
         let mut crf = 30.0;
         let mut rect = None;
@@ -470,7 +470,7 @@ mod tests {
 
     #[test]
     fn arrows_move_a_clicked_slider_by_exactly_a_quarter() {
-        let ctx = egui::Context::default();
+        let ctx = crate::theme::test_context();
         ctx.set_pixels_per_point(1.0);
         let mut crf = 30.0;
         let mut rect = None;

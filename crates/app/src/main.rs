@@ -4,6 +4,7 @@
 
 mod app;
 mod headless;
+mod theme;
 
 use eframe::egui;
 use std::path::Path;
@@ -144,11 +145,10 @@ fn main() -> eframe::Result {
         "EssenCoder",
         options,
         Box::new(|cc| {
-            // The app is dark-only: the palette is built for a dark
-            // background, and egui would otherwise follow Windows' light mode
-            // and render dark-on-dark text (see scripts/ui-screenshot.ps1).
-            cc.egui_ctx.set_theme(egui::ThemePreference::Dark);
+            // The whole look lives in theme.rs (dark only by decision).
+            let look = theme::apply(&cc.egui_ctx);
             let mut app = app::EssenCoderApp::default();
+            app.push_log(look);
             if let Some(name) = page {
                 if !app.open_page(&name) {
                     eprintln!("warning: unknown --page '{name}', opening Tools");
