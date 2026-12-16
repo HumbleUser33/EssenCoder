@@ -58,7 +58,10 @@ impl EssenCoderApp {
                     if ui
                         // The one action of this page (the name is validated
                         // on click, an empty one is refused with a message).
-                        .add(theme::primary_button("Save", true))
+                        .add(theme::primary_button(
+                            format!("{} Save", theme::icon::FLOPPY_DISK),
+                            true,
+                        ))
                         .on_hover_text(
                             "Writes data/profiles/<name>.json (replaces an existing one)",
                         )

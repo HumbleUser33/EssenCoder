@@ -23,7 +23,10 @@ impl EssenCoderApp {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    if ui.button("Open video...").clicked() {
+                    if ui
+                        .button(format!("{} Open video...", theme::icon::FOLDER_OPEN))
+                        .clicked()
+                    {
                         want_open = true;
                     }
                     match &self.encode.source {

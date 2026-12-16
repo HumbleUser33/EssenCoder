@@ -193,6 +193,28 @@ impl Section {
             Section::Profiles => "Profiles",
         }
     }
+
+    /// The page's mark in the sidebar. A pipeline is scanned by shape faster
+    /// than by word, and the glyph comes from a subsetted icon font, so a
+    /// missing icon is impossible at runtime: an unlisted name is a compile
+    /// error (see theme's `subset!`).
+    const fn icon(self) -> &'static str {
+        match self {
+            Section::Tools => crate::theme::icon::WRENCH,
+            Section::Video => crate::theme::icon::FILM_STRIP,
+            Section::Audio => crate::theme::icon::SPEAKER_HIGH,
+            Section::Subs => crate::theme::icon::SUBTITLES,
+            Section::Crop => crate::theme::icon::CROP,
+            Section::Denoise => crate::theme::icon::ERASER,
+            Section::Resize => crate::theme::icon::ARROWS_OUT,
+            Section::Av1 => crate::theme::icon::GEAR,
+            Section::Grain => crate::theme::icon::GRAINS,
+            Section::AutoBoost => crate::theme::icon::SPEEDOMETER,
+            Section::Muxing => crate::theme::icon::STACK,
+            Section::Encode => crate::theme::icon::PLAY_CIRCLE,
+            Section::Profiles => crate::theme::icon::BOOKMARK_SIMPLE,
+        }
+    }
 }
 
 impl EssenCoderApp {
@@ -719,7 +741,9 @@ impl eframe::App for EssenCoderApp {
         let ctx = ui.ctx().clone();
         egui::Panel::left("nav")
             .resizable(false)
-            .exact_size(124.0)
+            // 138 instead of 124: the mark in front of each name needs the
+            // room, otherwise the longest label ("Auto-Boost") is elided.
+            .exact_size(138.0)
             // One step deeper than the page: the two areas separate without
             // a drawn line (see theme::sidebar_fill).
             .frame(
@@ -732,10 +756,11 @@ impl eframe::App for EssenCoderApp {
                     // The current page is the only one in semibold: egui's
                     // `.strong()` is colour-only (theme.rs), so this is the
                     // real weight difference the sidebar was missing.
+                    let text = format!("{}  {}", section.icon(), section.label());
                     let label = if self.section == section {
-                        theme::strong(section.label())
+                        theme::strong(text)
                     } else {
-                        egui::RichText::new(section.label())
+                        egui::RichText::new(text)
                     };
                     ui.selectable_value(&mut self.section, section, label)
                         .on_hover_text(section_hint(section));

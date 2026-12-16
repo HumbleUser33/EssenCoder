@@ -16,6 +16,10 @@ essencoder-core.workspace = true
 essencoder-runner.workspace = true
 essencoder-tools.workspace = true
 rfd = "0.18"
+# Phosphor glyphs for the sidebar and the action buttons. `subset` embeds only
+# the icons theme.rs names (the full font is ~1 Mo); the crate itself is the
+# fonts plus a macro, and its license is MIT OR Apache-2.0.
+egui-phosphor = { version = "0.15", default-features = false, features = ["subset"] }
 
 [build-dependencies]
 # Build-time only: compiles resources/EssenCoder.rc (the exe icon).

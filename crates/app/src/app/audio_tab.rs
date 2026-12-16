@@ -367,7 +367,10 @@ fn opus_section_ui(
         ui.add_enabled_ui(!st.running, |ui| {
             if ui
                 // The one action of this block.
-                .add(theme::primary_button("Encode to Opus now", !st.running))
+                .add(theme::primary_button(
+                    format!("{} Encode to Opus now", theme::icon::PLAY),
+                    !st.running,
+                ))
                 .on_hover_text(
                     "Runs the encode for the chosen tracks right away (FLAC -> gain \
                      -> Opus),\nbeside whatever else you do on the pages. Already cached \

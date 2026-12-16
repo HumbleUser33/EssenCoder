@@ -103,6 +103,24 @@ pub const TITLE_STYLE: &str = "title";
 /// The name of the semibold family in [`egui::FontDefinitions`].
 pub const FONT_FAMILY_STRONG: &str = "Segoe UI Semibold";
 
+// The Phosphor glyphs the app draws. The list IS the icon budget: each name
+// costs a few bytes in the binary (23 of them: 12 KB in a debug build), an
+// unlisted one simply does not exist - the macro refuses it at compile time.
+// Sidebar pages first, then the few actions that read better with a mark.
+egui_phosphor::subset! {
+    pub mod icons {
+        use regular::{
+            ARROWS_OUT, BOOKMARK_SIMPLE, CLOCK_COUNTER_CLOCKWISE, CROP, ERASER, EYE, FILM_STRIP,
+            FLOPPY_DISK, FOLDER_OPEN, GEAR, GRAINS, MAGIC_WAND, MINUS_CIRCLE, PLAY, PLAY_CIRCLE,
+            PLUS_CIRCLE, SCAN, SPEAKER_HIGH, SPEEDOMETER, STACK, SUBTITLES, TRASH, WRENCH,
+            X_CIRCLE,
+        };
+    }
+}
+
+/// Short path for the call sites: `theme::icon::WRENCH`.
+pub use icons::regular as icon;
+
 fn fonts_dir() -> PathBuf {
     let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
     PathBuf::from(root).join("Fonts")
@@ -146,6 +164,12 @@ fn apply_fonts(ctx: &egui::Context) -> String {
         }
         loaded.push("Segoe UI".to_string());
     }
+
+    // The icon font, second in the Proportional chain: the glyphs render
+    // inside ordinary labels, and because the semibold family is built from
+    // that chain below, they render in `theme::strong` text too (a family
+    // falls back only to its own list - read in epaint's family.rs).
+    icon::add_to_fonts(&mut definitions);
 
     // Semibold only makes sense when the regular face loaded: the two belong
     // together, and the fallbacks below are the regular family's own chain.

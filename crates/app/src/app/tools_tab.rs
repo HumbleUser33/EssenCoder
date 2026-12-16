@@ -27,7 +27,10 @@ impl EssenCoderApp {
             if ui
                 .add_enabled(
                     check_ready,
-                    theme::primary_button("Check for updates", check_ready),
+                    theme::primary_button(
+                        format!("{} Check for updates", theme::icon::CLOCK_COUNTER_CLOCKWISE),
+                        check_ready,
+                    ),
                 )
                 .on_hover_text(if self.scan_busy {
                     "waits for the tools/ scan: the plans are computed from its answers"
@@ -38,7 +41,10 @@ impl EssenCoderApp {
             {
                 self.check_updates(ctx);
             }
-            if ui.button("Open tools folder").clicked() {
+            if ui
+                .button(format!("{} Open tools folder", theme::icon::FOLDER_OPEN))
+                .clicked()
+            {
                 open_in_explorer(&essencoder_tools::paths::tools_dir());
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

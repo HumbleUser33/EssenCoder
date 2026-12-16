@@ -117,7 +117,11 @@ impl EssenCoderApp {
             ui.add_enabled_ui(can_add, |ui| {
                 if ui
                     .add(egui::Button::new(
-                        egui::RichText::new("Add current job").strong(),
+                        egui::RichText::new(format!(
+                            "{} Add current job",
+                            theme::icon::PLUS_CIRCLE
+                        ))
+                        .strong(),
                     ))
                     .on_hover_text(
                         "Snapshots the source (Video page), this output and every setting \
@@ -130,22 +134,34 @@ impl EssenCoderApp {
             });
             let has_queued = self.queue.jobs.iter().any(|j| j.state == JobState::Queued);
             ui.add_enabled_ui(has_queued && !something_running, |ui| {
-                if ui.button("Start queue").clicked() {
+                if ui
+                    .button(format!("{} Start queue", theme::icon::PLAY))
+                    .clicked()
+                {
                     want_start = true;
                 }
             });
             ui.add_enabled_ui(self.queue.running_id.is_some(), |ui| {
-                if ui.button("Cancel current job").clicked() {
+                if ui
+                    .button(format!("{} Cancel current job", theme::icon::X_CIRCLE))
+                    .clicked()
+                {
                     want_cancel = true;
                 }
             });
             ui.add_enabled_ui(!something_running, |ui| {
                 ui.add_enabled_ui(self.queue.selected.is_some(), |ui| {
-                    if ui.button("Remove selected").clicked() {
+                    if ui
+                        .button(format!("{} Remove selected", theme::icon::MINUS_CIRCLE))
+                        .clicked()
+                    {
                         want_remove = true;
                     }
                 });
-                if ui.button("Clear finished").clicked() {
+                if ui
+                    .button(format!("{} Clear finished", theme::icon::TRASH))
+                    .clicked()
+                {
                     want_clear = true;
                 }
             });

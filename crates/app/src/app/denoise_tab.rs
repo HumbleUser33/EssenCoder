@@ -68,7 +68,10 @@ impl EssenCoderApp {
                             .add_enabled(
                                 can_analyze,
                                 // The one action of this block.
-                                theme::primary_button("Analyze film", can_analyze),
+                                theme::primary_button(
+                                    format!("{} Analyze film", theme::icon::MAGIC_WAND),
+                                    can_analyze,
+                                ),
                             )
                             .on_hover_text(
                                 "samples the film's brightness, runs FFT3D variants on 5 frames\n\

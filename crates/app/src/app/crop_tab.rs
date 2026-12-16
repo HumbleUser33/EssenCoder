@@ -120,7 +120,7 @@ impl EssenCoderApp {
                     if ui
                         .add_enabled(
                             !self.encode.crop.busy && src_w > 0,
-                            egui::Button::new("Detect black bars"),
+                            egui::Button::new(format!("{} Detect black bars", theme::icon::SCAN)),
                         )
                         .on_hover_text(
                             "runs ffmpeg cropdetect at a few positions in the video\n\
@@ -133,7 +133,7 @@ impl EssenCoderApp {
                     if ui
                         .add_enabled(
                             !self.encode.crop.busy && src_w > 0,
-                            egui::Button::new("Preview"),
+                            egui::Button::new(format!("{} Preview", theme::icon::EYE)),
                         )
                         .on_hover_text(
                             "extracts one full frame from the middle of the video:\n\

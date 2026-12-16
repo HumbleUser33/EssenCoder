@@ -195,7 +195,11 @@ impl EssenCoderApp {
                 // since 0.4.3 and the button still said "Encode to WebM",
                 // which read as a promise the job would not keep.
                 let start = theme::primary_button(
-                    format!("Encode to {}", self.encode.settings.container.label()),
+                    format!(
+                        "{} Encode to {}",
+                        theme::icon::PLAY,
+                        self.encode.settings.container.label()
+                    ),
                     can_start,
                 );
                 if ui.add(start).clicked() {
@@ -220,7 +224,8 @@ impl EssenCoderApp {
             ui.add_enabled_ui(running, |ui| {
                 if ui
                     .add(egui::Button::new(
-                        egui::RichText::new("Cancel").color(theme::danger()),
+                        egui::RichText::new(format!("{} Cancel", theme::icon::X_CIRCLE))
+                            .color(theme::danger()),
                     ))
                     .clicked()
                 {
