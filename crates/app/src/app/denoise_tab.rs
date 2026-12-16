@@ -25,12 +25,12 @@ const BLOCK_SIZES: [i32; 4] = [16, 32, 64, 128];
 pub(super) fn vs_status(ui: &mut egui::Ui) {
     if vapoursynth_paths().is_some() {
         ui.colored_label(
-            egui::Color32::from_rgb(120, 200, 120),
+            theme::ok(),
             "VapourSynth portable found - filters run as a vspipe | encoder pipeline.",
         );
     } else {
         ui.colored_label(
-            egui::Color32::from_rgb(235, 120, 100),
+            theme::danger(),
             "VapourSynth not found - run scripts\\install-vapoursynth.ps1 once \
              (downloads Python + VapourSynth + LSMASH into tools/).",
         );
@@ -97,16 +97,16 @@ impl EssenCoderApp {
                     }
                     if let Some(err) = &st.error {
                         ui.colored_label(
-                            egui::Color32::from_rgb(235, 120, 100),
+                            theme::danger(),
                             format!("analysis failed: {err}"),
                         );
                     }
                     if let Some(rep) = &st.report {
                         let d = &rep.decision;
                         let color = if d.denoise {
-                            egui::Color32::from_rgb(255, 190, 90)
+                            theme::warning()
                         } else {
-                            egui::Color32::from_rgb(120, 200, 120)
+                            theme::ok()
                         };
                         ui.colored_label(color, &d.reason);
                         let cached = if rep.cached {
@@ -251,7 +251,7 @@ impl EssenCoderApp {
                                         ui.painter().rect_stroke(
                                             rect,
                                             1.0,
-                                            egui::Stroke::new(1.0, egui::Color32::from_gray(110)),
+                                            egui::Stroke::new(1.0, theme::picture_border()),
                                             egui::StrokeKind::Outside,
                                         );
                                     }

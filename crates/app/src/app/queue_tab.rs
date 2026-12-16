@@ -11,6 +11,7 @@ use essencoder_core::job::{self, Job, JobState};
 
 use super::encode_tab::{EncodeDoneReport, EncodeRun};
 use super::EssenCoderApp;
+use crate::theme;
 
 /// A planned "start the queue at HH:MM": the wall-clock time is resolved
 /// once into a monotonic deadline (immune to the clock being changed
@@ -199,17 +200,14 @@ impl EssenCoderApp {
                     format!("{sec} s")
                 };
                 let day = if s.tomorrow { " tomorrow" } else { "" };
-                ui.colored_label(
-                    egui::Color32::from_rgb(120, 170, 220),
-                    format!("starts in {left}{day}"),
-                );
+                ui.colored_label(theme::info(), format!("starts in {left}{day}"));
                 if ui.button("Cancel plan").clicked() {
                     want_unschedule = true;
                 }
             }
         });
         if let Some(err) = self.queue.persist_error.take() {
-            ui.colored_label(egui::Color32::from_rgb(230, 140, 90), err);
+            ui.colored_label(theme::danger(), err);
         }
         ui.separator();
 
@@ -330,23 +328,20 @@ impl EssenCoderApp {
                                 // reason in the tooltip (the row is short).
                                 let short: String = w.chars().take(90).collect();
                                 ui.colored_label(
-                                    egui::Color32::from_rgb(240, 180, 90),
+                                    theme::warning(),
                                     format!("{line} - warning: {short}"),
                                 )
                                 .on_hover_text(w.clone())
                             }
-                            None => ui.colored_label(egui::Color32::from_rgb(120, 200, 120), line),
+                            None => ui.colored_label(theme::ok(), line),
                         };
                     }
                     JobState::Failed(why) => {
                         let short: String = why.chars().take(140).collect();
-                        ui.colored_label(
-                            egui::Color32::from_rgb(235, 120, 100),
-                            format!("failed - {short}"),
-                        );
+                        ui.colored_label(theme::danger(), format!("failed - {short}"));
                     }
                     JobState::Cancelled => {
-                        ui.colored_label(egui::Color32::GRAY, "cancelled");
+                        ui.colored_label(theme::muted_text(), "cancelled");
                     }
                 }
             });

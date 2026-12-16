@@ -78,6 +78,22 @@ const LANE_COOL: egui::Color32 = egui::Color32::from_rgb(96, 140, 190);
 const LANE_COOL_SWEEP: egui::Color32 = egui::Color32::from_rgb(120, 150, 190);
 const LANE_WARM: egui::Color32 = egui::Color32::from_rgb(104, 158, 108);
 
+/// Lines drawn ON a picture: the crop preview's cut rectangle and loupe, the
+/// border of a sample image. These are NOT UI colours - they sit on whatever
+/// the movie frame holds (crushed blacks, snow, skin tones), so they are
+/// chosen to survive any content, and the UI accent is deliberately not used:
+/// a cut line is a ruler, not a highlight.
+const OVERLAY_CUT: egui::Color32 = egui::Color32::from_rgb(255, 210, 80);
+/// The same rectangle when its edges coincide with the frame's own: the crop
+/// cuts are off-screen, so the line must not look like a cut.
+const OVERLAY_CUT_DIM: egui::Color32 = egui::Color32::from_rgb(120, 120, 120);
+/// The loupe's crosshair and its bright frame, drawn over the magnified pixels.
+const OVERLAY_CROSSHAIR: egui::Color32 = egui::Color32::from_rgb(255, 90, 90);
+const OVERLAY_EDGE: egui::Color32 = egui::Color32::from_rgb(200, 200, 200);
+const OVERLAY_PIXEL: egui::Color32 = egui::Color32::from_rgb(0, 220, 255);
+/// The border between a picture and the dark UI around it.
+const PICTURE_BORDER: egui::Color32 = egui::Color32::from_rgb(110, 110, 110);
+
 // ------------------------------------------------------------------ fonts --
 
 /// The heavier text style, reached through `FontFamily::Name(FONT_FAMILY_STRONG)`.
@@ -399,6 +415,36 @@ pub fn lane_cool(live: bool) -> egui::Color32 {
 
 pub fn lane_warm() -> egui::Color32 {
     LANE_WARM
+}
+
+/// A cut line of the crop rectangle, drawn on the frame (see the palette).
+pub fn overlay_cut() -> egui::Color32 {
+    OVERLAY_CUT
+}
+
+/// The crop rectangle when its edges are the frame's own edges.
+pub fn overlay_cut_dim() -> egui::Color32 {
+    OVERLAY_CUT_DIM
+}
+
+/// The loupe's crosshair.
+pub fn overlay_crosshair() -> egui::Color32 {
+    OVERLAY_CROSSHAIR
+}
+
+/// The loupe's outer frame, drawn over magnified pixels.
+pub fn overlay_edge() -> egui::Color32 {
+    OVERLAY_EDGE
+}
+
+/// The box on the exact pixel under the cursor.
+pub fn overlay_pixel() -> egui::Color32 {
+    OVERLAY_PIXEL
+}
+
+/// The border between a picture and the dark UI (a preview, a sample).
+pub fn picture_border() -> egui::Color32 {
+    PICTURE_BORDER
 }
 
 /// The colour of secondary text (a hint, "not checked yet"). The same colour

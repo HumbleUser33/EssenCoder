@@ -8,6 +8,7 @@ use eframe::egui;
 use essencoder_core::encode::{GrainMode, Speed};
 
 use super::EssenCoderApp;
+use crate::theme;
 
 impl EssenCoderApp {
     pub(super) fn grain_tab(&mut self, ui: &mut egui::Ui) {
@@ -280,7 +281,7 @@ impl EssenCoderApp {
                             egui::RichText::new(
                                 "Denoise (FFT3D) is off: the external analysis is not needed and will NOT run - the encoder analyses the frames it encodes itself (--film-grain -1, the authors' -fg). The grain table earns its keep when a denoiser removes grain: turn Denoise on to use it.",
                             )
-                            .color(egui::Color32::from_rgb(255, 190, 90)),
+                            .color(theme::warning()),
                         )
                         .wrap_mode(egui::TextWrapMode::Wrap),
                     );
@@ -296,7 +297,7 @@ impl EssenCoderApp {
                             egui::RichText::new(
                                 "At speed 'Faster' the encoder warns film grain is compute-heavy and untested. Pick 'Fast' or slower on the AV1 page.",
                             )
-                            .color(egui::Color32::from_rgb(255, 190, 90)),
+                            .color(theme::warning()),
                         )
                         .wrap_mode(egui::TextWrapMode::Wrap),
                     );

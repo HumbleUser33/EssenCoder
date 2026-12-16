@@ -23,6 +23,7 @@ use super::progress_ui::{
 };
 use super::vs_probe::lsmas_index_file;
 use super::{spawn_worker, EssenCoderApp};
+use crate::theme;
 
 /// Length of a "Test 10 s" encode: fixed on purpose (the button says it).
 const TEST_DURATION_SEC: f64 = 10.0;
@@ -216,7 +217,7 @@ impl EssenCoderApp {
             ui.add_enabled_ui(running, |ui| {
                 if ui
                     .add(egui::Button::new(
-                        egui::RichText::new("Cancel").color(egui::Color32::from_rgb(235, 120, 100)),
+                        egui::RichText::new("Cancel").color(theme::danger()),
                     ))
                     .clicked()
                 {
@@ -242,7 +243,7 @@ impl EssenCoderApp {
             // Reminder right above the buttons (the full wording is on the
             // Video page): correct colors need a DV-capable player.
             ui.colored_label(
-                egui::Color32::from_rgb(235, 130, 90),
+                theme::warning(),
                 "Dolby Vision Profile 5 source: the result plays with correct colors on a \
                  Dolby Vision-capable player only (MKV output, mkvmerge on the Tools page) \
                  - see the Video page note.",
@@ -281,9 +282,9 @@ impl EssenCoderApp {
         if let Some((msg, is_error)) = &self.encode.done_msg {
             ui.colored_label(
                 if *is_error {
-                    egui::Color32::from_rgb(235, 120, 100)
+                    theme::danger()
                 } else {
-                    egui::Color32::from_rgb(120, 200, 120)
+                    theme::ok()
                 },
                 msg,
             );
@@ -450,8 +451,7 @@ impl EssenCoderApp {
                     ui.horizontal(|ui| {
                         if ui
                             .add(egui::Button::new(
-                                egui::RichText::new("Overwrite")
-                                    .color(egui::Color32::from_rgb(235, 120, 100)),
+                                egui::RichText::new("Overwrite").color(theme::danger()),
                             ))
                             .clicked()
                         {

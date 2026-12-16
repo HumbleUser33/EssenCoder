@@ -9,6 +9,7 @@ use essencoder_core::crop::CropSettings;
 
 use super::denoise_tab::vs_status;
 use super::{EssenCoderApp, WorkerEvent};
+use crate::theme;
 
 /// Everything the Crop page keeps between frames: the child-process flag,
 /// the preview frame/texture and its error, the inline message, and the
@@ -110,7 +111,7 @@ impl EssenCoderApp {
                                 }
                             }
                             Err(why) => {
-                                ui.colored_label(egui::Color32::from_rgb(235, 120, 100), why);
+                                ui.colored_label(theme::danger(), why);
                             }
                         }
                     }
@@ -155,9 +156,9 @@ impl EssenCoderApp {
                 });
                 if let Some((msg, is_err)) = &self.encode.crop.msg {
                     let color = if *is_err {
-                        egui::Color32::from_rgb(235, 120, 100)
+                        theme::danger()
                     } else {
-                        egui::Color32::GRAY
+                        theme::muted_text()
                     };
                     ui.colored_label(color, msg);
                 }
@@ -167,7 +168,7 @@ impl EssenCoderApp {
                             // Every DV profile's RPU goes through the guard
                             // now, Profile 5 included (item 31 passthrough).
                             ui.colored_label(
-                                egui::Color32::from_rgb(255, 190, 90),
+                                theme::info(),
                                 "Dolby Vision detected: the encode re-computes the L5 active-area \
                                  metadata for the cropped frame and verifies it first (see \
                                  docs/hdr-crop-accuracy.md) - if that ever fails, the DV layer is \
@@ -182,7 +183,7 @@ impl EssenCoderApp {
                     }
                 }
                 if let Some(err) = &self.encode.crop.preview_error {
-                    ui.colored_label(egui::Color32::from_rgb(235, 120, 100), err);
+                    ui.colored_label(theme::danger(), err);
                 }
                 if let Some(frame) = self.encode.crop.preview_frame.take() {
                     let image = egui::ColorImage::from_rgb(
@@ -275,9 +276,9 @@ impl EssenCoderApp {
                         let fills_view = (kept.min - rect.min).length() < 0.5
                             && (kept.max - rect.max).length() < 0.5;
                         let color = if fills_view {
-                            egui::Color32::from_rgb(120, 120, 120)
+                            theme::overlay_cut_dim()
                         } else {
-                            egui::Color32::from_rgb(255, 210, 80)
+                            theme::overlay_cut()
                         };
                         // Outside so the 1 px line covers the FIRST BLACK
                         // row that gets cut - an Inside line would sit on
@@ -292,7 +293,7 @@ impl EssenCoderApp {
                     painter.rect_stroke(
                         rect,
                         0.0,
-                        egui::Stroke::new(1.0, egui::Color32::from_gray(90)),
+                        egui::Stroke::new(1.0, theme::picture_border()),
                         egui::StrokeKind::Inside,
                     );
                     // The loupe: hold the mouse button on the frame.
@@ -394,8 +395,7 @@ impl EssenCoderApp {
                                     shade,
                                 );
                             }
-                            let cstroke =
-                                egui::Stroke::new(1.0, egui::Color32::from_rgb(255, 210, 80));
+                            let cstroke = egui::Stroke::new(1.0, theme::overlay_cut());
                             for (vert, x) in edges {
                                 let (from, to) = if vert {
                                     (lx, lx + span)
@@ -422,7 +422,7 @@ impl EssenCoderApp {
                         // Crosshair on the hovered pixel + a box on that pixel.
                         let cx = lr.min.x + (fx - lx) / LOUPE_SPAN_PX as f32 * lr.width();
                         let cy = lr.min.y + (fy - ly) / LOUPE_SPAN_PX as f32 * lr.height();
-                        let hair = egui::Stroke::new(1.0, egui::Color32::from_rgb(255, 90, 90));
+                        let hair = egui::Stroke::new(1.0, theme::overlay_crosshair());
                         painter.line_segment(
                             [egui::pos2(lr.min.x, cy), egui::pos2(lr.max.x, cy)],
                             hair,
@@ -439,13 +439,13 @@ impl EssenCoderApp {
                         painter.rect_stroke(
                             egui::Rect::from_min_size(egui::pos2(bx, by), egui::vec2(cell, cell)),
                             0.0,
-                            egui::Stroke::new(1.0, egui::Color32::from_rgb(0, 220, 255)),
+                            egui::Stroke::new(1.0, theme::overlay_pixel()),
                             egui::StrokeKind::Inside,
                         );
                         painter.rect_stroke(
                             lr,
                             0.0,
-                            egui::Stroke::new(1.5, egui::Color32::from_gray(200)),
+                            egui::Stroke::new(1.5, theme::overlay_edge()),
                             egui::StrokeKind::Inside,
                         );
                         // The readouts split to the loupe's four faces,

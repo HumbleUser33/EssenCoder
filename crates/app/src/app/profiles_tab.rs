@@ -80,7 +80,7 @@ impl EssenCoderApp {
                     Ok(entries) => entries,
                     Err(why) => {
                         ui.colored_label(
-                            egui::Color32::from_rgb(235, 120, 100),
+                            theme::danger(),
                             format!("could not read {}: {why}", dir.display()),
                         );
                         Vec::new()
@@ -105,7 +105,7 @@ impl EssenCoderApp {
                                         if ui
                                             .add(egui::Button::new(
                                                 egui::RichText::new("Confirm delete")
-                                                    .color(egui::Color32::from_rgb(235, 120, 100)),
+                                                    .color(theme::danger()),
                                             ))
                                             .clicked()
                                         {
@@ -145,8 +145,7 @@ impl EssenCoderApp {
                     if self.profiles.pending_reset {
                         if ui
                             .add(egui::Button::new(
-                                egui::RichText::new("Confirm reset")
-                                    .color(egui::Color32::from_rgb(235, 120, 100)),
+                                egui::RichText::new("Confirm reset").color(theme::danger()),
                             ))
                             .clicked()
                         {
@@ -166,9 +165,9 @@ impl EssenCoderApp {
 
                 if let Some((msg, is_err)) = &self.profiles.msg {
                     let color = if *is_err {
-                        egui::Color32::from_rgb(235, 120, 100)
+                        theme::danger()
                     } else {
-                        egui::Color32::from_rgb(120, 200, 120)
+                        theme::ok()
                     };
                     ui.colored_label(color, msg);
                 }

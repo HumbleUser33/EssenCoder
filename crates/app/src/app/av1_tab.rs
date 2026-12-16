@@ -10,6 +10,7 @@ use essencoder_core::encode::{
 };
 
 use super::EssenCoderApp;
+use crate::theme;
 
 /// Page-local feedback (the full-help viewer).
 #[derive(Default)]
@@ -251,14 +252,14 @@ impl EssenCoderApp {
                         .hint_text("--hierarchical-tier 2  --enable-overlays 0"),
                 );
                 if let Some(problem) = custom_args_problem(&parsed) {
-                    ui.colored_label(egui::Color32::from_rgb(235, 120, 100), problem);
+                    ui.colored_label(theme::danger(), problem);
                     ui.weak("Fix that line before encoding - the app refuses to start otherwise.");
                 }
                 if let Some((msg, is_err)) = &self.av1.msg {
                     let color = if *is_err {
-                        egui::Color32::from_rgb(235, 120, 100)
+                        theme::danger()
                     } else {
-                        egui::Color32::from_rgb(120, 200, 120)
+                        theme::ok()
                     };
                     ui.colored_label(color, msg);
                 }

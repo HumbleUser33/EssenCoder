@@ -5,6 +5,7 @@ use eframe::egui;
 use essencoder_core::encode::RateControl;
 
 use super::EssenCoderApp;
+use crate::theme;
 
 /// Label for the Auto-Boost scoring precision combo.
 fn sample_step_label(step: u32) -> String {
@@ -280,7 +281,7 @@ impl EssenCoderApp {
                                 if wanted > 0 && fit.is_some_and(|f| (wanted as usize) > f) {
                                     ui.label(" ");
                                     ui.colored_label(
-                                        egui::Color32::from_rgb(220, 80, 60),
+                                        theme::warning(),
                                         format!(
                                             "warning: {wanted} FFT3D workers (~{per_worker_mib} \
                                              MiB VRAM each) exceed the free VRAM - a memory \
