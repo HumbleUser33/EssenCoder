@@ -64,6 +64,20 @@ const OK: egui::Color32 = egui::Color32::from_rgb(106, 197, 132);
 const WARN: egui::Color32 = egui::Color32::from_rgb(242, 130, 62);
 const DANGER: egui::Color32 = egui::Color32::from_rgb(232, 92, 100);
 
+/// A neutral highlight: worth knowing, never a fault. The Video page marks
+/// HDR and Dolby Vision with it - facts about the source, not verdicts. It is
+/// deliberately the only cool colour in the set, so it cannot be read as any
+/// of the three warm state colours or as the accent (the palette test).
+const INFO: egui::Color32 = egui::Color32::from_rgb(126, 178, 224);
+
+/// The secondary progress lanes. The main bar paints the accent, so a lane
+/// must not: cool is the grain lane and the pre-stage bar, warm is the audio
+/// lane. The paler cool fill is what a bar with no real counter sweeps with,
+/// so an indeterminate sweep never looks like a progress that stalled.
+const LANE_COOL: egui::Color32 = egui::Color32::from_rgb(96, 140, 190);
+const LANE_COOL_SWEEP: egui::Color32 = egui::Color32::from_rgb(120, 150, 190);
+const LANE_WARM: egui::Color32 = egui::Color32::from_rgb(104, 158, 108);
+
 // ------------------------------------------------------------------ fonts --
 
 /// The heavier text style, reached through `FontFamily::Name(FONT_FAMILY_STRONG)`.
@@ -367,6 +381,26 @@ pub fn danger() -> egui::Color32 {
     DANGER
 }
 
+/// A fact worth knowing about the source (HDR, Dolby Vision): not good, not
+/// bad, just not ordinary. Cool, so it cannot be mistaken for a state.
+pub fn info() -> egui::Color32 {
+    INFO
+}
+
+/// The fill of a secondary progress lane. `live` says the bar has a real
+/// counter; without one it sweeps in the paler colour.
+pub fn lane_cool(live: bool) -> egui::Color32 {
+    if live {
+        LANE_COOL
+    } else {
+        LANE_COOL_SWEEP
+    }
+}
+
+pub fn lane_warm() -> egui::Color32 {
+    LANE_WARM
+}
+
 /// The colour of secondary text (a hint, "not checked yet"). The same colour
 /// `.weak()` resolves to, for the cases where a `colored_label` is built.
 pub fn muted_text() -> egui::Color32 {
@@ -537,6 +571,28 @@ mod tests {
         // And its closeness to the warning orange, kept visible as a fact: a
         // page that starts using `ACCENT` for a message breaks this test.
         assert!(dist(ACCENT, WARN) < 60, "{}", dist(ACCENT, WARN));
+        // The one cool colour, against the warm ones it must never be
+        // confused with. WARN is the important one: on the Video page a blue
+        // "Dolby Vision" label sits right above an orange caution.
+        for other in [WARN, DANGER, ACCENT] {
+            assert!(dist(INFO, other) > 100, "{}", dist(INFO, other));
+        }
+        // Against the success green the bar is lower, and that is a fact of
+        // the RGB scale rather than a hole: a light blue and a light green
+        // differ almost only in their blue channel (measured 96 of 441), and
+        // the two never caption lines of one screen - the green marks job and
+        // tool status (Tools, Encode), the blue facts about the source (Video).
+        assert!(dist(INFO, OK) > 85, "{}", dist(INFO, OK));
+        // Progress lanes: each apart, and none of them the main bar's accent.
+        assert!(dist(LANE_COOL, LANE_COOL_SWEEP) < 40);
+        assert!(
+            dist(LANE_COOL, LANE_WARM) > 70,
+            "{}",
+            dist(LANE_COOL, LANE_WARM)
+        );
+        for lane in [LANE_COOL, LANE_COOL_SWEEP, LANE_WARM] {
+            assert!(dist(lane, ACCENT_FILL) > 40, "{}", dist(lane, ACCENT_FILL));
+        }
         // Text on surfaces, including the two dimmer levels.
         for surface in [BG_DEEPEST, BG_PANEL, BG_RAISED] {
             assert!(dist(TEXT_STRONG, surface) > 150);

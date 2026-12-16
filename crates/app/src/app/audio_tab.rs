@@ -11,6 +11,7 @@ use essencoder_core::encode::{
 };
 
 use super::EssenCoderApp;
+use crate::theme;
 
 /// Frame durations the codec accepts (the values StaxRip exposes).
 const OPUS_FRAMES: [f64; 6] = [2.5, 5.0, 10.0, 20.0, 40.0, 60.0];
@@ -27,7 +28,7 @@ impl EssenCoderApp {
             .show(ui, |ui| {
                 if self.encode.settings.container == Container::WebM {
                     ui.colored_label(
-                        egui::Color32::from_rgb(230, 140, 90),
+                        theme::warning(),
                         "The container is WebM: it holds video only. MKV on the AV1 page \
                          to use this page - the choices are kept for when you switch back.",
                     );
@@ -97,7 +98,7 @@ impl EssenCoderApp {
                             }
                         }
                         // Fixed width keeps the delay columns aligned.
-                        ui.add_sized([260.0, 0.0], egui::Label::new(tr.describe()));
+                        theme::cell_label(ui, 260.0, tr.describe());
                         if a.opus.reencode && tr.codec.eq_ignore_ascii_case("opus") {
                             ui.weak("already Opus - copied").on_hover_text(
                                 "Re-encoding Opus over Opus would only lose quality \
@@ -384,13 +385,10 @@ fn opus_section_ui(
     if st.running {
         super::progress_ui::audio_progress_ui(ui, st.done, st.total, &st.label, Some(340.0));
     } else if let Some(err) = &st.error {
-        ui.colored_label(
-            egui::Color32::from_rgb(230, 100, 90),
-            format!("audio encode failed: {err}"),
-        );
+        ui.colored_label(theme::danger(), format!("audio encode failed: {err}"));
     } else if !st.ready.is_empty() {
         ui.colored_label(
-            egui::Color32::from_rgb(110, 190, 120),
+            theme::ok(),
             format!(
                 "Opus ready: {} track(s) - the mux will mount them",
                 st.ready.len()

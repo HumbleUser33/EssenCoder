@@ -6,6 +6,7 @@ use eframe::egui;
 use essencoder_core::profiles;
 
 use super::EssenCoderApp;
+use crate::theme;
 
 /// Page-local state (the name being typed, the confirmations awaiting a
 /// second click).
@@ -89,7 +90,7 @@ impl EssenCoderApp {
                     ui.weak("no profile yet - set up a look, then Save above.");
                 }
                 for (name, summary) in entries {
-                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                    theme::card(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.vertical(|ui| {
                                 ui.strong(&name);

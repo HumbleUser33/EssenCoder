@@ -6,6 +6,8 @@ use eframe::egui;
 use essencoder_core::filters::{FilterOrder, FilterSettings};
 use essencoder_core::progress::EncodeProgress;
 
+use crate::theme;
+
 /// Duration label: `1:23` under an hour, `1h 02m` above, `-` for
 /// unknown / negative (an ETA that cannot be computed).
 pub(crate) fn fmt_secs(total: f64) -> String {
@@ -37,7 +39,7 @@ pub(crate) fn grain_progress_ui(ui: &mut egui::Ui, p: EncodeProgress, width: Opt
     }
     let mut bar = egui::ProgressBar::new((done as f32 / total as f32).min(1.0))
         .text(progress_text(&p, total, done))
-        .fill(egui::Color32::from_rgb(96, 140, 190));
+        .fill(theme::lane_cool(true));
     if let Some(w) = width {
         bar = bar.desired_width(w);
     }
@@ -61,7 +63,7 @@ pub(crate) fn audio_progress_ui(
     };
     let mut bar = egui::ProgressBar::new(fraction)
         .text(format!("audio - {label}"))
-        .fill(egui::Color32::from_rgb(104, 158, 108));
+        .fill(theme::lane_warm());
     if let Some(w) = width {
         bar = bar.desired_width(w);
     }
@@ -123,11 +125,7 @@ pub(crate) fn pre_stage_ui(ui: &mut egui::Ui, p: &EncodeProgress, elapsed_s: u64
     };
     let bar = egui::ProgressBar::new(frac)
         .text(pre_stage_text(p, elapsed_s))
-        .fill(if live {
-            egui::Color32::from_rgb(96, 140, 190)
-        } else {
-            egui::Color32::from_rgb(120, 150, 190)
-        });
+        .fill(theme::lane_cool(live));
     ui.add(bar);
 }
 

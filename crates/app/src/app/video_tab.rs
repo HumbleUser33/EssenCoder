@@ -12,6 +12,7 @@ use super::page_paths::default_output;
 use super::progress_ui::fmt_secs;
 use super::vs_probe::probe_ffprobe;
 use super::{EssenCoderApp, WorkerEvent};
+use crate::theme;
 
 impl EssenCoderApp {
     pub(super) fn video_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -34,14 +35,14 @@ impl EssenCoderApp {
                             );
                             if let Some(info) = &self.encode.info {
                                 let hdr = info.hdr.label();
-                                let color = if hdr == "SDR" {
-                                    egui::Color32::GRAY
+                                if hdr == "SDR" {
+                                    // The ordinary case: no colour claim.
+                                    ui.weak(hdr);
                                 } else {
-                                    egui::Color32::from_rgb(255, 190, 90)
-                                };
-                                ui.colored_label(color, hdr);
+                                    ui.colored_label(theme::info(), hdr);
+                                }
                                 if let Some(dv) = info.dovi_label() {
-                                    ui.colored_label(egui::Color32::from_rgb(255, 190, 90), dv);
+                                    ui.colored_label(theme::info(), dv);
                                 }
                             }
                         }
@@ -51,7 +52,7 @@ impl EssenCoderApp {
                     }
                 });
                 if let Some(err) = &self.encode.probe_error {
-                    ui.colored_label(egui::Color32::from_rgb(230, 140, 90), err);
+                    ui.colored_label(theme::danger(), err);
                 }
                 let Some(info) = &self.encode.info else {
                     ui.weak(
@@ -84,7 +85,7 @@ impl EssenCoderApp {
                     // player converts the colors at render time. Others
                     // would show a color cast - worth the orange line.
                     ui.colored_label(
-                        egui::Color32::from_rgb(235, 130, 90),
+                        theme::warning(),
                         "Dolby Vision Profile 5: the DV layer is embedded untouched - the \
                          result shows correct colors only on a Dolby Vision-capable player \
                          (MPC Video Renderer, mpv, a DV TV); other players show a color \
@@ -195,7 +196,7 @@ impl EssenCoderApp {
 
 /// Container level facts: name, size, length, overall bitrate, muxer.
 fn file_card(ui: &mut egui::Ui, info: &VideoInfo) {
-    egui::Frame::group(ui.style()).show(ui, |ui| {
+    theme::card(ui, |ui| {
         ui.strong("File");
         egui::Grid::new("video_file")
             .num_columns(4)
@@ -250,7 +251,7 @@ fn file_card(ui: &mut egui::Ui, info: &VideoInfo) {
 
 /// The main video stream: what the encoder will actually receive.
 fn video_card(ui: &mut egui::Ui, info: &VideoInfo) {
-    egui::Frame::group(ui.style()).show(ui, |ui| {
+    theme::card(ui, |ui| {
         ui.strong("Video stream");
         egui::Grid::new("video_stream")
             .num_columns(4)
@@ -330,14 +331,11 @@ fn video_card(ui: &mut egui::Ui, info: &VideoInfo) {
 /// probe found it (that part lives in the decoded frames, not the container).
 fn hdr_card(ui: &mut egui::Ui, info: &VideoInfo) {
     let hdr = &info.hdr;
-    egui::Frame::group(ui.style()).show(ui, |ui| {
+    theme::card(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.colored_label(egui::Color32::from_rgb(255, 190, 90), hdr.label());
+            ui.colored_label(theme::info(), hdr.label());
             if hdr.hdr10_plus {
-                ui.colored_label(
-                    egui::Color32::from_rgb(255, 190, 90),
-                    "HDR10+ (dynamic metadata)",
-                );
+                ui.colored_label(theme::info(), "HDR10+ (dynamic metadata)");
             }
         });
         if let Some(p) = hdr.dovi_profile {
@@ -383,7 +381,7 @@ fn hdr_card(ui: &mut egui::Ui, info: &VideoInfo) {
 
 /// Audio or subtitle tracks, one row each.
 fn tracks_card(ui: &mut egui::Ui, title: &str, tracks: &[Track], fate: &str) {
-    egui::Frame::group(ui.style()).show(ui, |ui| {
+    theme::card(ui, |ui| {
         ui.horizontal(|ui| {
             ui.strong(title);
             ui.weak(format!("{}", tracks.len()));

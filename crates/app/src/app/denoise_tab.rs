@@ -5,6 +5,7 @@ use essencoder_core::autofit as af;
 
 use super::vs_probe::vapoursynth_paths;
 use super::EssenCoderApp;
+use crate::theme;
 
 /// `Temporal mode` labels for the bt combo.
 const BT_MODES: [(&str, i32); 7] = [
@@ -54,7 +55,7 @@ impl EssenCoderApp {
                 ui.separator();
 
                 // ---- Auto FFT3D fitting (the bench-validated probe) -----
-                egui::Frame::group(ui.style()).show(ui, |ui| {
+                theme::card(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.strong("Auto FFT3D (analyse the film)");
                         ui.weak("- picks the settings from a few test frames, no encode needed");
@@ -285,7 +286,7 @@ impl EssenCoderApp {
                 );
 
                 if f.denoise.enabled {
-                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                    theme::card(ui, |ui| {
                         egui::Grid::new("denoise_main")
                             .num_columns(2)
                             .spacing([16.0, 4.0])

@@ -8,6 +8,7 @@ use eframe::egui;
 use essencoder_core::encode::{delay_from_name, Container, SubFile, SubMode, SubTrack};
 
 use super::EssenCoderApp;
+use crate::theme;
 
 /// The extensions the file dialog offers: subtitle formats the bundled
 /// mkvmerge v104 reads (mkvtoolnix's supported-input-formats list).
@@ -31,7 +32,7 @@ impl EssenCoderApp {
             .show(ui, |ui| {
                 if self.encode.settings.container == Container::WebM {
                     ui.colored_label(
-                        egui::Color32::from_rgb(230, 140, 90),
+                        theme::warning(),
                         "The container is WebM: it holds video only. MKV on the AV1 page \
                          to use this page - the choices are kept for when you switch back.",
                     );
@@ -85,7 +86,7 @@ impl EssenCoderApp {
                                     }
                                 }
                                 // Fixed width keeps the delay columns aligned.
-                                ui.add_sized([260.0, 0.0], egui::Label::new(tr.describe()));
+                                theme::cell_label(ui, 260.0, tr.describe());
                                 if let Some(t) =
                                     a.tracks.iter_mut().find(|t| t.stream_index == tr.index)
                                 {
@@ -143,22 +144,18 @@ impl EssenCoderApp {
                     let missing = !f.path.is_file();
                     let mut delay = f.delay_ms;
                     ui.horizontal(|ui| {
-                        ui.add_sized([340.0, 0.0], egui::Label::new(name.clone()))
-                            .on_hover_text(
-                                self.encode.settings.subs.external[i]
-                                    .path
-                                    .display()
-                                    .to_string(),
-                            );
+                        theme::cell_label(ui, 340.0, name.clone()).on_hover_text(
+                            self.encode.settings.subs.external[i]
+                                .path
+                                .display()
+                                .to_string(),
+                        );
                         if missing {
-                            ui.colored_label(
-                                egui::Color32::from_rgb(230, 100, 90),
-                                "file not found",
-                            )
-                            .on_hover_text(
-                                "This file will be skipped by the mux (the log says so) - \
-                                 it exists again, or remove the row.",
-                            );
+                            ui.colored_label(theme::warning(), "file not found")
+                                .on_hover_text(
+                                    "This file will be skipped by the mux (the log says so) - \
+                                     it exists again, or remove the row.",
+                                );
                         }
                         if ui.button("Remove").clicked() {
                             remove_at = Some(i);
