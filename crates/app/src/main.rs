@@ -26,6 +26,10 @@ fn main() -> eframe::Result {
         println!("Usage:");
         println!("  EssenCoder.exe");
         println!("      open the window");
+        println!("  EssenCoder.exe --page <name>");
+        println!("      open the window on one sidebar page (tools, video, audio,");
+        println!("      subs, crop, denoise, resize, av1, grain, auto-boost,");
+        println!("      muxing, encode, profiles) - see scripts/ui-screenshot.ps1");
         println!("  EssenCoder.exe --headless <jobs.json> [--cancel-after <secs>]");
         println!("      run one queued job with no window (tests, batches)");
         println!("      exit code: 0 ok, 1 failure, 2 usage error, 3 cancelled");
@@ -114,6 +118,15 @@ fn main() -> eframe::Result {
         std::process::exit(headless::run_audio_gain(Path::new(path), only));
     }
 
+    // `--page <name>`: which sidebar page to open on (see Section::from_name).
+    // scripts/ui-screenshot.ps1 shoots every page with it; an unknown name
+    // only warns, the window still opens on Tools.
+    let page = args
+        .iter()
+        .position(|arg| arg == "--page")
+        .and_then(|p| args.get(p + 1))
+        .cloned();
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1100.0, 760.0])
@@ -131,7 +144,16 @@ fn main() -> eframe::Result {
         "EssenCoder",
         options,
         Box::new(|cc| {
+            // The app is dark-only: the palette is built for a dark
+            // background, and egui would otherwise follow Windows' light mode
+            // and render dark-on-dark text (see scripts/ui-screenshot.ps1).
+            cc.egui_ctx.set_theme(egui::ThemePreference::Dark);
             let mut app = app::EssenCoderApp::default();
+            if let Some(name) = page {
+                if !app.open_page(&name) {
+                    eprintln!("warning: unknown --page '{name}', opening Tools");
+                }
+            }
             // Kick off the background tools/ scan the moment the app
             // exists: the window shows right away, versions fill in as
             // the parallel probes answer.

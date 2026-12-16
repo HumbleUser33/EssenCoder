@@ -108,22 +108,24 @@ pub enum WorkerEvent {
     AudioDone(Result<Vec<audio_pass::OpusTrack>, String>),
 }
 
-/// Left-sidebar pages, in pipeline order: tools first, then the source,
-/// the processing chain (crop / denoise / resize), the codec settings
-/// (AV1, grain, Auto-Boost) and finally the encode with its queue.
-#[derive(PartialEq, Clone, Copy)]
+/// Left-sidebar pages, in pipeline order: tools first, then the source and
+/// what the mux does with its tracks, the processing chain (crop / denoise /
+/// resize), the codec settings (AV1, grain, Auto-Boost), then Muxing - the
+/// last look at the tracks before the file is written - and the Encode page
+/// with its queue.
+#[derive(Debug, PartialEq, Clone, Copy)]
 enum Section {
     Tools,
     Video,
     Audio,
     Subs,
-    Muxing,
     Crop,
     Denoise,
     Resize,
     Av1,
     Grain,
     AutoBoost,
+    Muxing,
     Encode,
     Profiles,
 }
@@ -134,32 +136,74 @@ impl Section {
         Section::Video,
         Section::Audio,
         Section::Subs,
-        Section::Muxing,
         Section::Crop,
         Section::Denoise,
         Section::Resize,
         Section::Av1,
         Section::Grain,
         Section::AutoBoost,
+        Section::Muxing,
         Section::Encode,
         Section::Profiles,
     ];
+
+    /// Resolve a `--page <name>` argument: case-insensitive, dashes, spaces
+    /// and underscores ignored, so `Auto-Boost`, `autoboost` and `auto_boost`
+    /// all reach the Auto-Boost page. The screenshot helper uses it to shoot
+    /// every page without clicking; `None` means "unknown, keep the default".
+    fn from_name(name: &str) -> Option<Section> {
+        let key: String = name
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect::<String>()
+            .to_lowercase();
+        Some(match key.as_str() {
+            "tools" => Self::Tools,
+            "video" => Self::Video,
+            "audio" => Self::Audio,
+            "subs" | "subtitles" => Self::Subs,
+            "crop" => Self::Crop,
+            "denoise" => Self::Denoise,
+            "resize" => Self::Resize,
+            "av1" => Self::Av1,
+            "grain" => Self::Grain,
+            "autoboost" => Self::AutoBoost,
+            "muxing" | "mux" => Self::Muxing,
+            "encode" => Self::Encode,
+            "profiles" => Self::Profiles,
+            _ => return None,
+        })
+    }
 
     fn label(self) -> &'static str {
         match self {
             Section::Tools => "Tools",
             Section::Video => "Video",
+            Section::Audio => "Audio",
+            Section::Subs => "Subtitles",
             Section::Crop => "Crop",
             Section::Denoise => "Denoise",
             Section::Resize => "Resize",
-            Section::Audio => "Audio",
-            Section::Subs => "Subtitles",
-            Section::Muxing => "Muxing",
             Section::Av1 => "AV1",
             Section::Grain => "Grain",
             Section::AutoBoost => "Auto-Boost",
+            Section::Muxing => "Muxing",
             Section::Encode => "Encode",
             Section::Profiles => "Profiles",
+        }
+    }
+}
+
+impl EssenCoderApp {
+    /// Select the starting page (`--page <name>`). False for an unknown name,
+    /// so the caller can say so instead of silently opening Tools.
+    pub fn open_page(&mut self, name: &str) -> bool {
+        match Section::from_name(name) {
+            Some(section) => {
+                self.section = section;
+                true
+            }
+            None => false,
         }
     }
 }
@@ -646,15 +690,15 @@ impl EssenCoderApp {
         match section {
             Section::Tools => self.tools_tab(ui, ctx),
             Section::Video => self.video_tab(ui, ctx),
+            Section::Audio => self.audio_tab(ui),
+            Section::Subs => self.subs_tab(ui),
             Section::Crop => self.crop_tab(ui),
             Section::Denoise => self.denoise_tab(ui),
             Section::Resize => self.resize_tab(ui),
-            Section::Audio => self.audio_tab(ui),
-            Section::Subs => self.subs_tab(ui),
-            Section::Muxing => self.muxing_tab(ui),
             Section::Av1 => self.av1_tab(ui),
             Section::Grain => self.grain_tab(ui),
             Section::AutoBoost => self.boost_tab(ui),
+            Section::Muxing => self.muxing_tab(ui),
             Section::Encode => self.encode_page(ui, ctx),
             Section::Profiles => self.profiles_tab(ui),
         }
@@ -752,15 +796,15 @@ fn section_hint(section: Section) -> &'static str {
     match section {
         Section::Tools => "bundled tools: versions and updates",
         Section::Video => "open a source file, inspect its characteristics",
+        Section::Audio => "which audio tracks the MKV keeps, delay, optional Opus re-encode",
+        Section::Subs => "which subtitles the MKV keeps, external files, delay",
         Section::Crop => "remove black bars (detect + big preview)",
         Section::Denoise => "FFT3dNeoCL GPU denoise parameters",
         Section::Resize => "target size and kernel, filter order",
-        Section::Audio => "which audio tracks the MKV keeps, delay, optional Opus re-encode",
-        Section::Subs => "which subtitles the MKV keeps, external files, delay",
-        Section::Muxing => "track order and flags in the MKV: name, language, default, forced",
         Section::Av1 => "codec: speed, tune, container, rate control",
         Section::Grain => "encoder grain: film grain, photon noise, grain tables",
         Section::AutoBoost => "per-scene quality equalising (CRF zones)",
+        Section::Muxing => "track order and flags in the MKV: name, language, default, forced",
         Section::Encode => "queue, progress, command line and encoder log",
         Section::Profiles => "save and reload whole sets of settings",
     }
@@ -769,6 +813,60 @@ fn section_hint(section: Section) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The sidebar IS the pipeline, so its order is worth pinning: Muxing
+    /// sits right before Encode (the last look at the tracks before the file
+    /// is written), and each page appears exactly once.
+    #[test]
+    fn sidebar_order_is_the_pipeline() {
+        let labels: Vec<&str> = Section::ALL.iter().map(|s| s.label()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "Tools",
+                "Video",
+                "Audio",
+                "Subtitles",
+                "Crop",
+                "Denoise",
+                "Resize",
+                "AV1",
+                "Grain",
+                "Auto-Boost",
+                "Muxing",
+                "Encode",
+                "Profiles",
+            ]
+        );
+    }
+
+    /// `--page <name>` is the screenshot helper's lever: the documented
+    /// spellings resolve, an unknown one is refused so main can warn instead
+    /// of silently opening the wrong page.
+    #[test]
+    fn page_argument_is_case_and_dash_insensitive() {
+        for (name, want) in [
+            ("tools", Section::Tools),
+            ("Subs", Section::Subs),
+            ("subtitles", Section::Subs),
+            ("AV1", Section::Av1),
+            ("Auto-Boost", Section::AutoBoost),
+            ("auto_boost", Section::AutoBoost),
+            ("autoboost", Section::AutoBoost),
+            ("mux", Section::Muxing),
+            ("profiles", Section::Profiles),
+        ] {
+            assert_eq!(Section::from_name(name), Some(want), "--page {name}");
+        }
+        assert_eq!(Section::from_name("nope"), None);
+        assert_eq!(Section::from_name(""), None);
+
+        let mut app = EssenCoderApp::default();
+        assert!(app.open_page("muxing"));
+        assert_eq!(app.section, Section::Muxing);
+        assert!(!app.open_page("nope"));
+        assert_eq!(app.section, Section::Muxing, "a bad name keeps the page");
+    }
 
     /// The Encode page must end at the bottom of the window, never past it:
     /// a past-the-edge layout clipped the "App log" header under the window
