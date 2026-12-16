@@ -112,6 +112,13 @@ impl EssenCoderApp {
             .add_filter("Video", &["mkv", "mp4", "webm", "m2ts", "ts", "avi", "mov"])
             .pick_file();
         let Some(path) = picked else { return };
+        self.open_source(ctx, path);
+    }
+
+    /// Open a source the way the Video page does - the `--open <file>` start
+    /// argument goes through here too, so a screenshot or a test sees a real
+    /// loaded page and not an invented one.
+    pub(crate) fn open_source(&mut self, ctx: &egui::Context, path: std::path::PathBuf) {
         // Black-bar geometry belongs to the file: a crop tuned for the
         // previous movie must not silently follow the new one (it would
         // cut real picture). The preview and the pan go with it. Values

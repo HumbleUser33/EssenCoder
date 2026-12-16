@@ -6,7 +6,9 @@
     Launches the built app, finds its real window, lifts it above every other
     window, checks that it really is visible, and saves one PNG per page. The
     app takes `--page <name>` (see Section::from_name) so any sidebar page can
-    be shot without clicking. DPI-aware on purpose: the PNG is captured in
+    be shot without clicking, and `-Open <file>` passes the app's `--open`,
+    which loads a source exactly as the Video page's Open button does (probe
+    included) - the only way to see a page with real tracks in it. DPI-aware on purpose: the PNG is captured in
     real screen pixels, so it is sharp on a scaled display.
 
     What measuring on this machine taught the script to do:
@@ -31,6 +33,8 @@
     scripts\ui-screenshot.ps1
     scripts\ui-screenshot.ps1 -Page 'video','muxing','encode'
     scripts\ui-screenshot.ps1 -Exe target\release\EssenCoder.exe -Tag after
+    # a page full of real data (the app's own --open, probe included):
+    scripts\ui-screenshot.ps1 -Page 'muxing','audio' -Open 'Test-samples\Sample-ORIG.mkv'
 #>
 param(
     # Sidebar page names: tools, video, audio, subs, crop, denoise, resize,
@@ -39,6 +43,9 @@ param(
     [string]$Exe = 'target\debug\EssenCoder.exe',
     [string]$OutDir = "$env:TEMP\opencode\ui-shots",
     [string]$Tag = 'before',
+    # A source to load at startup (the app's --open): pages then show real
+    # tracks instead of "open a file first".
+    [string]$Open = '',
     [int]$WinW = 1280,
     [int]$WinH = 860,
     # Extra wait after the window appears (tool versions, probes, animations).
@@ -232,10 +239,17 @@ function Grab-Window([IntPtr]$hwnd, [string]$out) {
 }
 
 $exePath = (Resolve-Path $Exe).Path
+if ($Open) {
+    if (-not (Test-Path -LiteralPath $Open)) { throw "--open source not found: $Open" }
+    # Absolute: the launched app must find it whatever its own working folder.
+    $Open = (Resolve-Path -LiteralPath $Open).Path
+}
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
 foreach ($name in $Page) {
-    $proc = Start-Process -FilePath $exePath -ArgumentList @('--page', $name) `
+    $appArgs = @('--page', $name)
+    if ($Open) { $appArgs += @('--open', $Open) }
+    $proc = Start-Process -FilePath $exePath -ArgumentList $appArgs `
         -PassThru -WindowStyle Hidden
     try {
         $deadline = (Get-Date).AddSeconds(30)

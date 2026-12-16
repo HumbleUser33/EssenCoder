@@ -4,11 +4,12 @@ use eframe::egui;
 use essencoder_tools::update::UpdatePlan;
 
 use super::EssenCoderApp;
+use crate::theme;
 
 impl EssenCoderApp {
     pub(super) fn tools_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         if let Some(err) = &self.manifest_error {
-            ui.colored_label(egui::Color32::YELLOW, format!("manifest error: {err}"));
+            ui.colored_label(theme::warning(), format!("manifest error: {err}"));
         }
 
         // ---- toolbar -----------------------------------------------------
@@ -21,8 +22,13 @@ impl EssenCoderApp {
                 self.rescan(ctx);
             }
             let check_ready = self.busy.is_none() && !self.scan_busy;
+            // The page's one primary action: everything else here follows
+            // from its answer (see theme::primary_button).
             if ui
-                .add_enabled(check_ready, egui::Button::new("Check for updates"))
+                .add_enabled(
+                    check_ready,
+                    theme::primary_button("Check for updates", check_ready),
+                )
                 .on_hover_text(if self.scan_busy {
                     "waits for the tools/ scan: the plans are computed from its answers"
                 } else {
@@ -103,353 +109,380 @@ impl EssenCoderApp {
              installed until you confirm its hash - the app runs what it installs.",
         );
 
-        // ---- an artifact nothing could vouch for -------------------------
-        // The download is kept on disk (see `install_release`), so this is a
-        // decision about the bytes that already arrived, not a new download.
-        let mut confirm_unknown: Option<bool> = None;
-        if let Some((plan, sha256)) = self.pending_fingerprint.clone() {
-            egui::Frame::new()
-                .fill(egui::Color32::from_rgb(60, 40, 20))
-                .stroke(egui::Stroke::new(
-                    1.0,
-                    egui::Color32::from_rgb(240, 180, 100),
-                ))
-                .show(ui, |ui| {
-                    ui.label(
-                        egui::RichText::new(format!(
+        // Everything under the toolbar scrolls. Measured at 1280x820: with
+        // six caches and their descriptions, the page's own content ran past
+        // the window's bottom edge and the Log was unreachable - a panel with
+        // no ScrollArea is simply clipped.
+        egui::ScrollArea::vertical()
+            .id_salt("tools_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                // ---- an artifact nothing could vouch for -------------------------
+                // The download is kept on disk (see `install_release`), so this is a
+                // decision about the bytes that already arrived, not a new download.
+                let mut confirm_unknown: Option<bool> = None;
+                if let Some((plan, sha256)) = self.pending_fingerprint.clone() {
+                    // A card whose border carries the state: the surface ramp stays
+                    // the ramp (a warm-brown fill would have fought the blue palette).
+                    theme::card_with(ui, theme::warning(), |ui| {
+                        ui.label(theme::strong(format!(
                             "No known fingerprint for {} ({})",
                             plan.display_name, plan.latest_tag
-                        ))
-                        .strong(),
-                    );
-                    ui.label(
-                        "EssenCoder has no fingerprint for this file compiled in, and the \
+                        )));
+                        ui.label(
+                            "EssenCoder has no fingerprint for this file compiled in, and the \
                          project published no checksum for it either. Check the hash below \
                          against the project's own release page before installing: the app \
                          runs what it installs.",
-                    );
-                    ui.monospace(format!("sha256 {sha256}"));
-                    if ui.button("Copy hash").clicked() {
-                        ui.ctx().copy_text(sha256.clone());
+                        );
+                        ui.monospace(format!("sha256 {sha256}"));
+                        if ui.button("Copy hash").clicked() {
+                            ui.ctx().copy_text(sha256.clone());
+                        }
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(format!("downloaded from {}", plan.url))
+                                    .weak()
+                                    .small(),
+                            )
+                            .wrap(),
+                        );
+                        ui.horizontal(|ui| {
+                            if ui
+                        .add(egui::Button::new(
+                            egui::RichText::new("Install anyway").color(theme::warning()),
+                        ))
+                        .on_hover_text(
+                            "you compared this hash with the project's own release page and \
+                                 it matches - install these exact bytes",
+                        )
+                        .clicked()
+                    {
+                        confirm_unknown = Some(true);
                     }
+                            if ui.button("Cancel and delete").clicked() {
+                                confirm_unknown = Some(false);
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+                }
+                match confirm_unknown {
+                    Some(true) => self.confirm_fingerprint(ctx),
+                    Some(false) => self.decline_fingerprint(),
+                    None => {}
+                }
+
+                // ---- tool table --------------------------------------------------
+                // Clone what we display so the row buttons can mutate app state.
+                let statuses = self.statuses.clone();
+                let plans: Vec<UpdatePlan> = self.plans.clone();
+                let busy = self.busy.clone();
+                let progress_bytes = self.progress_bytes;
+
+                let mut install_request: Option<UpdatePlan> = None;
+                let mut adopt_request: Option<(String, String)> = None;
+                let checked = self.checked;
+
+                egui::Grid::new("tools_table")
+                    .num_columns(4)
+                    .spacing([16.0, 8.0])
+                    .striped(true)
+                    .show(ui, |ui| {
+                        ui.label(theme::strong("Tool"));
+                        ui.label(theme::strong("Installed"));
+                        ui.label(theme::strong("Latest"));
+                        ui.label(theme::strong("Action"));
+                        ui.end_row();
+
+                        for status in &statuses {
+                            let plan = plans.iter().find(|p| p.tool_id == status.id);
+                            let is_busy = busy.as_deref() == Some(status.id.as_str());
+
+                            ui.label(theme::strong(status.display_name.as_str()));
+
+                            // Installed: probe version, else the updater's recorded
+                            // tag; flag anything the updater cannot vouch for.
+                            if status.scanning {
+                                ui.colored_label(theme::muted_text(), "scanning...")
+                                    .on_hover_text("the background scan has not answered yet");
+                            } else if !status.installed {
+                                // A missing required tool stops the encode (danger); a
+                                // missing optional one only costs a feature (muted).
+                                let color = if status.optional {
+                                    theme::muted_text()
+                                } else {
+                                    theme::danger()
+                                };
+                                ui.colored_label(
+                                    color,
+                                    format!("missing ({})", status.missing.join(", ")),
+                                );
+                            } else if status.installed_modified {
+                                ui.colored_label(theme::warning(), "changed by hand")
+                                    .on_hover_text(format!(
+                                        "files no longer match the recorded {} install",
+                                        status.installed_tag.as_deref().unwrap_or("?")
+                                    ));
+                            } else if let Some(version) = &status.version {
+                                let row = ui.label(version);
+                                if let Some(tag) = &status.installed_tag {
+                                    row.on_hover_text(format!("release {tag}"));
+                                }
+                            } else if let Some(tag) = &status.installed_tag {
+                                ui.label(essencoder_core::version::short_version(tag))
+                                    .on_hover_text(format!("release {tag}"));
+                            } else {
+                                ui.colored_label(theme::muted_text(), "unknown (manual install)");
+                            }
+
+                            // Latest: the pending plan, else the honest check state
+                            // (never the old ambiguous "up to date?").
+                            match plan {
+                                Some(p) => {
+                                    let what = if p.action == "update" {
+                                        "update available"
+                                    } else {
+                                        "not installed yet"
+                                    };
+                                    // Plain text, not the amber accent: measured,
+                                    // the accent sits only 49/441 away from the
+                                    // warning orange (see theme's palette test),
+                                    // and this table shows both kinds of message
+                                    // side by side. The Update button beside it
+                                    // carries the action.
+                                    ui.label(format!(
+                                        "{} ({} MB)",
+                                        essencoder_core::version::short_version(&p.latest_tag),
+                                        p.size / 1_000_000
+                                    ))
+                                    .on_hover_text(format!("release {} - {}", p.latest_tag, what));
+                                }
+                                None if is_busy => {
+                                    ui.label("");
+                                }
+                                None if checked => {
+                                    ui.colored_label(theme::ok(), "up to date");
+                                }
+                                None => {
+                                    ui.colored_label(theme::muted_text(), "not checked yet")
+                                        .on_hover_text("click 'Check for updates'");
+                                }
+                            };
+
+                            if is_busy {
+                                let total = plan.map(|p| p.size).unwrap_or(0);
+                                let frac = if total > 0 {
+                                    (progress_bytes as f32 / total as f32).min(1.0)
+                                } else {
+                                    0.0
+                                };
+                                ui.add(
+                                    egui::ProgressBar::new(frac)
+                                        .text(format!("{:.1} MB", progress_bytes as f64 / 1e6)),
+                                );
+                            } else if let Some(p) = plan {
+                                ui.horizontal(|ui| {
+                                    let label = if p.action == "update" {
+                                        format!("Update {}", p.tool_id)
+                                    } else {
+                                        format!("Install {}", p.tool_id)
+                                    };
+                                    if ui
+                                        .add_enabled(busy.is_none(), egui::Button::new(label))
+                                        .clicked()
+                                    {
+                                        install_request = Some(p.clone());
+                                    }
+                                    // Files the user swapped by hand (typical for a
+                                    // plugin DLL): adopt the release, no download.
+                                    let adoptable = status.installed
+                                        && (status.installed_tag.is_none()
+                                            || status.installed_modified);
+                                    if adoptable
+                                        && ui
+                                            .add_enabled(
+                                                busy.is_none(),
+                                                egui::Button::new("Mark up to date"),
+                                            )
+                                            .on_hover_text(
+                                                "you already replaced the files: record this \
+                                         release as installed, no download",
+                                            )
+                                            .clicked()
+                                    {
+                                        adopt_request =
+                                            Some((p.tool_id.clone(), p.latest_tag.clone()));
+                                    }
+                                });
+                            } else {
+                                ui.label("");
+                            }
+                            ui.end_row();
+                        }
+                    });
+
+                if let Some(plan) = install_request {
+                    self.start_install(ctx, plan);
+                }
+                if let Some((id, tag)) = adopt_request {
+                    self.mark_up_to_date(ctx, &id, &tag);
+                }
+
+                // ---- details + log ------------------------------------------------
+                let details: Vec<(String, String)> = self
+                    .statuses
+                    .iter()
+                    .filter(|s| !s.detail.is_empty())
+                    .map(|s| (s.id.clone(), s.detail.clone()))
+                    .collect();
+                if !details.is_empty() {
+                    ui.collapsing("Version details", |ui| {
+                        for (id, detail) in details {
+                            ui.label(format!("{id}: {detail}"));
+                        }
+                    });
+                }
+
+                // ---- caches --------------------------------------------------------
+                // Every analysis cache lives in its own folder under `data/` and is
+                // kept forever by design: the work they save (a DV extraction, tens
+                // of minutes of film-grain analysis) is worth more than the disk it
+                // costs. Removing one is a manual click, never automatic - past
+                // 1 GiB (`essencoder_core::caches`) the section only says so.
+                let data_dir = essencoder_tools::paths::data_dir();
+                let stats = essencoder_core::caches::scan(&data_dir);
+                let total = essencoder_core::caches::total_bytes(&stats);
+                // One card: the caches are the page's housekeeping, not its main
+                // table, so they sit in their own block.
+                theme::card(ui, |ui| {
+                    theme::section_header(ui, "Caches");
                     ui.add(
                         egui::Label::new(
-                            egui::RichText::new(format!("downloaded from {}", plan.url))
-                                .weak()
-                                .small(),
+                            egui::RichText::new(format!(
+                        "{} file(s), {} in total - they keep work the app already did, so a \
+                         re-encode skips it; nothing is ever deleted automatically",
+                        essencoder_core::caches::total_files(&stats),
+                        essencoder_core::caches::human_size(total)
+                    ))
+                            .weak(),
                         )
                         .wrap(),
                     );
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add(egui::Button::new(
-                                egui::RichText::new("Install anyway")
-                                    .color(egui::Color32::from_rgb(240, 180, 100)),
-                            ))
-                            .on_hover_text(
-                                "you compared this hash with the project's own release page and \
-                                 it matches - install these exact bytes",
-                            )
-                            .clicked()
-                        {
-                            confirm_unknown = Some(true);
-                        }
-                        if ui.button("Cancel and delete").clicked() {
-                            confirm_unknown = Some(false);
-                        }
-                    });
-                });
-            ui.add_space(6.0);
-        }
-        match confirm_unknown {
-            Some(true) => self.confirm_fingerprint(ctx),
-            Some(false) => self.decline_fingerprint(),
-            None => {}
-        }
-
-        // ---- tool table --------------------------------------------------
-        // Clone what we display so the row buttons can mutate app state.
-        let statuses = self.statuses.clone();
-        let plans: Vec<UpdatePlan> = self.plans.clone();
-        let busy = self.busy.clone();
-        let progress_bytes = self.progress_bytes;
-
-        let mut install_request: Option<UpdatePlan> = None;
-        let mut adopt_request: Option<(String, String)> = None;
-        let checked = self.checked;
-
-        egui::Grid::new("tools_table")
-            .num_columns(4)
-            .spacing([16.0, 8.0])
-            .striped(true)
-            .show(ui, |ui| {
-                ui.strong("Tool");
-                ui.strong("Installed");
-                ui.strong("Latest");
-                ui.strong("Action");
-                ui.end_row();
-
-                for status in &statuses {
-                    let plan = plans.iter().find(|p| p.tool_id == status.id);
-                    let is_busy = busy.as_deref() == Some(status.id.as_str());
-
-                    ui.strong(&status.display_name);
-
-                    // Installed: probe version, else the updater's recorded
-                    // tag; flag anything the updater cannot vouch for.
-                    if status.scanning {
-                        ui.colored_label(egui::Color32::GRAY, "scanning...")
-                            .on_hover_text("the background scan has not answered yet");
-                    } else if !status.installed {
-                        let color = if status.optional {
-                            egui::Color32::GRAY
-                        } else {
-                            egui::Color32::from_rgb(230, 140, 90)
-                        };
-                        ui.colored_label(color, format!("missing ({})", status.missing.join(", ")));
-                    } else if status.installed_modified {
-                        ui.colored_label(egui::Color32::from_rgb(240, 180, 100), "changed by hand")
-                            .on_hover_text(format!(
-                                "files no longer match the recorded {} install",
-                                status.installed_tag.as_deref().unwrap_or("?")
-                            ));
-                    } else if let Some(version) = &status.version {
-                        let row = ui.label(version);
-                        if let Some(tag) = &status.installed_tag {
-                            row.on_hover_text(format!("release {tag}"));
-                        }
-                    } else if let Some(tag) = &status.installed_tag {
-                        ui.label(essencoder_core::version::short_version(tag))
-                            .on_hover_text(format!("release {tag}"));
-                    } else {
-                        ui.colored_label(egui::Color32::GRAY, "unknown (manual install)");
-                    }
-
-                    // Latest: the pending plan, else the honest check state
-                    // (never the old ambiguous "up to date?").
-                    match plan {
-                        Some(p) => {
-                            let what = if p.action == "update" {
-                                "update available"
-                            } else {
-                                "not installed yet"
-                            };
-                            ui.colored_label(
-                                egui::Color32::from_rgb(240, 200, 120),
-                                format!(
-                                    "{} ({} MB)",
-                                    essencoder_core::version::short_version(&p.latest_tag),
-                                    p.size / 1_000_000
-                                ),
-                            )
-                            .on_hover_text(format!("release {} - {}", p.latest_tag, what));
-                        }
-                        None if is_busy => {
-                            ui.label("");
-                        }
-                        None if checked => {
-                            ui.colored_label(egui::Color32::from_rgb(120, 200, 120), "up to date");
-                        }
-                        None => {
-                            ui.colored_label(egui::Color32::GRAY, "not checked yet")
-                                .on_hover_text("click 'Check for updates'");
-                        }
-                    };
-
-                    if is_busy {
-                        let total = plan.map(|p| p.size).unwrap_or(0);
-                        let frac = if total > 0 {
-                            (progress_bytes as f32 / total as f32).min(1.0)
-                        } else {
-                            0.0
-                        };
-                        ui.add(
-                            egui::ProgressBar::new(frac)
-                                .text(format!("{:.1} MB", progress_bytes as f64 / 1e6)),
+                    if essencoder_core::caches::over_limit(total) {
+                        ui.colored_label(
+                            theme::warning(),
+                            format!(
+                        "the caches now hold {} (the friendly limit is 1 GB) - clearing one \
+                         below only means that work is redone once",
+                        essencoder_core::caches::human_size(total)
+                    ),
                         );
-                    } else if let Some(p) = plan {
+                    }
+                    // One block per known cache (the list comes from `CacheKind::ALL`,
+                    // so a new cache appears here without touching this file again).
+                    // Never a `with_layout` here: it claims the whole remaining area
+                    // and pushed the next caches below the window's bottom edge. A
+                    // plain title row (short text + its button, never overflowing)
+                    // with the long description alone on the next line, wrapping.
+                    for (i, stat) in stats.iter().enumerate() {
+                        let dir = stat.kind.dir(&data_dir);
+                        if i > 0 {
+                            ui.add_space(8.0);
+                        }
                         ui.horizontal(|ui| {
-                            let label = if p.action == "update" {
-                                format!("Update {}", p.tool_id)
-                            } else {
-                                format!("Install {}", p.tool_id)
-                            };
-                            if ui
-                                .add_enabled(busy.is_none(), egui::Button::new(label))
-                                .clicked()
-                            {
-                                install_request = Some(p.clone());
-                            }
-                            // Files the user swapped by hand (typical for a
-                            // plugin DLL): adopt the release, no download.
-                            let adoptable = status.installed
-                                && (status.installed_tag.is_none() || status.installed_modified);
-                            if adoptable
-                                && ui
-                                    .add_enabled(
-                                        busy.is_none(),
-                                        egui::Button::new("Mark up to date"),
-                                    )
-                                    .on_hover_text(
-                                        "you already replaced the files: record this \
-                                         release as installed, no download",
-                                    )
+                            ui.label(theme::strong(stat.kind.label()));
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} file(s), {}",
+                                    stat.files,
+                                    essencoder_core::caches::human_size(stat.bytes)
+                                ))
+                                .weak(),
+                            );
+                            if stat.files > 0 {
+                                if ui
+                                    .small_button("Clear")
+                                    .on_hover_text(format!(
+                                        "{}: {}",
+                                        stat.kind.label(),
+                                        stat.kind.clear_hover()
+                                    ))
                                     .clicked()
-                            {
-                                adopt_request = Some((p.tool_id.clone(), p.latest_tag.clone()));
+                                {
+                                    // Each cache module owns its removal - and the wording
+                                    // of what one of its entries actually is.
+                                    let cleared = match stat.kind {
+                                        essencoder_core::caches::CacheKind::Metadata => {
+                                            essencoder_core::hdrcache::clear(&dir)
+                                                .map(|n| format!("{n} extraction(s) removed"))
+                                        }
+                                        essencoder_core::caches::CacheKind::Grain => {
+                                            essencoder_core::graincache::clear(&dir)
+                                                .map(|n| format!("{n} table(s) removed"))
+                                        }
+                                        essencoder_core::caches::CacheKind::Boost => {
+                                            essencoder_core::boostcache::clear(&dir)
+                                                .map(|n| format!("{n} analysis(es) removed"))
+                                        }
+                                        // Auto FFT3D fittings (the Denoise page probe).
+                                        essencoder_core::caches::CacheKind::AutoFit => {
+                                            essencoder_core::autofitcache::clear(&dir)
+                                                .map(|n| format!("{n} probe(s) removed"))
+                                        }
+                                        // Re-encoded Opus tracks (the Audio page encode).
+                                        essencoder_core::caches::CacheKind::Opus => {
+                                            essencoder_core::opuscache::clear(&dir)
+                                                .map(|n| format!("{n} track(s) removed"))
+                                        }
+                                        essencoder_core::caches::CacheKind::Index => {
+                                            essencoder_core::filters::clear_index_cache(&dir)
+                                                .map(|n| format!("{n} index(es) removed"))
+                                        }
+                                    };
+                                    match cleared {
+                                        Ok(detail) => self.push_log(format!(
+                                            "{} cleared ({})",
+                                            stat.kind.label(),
+                                            detail
+                                        )),
+                                        Err(err) => self.push_log(format!(
+                                            "ERROR clearing the {}: {err}",
+                                            stat.kind.label()
+                                        )),
+                                    }
+                                }
+                            } else {
+                                ui.label(egui::RichText::new("empty").weak().italics());
                             }
                         });
-                    } else {
-                        ui.label("");
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(stat.kind.description()).weak())
+                                .wrap(),
+                        );
                     }
-                    ui.end_row();
-                }
-            });
+                });
 
-        if let Some(plan) = install_request {
-            self.start_install(ctx, plan);
-        }
-        if let Some((id, tag)) = adopt_request {
-            self.mark_up_to_date(ctx, &id, &tag);
-        }
-
-        // ---- details + log ------------------------------------------------
-        let details: Vec<(String, String)> = self
-            .statuses
-            .iter()
-            .filter(|s| !s.detail.is_empty())
-            .map(|s| (s.id.clone(), s.detail.clone()))
-            .collect();
-        if !details.is_empty() {
-            ui.collapsing("Version details", |ui| {
-                for (id, detail) in details {
-                    ui.label(format!("{id}: {detail}"));
-                }
-            });
-        }
-
-        // ---- caches --------------------------------------------------------
-        // Every analysis cache lives in its own folder under `data/` and is
-        // kept forever by design: the work they save (a DV extraction, tens
-        // of minutes of film-grain analysis) is worth more than the disk it
-        // costs. Removing one is a manual click, never automatic - past
-        // 1 GiB (`essencoder_core::caches`) the section only says so.
-        let data_dir = essencoder_tools::paths::data_dir();
-        let stats = essencoder_core::caches::scan(&data_dir);
-        let total = essencoder_core::caches::total_bytes(&stats);
-        ui.label(
-            egui::RichText::new(format!(
-                "Caches: {} file(s), {} - they keep work the app already did, so a \
-                 re-encode skips it; nothing is ever deleted automatically",
-                essencoder_core::caches::total_files(&stats),
-                essencoder_core::caches::human_size(total)
-            ))
-            .strong(),
-        );
-        if essencoder_core::caches::over_limit(total) {
-            ui.colored_label(
-                egui::Color32::from_rgb(255, 190, 90),
-                format!(
-                    "the caches now hold {} (the friendly limit is 1 GB) - clearing one \
-                     below only means that work is redone once",
-                    essencoder_core::caches::human_size(total)
-                ),
-            );
-        }
-        // One block per known cache (the list comes from `CacheKind::ALL`,
-        // so a new cache appears here without touching this file again).
-        // Never a `with_layout` here: it claims the whole remaining area
-        // and pushed the next caches below the window's bottom edge. A
-        // plain title row (short text + its button, never overflowing)
-        // with the long description alone on the next line, wrapping.
-        for (i, stat) in stats.iter().enumerate() {
-            let dir = stat.kind.dir(&data_dir);
-            if i > 0 {
-                ui.add_space(8.0);
-            }
-            ui.horizontal(|ui| {
-                ui.strong(stat.kind.label());
-                ui.label(
-                    egui::RichText::new(format!(
-                        "{} file(s), {}",
-                        stat.files,
-                        essencoder_core::caches::human_size(stat.bytes)
-                    ))
-                    .weak(),
-                );
-                if stat.files > 0 {
-                    if ui
-                        .small_button("Clear")
-                        .on_hover_text(format!(
-                            "{}: {}",
-                            stat.kind.label(),
-                            stat.kind.clear_hover()
-                        ))
-                        .clicked()
-                    {
-                        // Each cache module owns its removal - and the wording
-                        // of what one of its entries actually is.
-                        let cleared = match stat.kind {
-                            essencoder_core::caches::CacheKind::Metadata => {
-                                essencoder_core::hdrcache::clear(&dir)
-                                    .map(|n| format!("{n} extraction(s) removed"))
+                // The log is content the user reads, not controls they press: it gets
+                // the deepest surface, the same level as a text field.
+                theme::text_surface(ui, |ui| {
+                    theme::section_header(ui, "Log");
+                    egui::ScrollArea::vertical()
+                        .id_salt("log_area")
+                        .stick_to_bottom(true)
+                        .max_height(160.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for line in &self.log {
+                                let error = line.contains("ERROR");
+                                ui.monospace(egui::RichText::new(line).color(if error {
+                                    theme::danger()
+                                } else {
+                                    theme::log_text()
+                                }));
                             }
-                            essencoder_core::caches::CacheKind::Grain => {
-                                essencoder_core::graincache::clear(&dir)
-                                    .map(|n| format!("{n} table(s) removed"))
-                            }
-                            essencoder_core::caches::CacheKind::Boost => {
-                                essencoder_core::boostcache::clear(&dir)
-                                    .map(|n| format!("{n} analysis(es) removed"))
-                            }
-                            // Auto FFT3D fittings (the Denoise page probe).
-                            essencoder_core::caches::CacheKind::AutoFit => {
-                                essencoder_core::autofitcache::clear(&dir)
-                                    .map(|n| format!("{n} probe(s) removed"))
-                            }
-                            // Re-encoded Opus tracks (the Audio page encode).
-                            essencoder_core::caches::CacheKind::Opus => {
-                                essencoder_core::opuscache::clear(&dir)
-                                    .map(|n| format!("{n} track(s) removed"))
-                            }
-                            essencoder_core::caches::CacheKind::Index => {
-                                essencoder_core::filters::clear_index_cache(&dir)
-                                    .map(|n| format!("{n} index(es) removed"))
-                            }
-                        };
-                        match cleared {
-                            Ok(detail) => {
-                                self.push_log(format!("{} cleared ({})", stat.kind.label(), detail))
-                            }
-                            Err(err) => self.push_log(format!(
-                                "ERROR clearing the {}: {err}",
-                                stat.kind.label()
-                            )),
-                        }
-                    }
-                } else {
-                    ui.label(egui::RichText::new("empty").weak().italics());
-                }
-            });
-            ui.add(egui::Label::new(egui::RichText::new(stat.kind.description()).weak()).wrap());
-        }
-
-        ui.separator();
-        ui.strong("Log");
-        egui::ScrollArea::vertical()
-            .id_salt("log_area")
-            .stick_to_bottom(true)
-            .max_height(160.0)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                for line in &self.log {
-                    let error = line.contains("ERROR");
-                    ui.monospace(egui::RichText::new(line).color(if error {
-                        egui::Color32::from_rgb(235, 120, 100)
-                    } else {
-                        egui::Color32::LIGHT_GRAY
-                    }));
-                }
+                        });
+                });
             });
     }
 }

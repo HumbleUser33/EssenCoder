@@ -39,13 +39,26 @@ const BORDER_STRONG: egui::Color32 = egui::Color32::from_rgb(72, 85, 104);
 const TEXT: egui::Color32 = egui::Color32::from_rgb(211, 219, 229);
 /// What `.strong()` means in 0.38 (see the module doc): the brightest value.
 pub const TEXT_STRONG: egui::Color32 = egui::Color32::from_rgb(242, 245, 249);
+/// Secondary text: a hint, a value that is there but not the point of the
+/// row. Also what `.weak()` resolves to (set in `visuals`), so the two forms
+/// agree - egui's own 0.6 alpha was a washed-out grey on a blue surface.
+const TEXT_MUTED: egui::Color32 = egui::Color32::from_rgb(146, 159, 175);
+/// A wall of monospace lines (the log, a command line): brighter than
+/// [`TEXT_MUTED`] because it must be readable, dimmer than [`TEXT`] because
+/// it must not compete with the page around it.
+const TEXT_LOG: egui::Color32 = egui::Color32::from_rgb(176, 188, 201);
 
 /// The amber of the EssenCoder icon.
 const ACCENT: egui::Color32 = egui::Color32::from_rgb(232, 174, 80);
 /// Amber darkened enough to keep light text readable on top of it: this is
 /// what sliders, progress bars, selected rows and pressed widgets paint.
 const ACCENT_FILL: egui::Color32 = egui::Color32::from_rgb(176, 122, 40);
+/// Text sitting on the bright accent (a primary button): the darkest ink of
+/// the palette, which is the only one with enough contrast on amber.
+const ON_ACCENT: egui::Color32 = BG_DEEPEST;
 
+/// Success ("up to date", a job that finished clean).
+const OK: egui::Color32 = egui::Color32::from_rgb(106, 197, 132);
 /// Warning and failure. `WARN` is deliberately redder than `ACCENT`, so an
 /// alert cannot be mistaken for the accent colour.
 const WARN: egui::Color32 = egui::Color32::from_rgb(242, 130, 62);
@@ -55,6 +68,8 @@ const DANGER: egui::Color32 = egui::Color32::from_rgb(232, 92, 100);
 
 /// The heavier text style, reached through `FontFamily::Name(FONT_FAMILY_STRONG)`.
 pub const STRONG_STYLE: &str = "strong";
+/// The title of a block: one step above body, same semibold file.
+pub const TITLE_STYLE: &str = "title";
 /// The name of the semibold family in [`egui::FontDefinitions`].
 pub const FONT_FAMILY_STRONG: &str = "Segoe UI Semibold";
 
@@ -105,19 +120,32 @@ fn apply_fonts(ctx: &egui::Context) -> String {
     // Semibold only makes sense when the regular face loaded: the two belong
     // together, and the fallbacks below are the regular family's own chain.
     if loaded.contains(&"Segoe UI".to_string()) {
-        if let Some(semibold) = read_font(&dir, "segoeuiz.ttf") {
-            definitions.font_data.insert(
-                "segoe-ui-semibold".into(),
-                std::sync::Arc::new(egui::FontData::from_owned(semibold)),
-            );
-            let mut family = vec!["segoe-ui-semibold".to_string()];
-            if let Some(proportional) = definitions.families.get(&egui::FontFamily::Proportional) {
-                family.extend(proportional.iter().skip(1).cloned());
+        // `seguisb.ttf` is "Segoe UI Semibold" (verified in
+        // HKLM\...\CurrentVersion\Fonts, and NOT `segoeuiz.ttf`, which is
+        // Bold ITALIC - the screenshot caught that one). A heavier face is
+        // tried in order; none found leaves `.strong()` colour-only, as egui
+        // would.
+        for (file, label) in [
+            ("seguisb.ttf", "Segoe UI Semibold"),
+            ("segoeuib.ttf", "Segoe UI Bold"),
+        ] {
+            if let Some(semibold) = read_font(&dir, file) {
+                definitions.font_data.insert(
+                    "segoe-ui-semibold".into(),
+                    std::sync::Arc::new(egui::FontData::from_owned(semibold)),
+                );
+                let mut family = vec!["segoe-ui-semibold".to_string()];
+                if let Some(proportional) =
+                    definitions.families.get(&egui::FontFamily::Proportional)
+                {
+                    family.extend(proportional.iter().skip(1).cloned());
+                }
+                definitions
+                    .families
+                    .insert(egui::FontFamily::Name(FONT_FAMILY_STRONG.into()), family);
+                loaded.push(label.to_string());
+                break;
             }
-            definitions
-                .families
-                .insert(egui::FontFamily::Name(FONT_FAMILY_STRONG.into()), family);
-            loaded.push("Segoe UI Semibold".to_string());
         }
     }
 
@@ -176,6 +204,8 @@ fn visuals() -> egui::Visuals {
     v.hyperlink_color = ACCENT;
     v.warn_fg_color = WARN;
     v.error_fg_color = DANGER;
+    // `.weak()` and `muted_text()` must be the same grey-blue (see TEXT_MUTED).
+    v.weak_text_color = Some(TEXT_MUTED);
     v.window_stroke = egui::Stroke::new(1.0, BORDER);
     v.window_corner_radius = egui::CornerRadius::same(8);
     // Mutated in place: egui 0.38 does not re-export `Selection` for a
@@ -245,6 +275,11 @@ fn text_styles() -> std::collections::BTreeMap<egui::TextStyle, egui::FontId> {
         egui::TextStyle::Name(STRONG_STYLE.into()),
         egui::FontId::new(body, egui::FontFamily::Name(FONT_FAMILY_STRONG.into())),
     );
+    // The step between body and a dialog title: the title of a card.
+    styles.insert(
+        egui::TextStyle::Name(TITLE_STYLE.into()),
+        egui::FontId::new(14.5, egui::FontFamily::Name(FONT_FAMILY_STRONG.into())),
+    );
     styles
 }
 
@@ -292,14 +327,224 @@ pub fn heading(text: impl Into<egui::RichText>) -> egui::RichText {
     text.into().text_style(egui::TextStyle::Heading)
 }
 
-/// Colours a page may need for a state. `warning()` and the failure colour
-/// also drive egui's own `warn_fg_color` / `error_fg_color`.
-pub fn danger() -> egui::Color32 {
-    DANGER
-}
-
 /// The sidebar's background: one step deeper than the page, so the two read
 /// as separate areas without a line between them.
 pub fn sidebar_fill() -> egui::Color32 {
     BG_DEEPEST
+}
+
+// ------------------------------------------------------------- components --
+
+/// The colours a page uses for a *state*. They are the only colours a page
+/// is allowed to pick for itself: everything else (a surface, a border, text)
+/// comes from egui's own visuals, so a page cannot drift out of the palette.
+///
+/// The meaning is fixed, because four similar warm colours read as noise:
+///
+/// - [`ok`] - the state is good, nothing to do ("up to date").
+/// - [`warning`] - a caution the user should read but that does not stop the
+///   job ("changed by hand", a cache past its friendly limit).
+/// - [`danger`] - broken or refused: the job cannot run ("missing mkvmerge",
+///   an `ERROR` log line).
+///
+/// `warning` and `danger` also drive egui's `warn_fg_color` /
+/// `error_fg_color`, so egui's own widgets agree with them.
+///
+/// The amber accent is deliberately **not** on this list: measured, it sits
+/// 49 of 441 away from the warning orange, so a message in accent colour and
+/// a caution in warning colour are hard to tell apart. The accent stays what
+/// the app paints for itself - a selection, a slider's filled part,
+/// [`primary_button`] - and no line of status text uses it.
+pub fn ok() -> egui::Color32 {
+    OK
+}
+
+pub fn warning() -> egui::Color32 {
+    WARN
+}
+
+pub fn danger() -> egui::Color32 {
+    DANGER
+}
+
+/// The colour of secondary text (a hint, "not checked yet"). The same colour
+/// `.weak()` resolves to, for the cases where a `colored_label` is built.
+pub fn muted_text() -> egui::Color32 {
+    TEXT_MUTED
+}
+
+/// The colour of a monospace wall of text (the log).
+pub fn log_text() -> egui::Color32 {
+    TEXT_LOG
+}
+
+/// The title of a block, as its first line. One step above body with the
+/// semibold file, so a page gains structure without a box around everything.
+/// (A dialog's title is bigger: [`heading`].)
+pub fn section_header(ui: &mut egui::Ui, title: impl Into<egui::RichText>) {
+    ui.label(
+        title
+            .into()
+            .text_style(egui::TextStyle::Name(TITLE_STYLE.into())),
+    );
+}
+
+/// A raised block that groups related controls, with a chosen border colour:
+/// the normal case is [`card`], a state colour marks a block that needs
+/// attention (`card(ui, theme::warning(), ..)`).
+pub fn card_with<R>(
+    ui: &mut egui::Ui,
+    border: egui::Color32,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
+    egui::Frame::new()
+        .fill(BG_RAISED)
+        .stroke(egui::Stroke::new(1.0, border))
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(egui::Margin::same(10))
+        .show(ui, add)
+}
+
+/// The plain card: same surface as an inactive button, the palette's own line.
+pub fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> egui::InnerResponse<R> {
+    card_with(ui, BORDER, add)
+}
+
+/// The deepest surface inside a page, like a text field: for content the
+/// user reads (a log, a command line) rather than controls they press.
+pub fn text_surface<R>(
+    ui: &mut egui::Ui,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
+    egui::Frame::new()
+        .fill(BG_DEEPEST)
+        .stroke(egui::Stroke::new(1.0, BORDER))
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(egui::Margin::same(10))
+        .show(ui, add)
+}
+
+/// A text cell of a fixed width inside a row: pinned to the cell's left,
+/// one row, elided with `…`, and the width is kept even when the text is
+/// short - so the widgets that follow it stay in their column. The hover area
+/// is the whole cell. (The text is not selectable: it is painted from a
+/// `LayoutJob` rather than through `egui::Label`.)
+///
+/// egui's own paths could not do it: `Ui::add_sized` lays its child out with
+/// `Layout::centered_and_justified` (`ui.rs`, 0.38, whose own TODO says so)
+/// and centres the text; `Ui::put` and a scoped child ended up against
+/// another edge. All three were measured on the Muxing page, where a list of
+/// track names started at a different x on every row.
+pub fn cell_label(
+    ui: &mut egui::Ui,
+    width: f32,
+    text: impl Into<egui::RichText>,
+) -> egui::Response {
+    // The cell's rect is reserved by the parent, so whatever happens to the
+    // text, the widgets after it keep their column. The text itself is laid
+    // out and painted here: every container path tried first (`add_sized`,
+    // `put`, a scoped child UI) aligned the glyphs to something else - the
+    // centre, or the right edge - which is exactly what a list of names must
+    // not do.
+    let (rect, cell) = ui.allocate_exact_size(
+        egui::vec2(width, ui.spacing().interact_size.y),
+        egui::Sense::hover(),
+    );
+    let mut job = egui::text::LayoutJob::default();
+    text.into().append_to(
+        &mut job,
+        ui.style(),
+        egui::FontSelection::Default,
+        egui::Align::Center,
+    );
+    // One row, elided with the overflow character when it does not fit.
+    job.wrap = egui::text::TextWrapping {
+        max_width: width,
+        max_rows: 1,
+        break_anywhere: true,
+        ..Default::default()
+    };
+    job.halign = egui::Align::LEFT;
+    let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+    let top = egui::pos2(rect.left(), rect.center().y - galley.size().y / 2.0);
+    ui.painter().galley(top, galley, ui.visuals().text_color());
+    cell
+}
+
+/// The one filled action of a view: amber, dark semibold label.///
+/// `enabled` is part of the API on purpose. egui does not dim a button whose
+/// `fill` was set explicitly - the override is applied after the state style
+/// (`button.rs`, read in 0.38) - so a disabled primary button would look
+/// live. The disabled case therefore falls back to the plain look every
+/// other disabled button of the app has.
+pub fn primary_button(label: impl Into<egui::RichText>, enabled: bool) -> egui::Button<'static> {
+    let label = strong(label);
+    if enabled {
+        egui::Button::new(label.color(ON_ACCENT))
+            .fill(ACCENT)
+            .stroke(egui::Stroke::new(1.0, ACCENT))
+            .corner_radius(egui::CornerRadius::same(6))
+    } else {
+        egui::Button::new(label.color(TEXT_MUTED))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_or_unparsable_font_is_refused_not_passed_on() {
+        let dir = std::env::temp_dir().join(format!("essencoder-fonts-{}", std::process::id()));
+        // Nothing on disk: `None`, never a panic (egui panics on a bad font).
+        assert!(read_font(&dir, "not-there.ttf").is_none());
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::write(dir.join("junk.ttf"), b"not a font at all").expect("write");
+        assert!(read_font(&dir, "junk.ttf").is_none());
+        // A real TrueType header is accepted (the machine's own Segoe UI).
+        let fonts = fonts_dir();
+        if fonts.join("segoeui.ttf").is_file() {
+            assert!(read_font(&fonts, "segoeui.ttf").is_some());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The palette's promise, measured: the state colours are far enough apart
+    /// where they appear together, and text stays readable on its surfaces.
+    ///
+    /// One measurement shaped the roles: the amber accent is only 49 (of 441)
+    /// away from the warning orange. So the accent is **not** a state colour -
+    /// it marks what the app itself highlights (a selection, a slider's filled
+    /// part, the primary button) and never a message. Where an amber line
+    /// announced an available update beside an orange "changed by hand", the
+    /// Tools page now uses the plain text colour.
+    #[test]
+    fn state_colours_are_apart_and_text_stays_readable() {
+        let dist = |a: egui::Color32, b: egui::Color32| {
+            ((a.r() as i32 - b.r() as i32).pow(2)
+                + (a.g() as i32 - b.g() as i32).pow(2)
+                + (a.b() as i32 - b.b() as i32).pow(2))
+            .isqrt()
+        };
+        // The three state colours.
+        assert!(dist(OK, WARN) > 100, "{}", dist(OK, WARN));
+        assert!(dist(WARN, DANGER) > 50, "{}", dist(WARN, DANGER));
+        assert!(dist(OK, DANGER) > 120, "{}", dist(OK, DANGER));
+        // The accent against the colours that share a screen with it (a red
+        // row beside an amber selection, a green ok beside a filled slider).
+        assert!(dist(ACCENT, DANGER) > 70, "{}", dist(ACCENT, DANGER));
+        assert!(dist(ACCENT, OK) > 100, "{}", dist(ACCENT, OK));
+        // And its closeness to the warning orange, kept visible as a fact: a
+        // page that starts using `ACCENT` for a message breaks this test.
+        assert!(dist(ACCENT, WARN) < 60, "{}", dist(ACCENT, WARN));
+        // Text on surfaces, including the two dimmer levels.
+        for surface in [BG_DEEPEST, BG_PANEL, BG_RAISED] {
+            assert!(dist(TEXT_STRONG, surface) > 150);
+            assert!(dist(TEXT, surface) > 100);
+            assert!(dist(TEXT_LOG, surface) > 70);
+            assert!(dist(TEXT_MUTED, surface) > 150);
+        }
+        // The primary button: dark ink on amber.
+        assert!(dist(ON_ACCENT, ACCENT) > 200);
+    }
 }

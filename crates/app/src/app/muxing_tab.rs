@@ -10,6 +10,7 @@ use eframe::egui;
 use essencoder_core::encode::{MuxKind, MuxOut, MuxTarget};
 
 use super::EssenCoderApp;
+use crate::theme;
 
 /// Page-local widgets state (kept out of the settings file).
 #[derive(Default)]
@@ -54,7 +55,7 @@ impl EssenCoderApp {
                     // WebM is written by the encoder itself and carries
                     // video only - no mkvmerge, no chapters, no tracks.
                     ui.colored_label(
-                        egui::Color32::from_rgb(230, 140, 90),
+                        theme::warning(),
                         "The container is WebM: the encode carries video only and mkvmerge is \
                          not involved.\nMKV on the AV1 page to use this page (the choices made \
                          here are kept for it).",
@@ -124,7 +125,7 @@ impl EssenCoderApp {
                 ) {
                     Ok(p) => p,
                     Err(e) => {
-                        ui.colored_label(egui::Color32::from_rgb(230, 100, 90), e);
+                        ui.colored_label(theme::danger(), e);
                         return;
                     }
                 };
@@ -202,11 +203,10 @@ impl EssenCoderApp {
                                     ui.add_enabled(false, egui::Button::new("↓"));
                                 }
                             }
-                            ui.add_sized(
-                                [250.0, 0.0],
-                                egui::Label::new(row.label.clone()).truncate(),
-                            )
-                            .on_hover_text(row.tooltip.clone());
+                            // The track's own name in semibold, in a fixed
+                            // left-aligned column (theme::cell_label).
+                            theme::cell_label(ui, 250.0, theme::strong(row.label.clone()))
+                                .on_hover_text(row.tooltip.clone());
                             let Some(target) = row.target.as_ref() else {
                                 ui.weak("unnamed track");
                                 return;
@@ -250,6 +250,11 @@ impl EssenCoderApp {
                             let focus_search = !self.encode.mux.lang_popup_open;
                             let mut query = std::mem::take(&mut self.encode.mux.lang_search);
                             egui::ComboBox::from_id_salt(("mux_lang", i))
+                                // A fixed width: the row's other controls sit
+                                // in columns, and a chosen language is longer
+                                // than "lang: source" (a too-long value is
+                                // elided, the popup shows it whole).
+                                .width(210.0)
                                 .selected_text(egui::RichText::new(cur).weak())
                                 .show_ui(ui, |ui| {
                                     popup_drawn = true;
@@ -352,6 +357,9 @@ fn flag_combo(ui: &mut egui::Ui, id: (&str, usize), label: &'static str, value: 
         Some(false) => format!("{label}: no"),
     };
     egui::ComboBox::from_id_salt(id)
+        // Fixed width so every row's flag columns line up (see the language
+        // combo on the page for the same reason).
+        .width(118.0)
         .selected_text(egui::RichText::new(cur).weak())
         .show_ui(ui, |ui| {
             if ui

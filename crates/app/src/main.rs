@@ -31,6 +31,9 @@ fn main() -> eframe::Result {
         println!("      open the window on one sidebar page (tools, video, audio,");
         println!("      subs, crop, denoise, resize, av1, grain, auto-boost,");
         println!("      muxing, encode, profiles) - see scripts/ui-screenshot.ps1");
+        println!("  EssenCoder.exe --open <file> [--page <name>]");
+        println!("      also load a source at startup, as the Video page's Open");
+        println!("      button does (probe included) - for screenshots and tests");
         println!("  EssenCoder.exe --headless <jobs.json> [--cancel-after <secs>]");
         println!("      run one queued job with no window (tests, batches)");
         println!("      exit code: 0 ok, 1 failure, 2 usage error, 3 cancelled");
@@ -128,6 +131,15 @@ fn main() -> eframe::Result {
         .and_then(|p| args.get(p + 1))
         .cloned();
 
+    // `--open <file>`: load a source at startup exactly as the Video page's
+    // Open button does (probe included). scripts/ui-screenshot.ps1 uses it to
+    // shoot a page full of real data instead of an empty one.
+    let open = args
+        .iter()
+        .position(|arg| arg == "--open")
+        .and_then(|p| args.get(p + 1))
+        .map(std::path::PathBuf::from);
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1100.0, 760.0])
@@ -152,6 +164,13 @@ fn main() -> eframe::Result {
             if let Some(name) = page {
                 if !app.open_page(&name) {
                     eprintln!("warning: unknown --page '{name}', opening Tools");
+                }
+            }
+            if let Some(path) = open {
+                if path.is_file() {
+                    app.open_source(&cc.egui_ctx, path);
+                } else {
+                    eprintln!("warning: --open '{}': not a file", path.display());
                 }
             }
             // Kick off the background tools/ scan the moment the app
