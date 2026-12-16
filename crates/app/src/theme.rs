@@ -447,6 +447,14 @@ pub fn picture_border() -> egui::Color32 {
     PICTURE_BORDER
 }
 
+/// The frame a page is drawn in. egui's central panel puts content 8 px from
+/// the window edge, which on a window this wide reads as an accident (the
+/// Profiles page's first line sat right under the frame). The top margin is
+/// the sidebar's, so the two columns start on one line.
+pub fn page_frame(style: &egui::Style) -> egui::Frame {
+    egui::Frame::central_panel(style).inner_margin(egui::Margin::symmetric(14, 12))
+}
+
 /// The colour of secondary text (a hint, "not checked yet"). The same colour
 /// `.weak()` resolves to, for the cases where a `colored_label` is built.
 pub fn muted_text() -> egui::Color32 {

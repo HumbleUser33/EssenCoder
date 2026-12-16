@@ -725,10 +725,9 @@ impl eframe::App for EssenCoderApp {
             .frame(
                 egui::Frame::new()
                     .fill(theme::sidebar_fill())
-                    .inner_margin(egui::Margin::symmetric(8, 8)),
+                    .inner_margin(egui::Margin::symmetric(10, 12)),
             )
             .show(ui, |ui| {
-                ui.add_space(2.0);
                 for section in Section::ALL {
                     // The current page is the only one in semibold: egui's
                     // `.strong()` is colour-only (theme.rs), so this is the
@@ -742,7 +741,11 @@ impl eframe::App for EssenCoderApp {
                         .on_hover_text(section_hint(section));
                 }
             });
-        egui::CentralPanel::default().show(ui, |ui| self.page(ui, &ctx, self.section));
+        // theme::page_frame: 12 px of breathing room instead of egui's 8.
+        let frame = theme::page_frame(ui.style());
+        egui::CentralPanel::default()
+            .frame(frame)
+            .show(ui, |ui| self.page(ui, &ctx, self.section));
         if self.confirm_close {
             self.close_confirm_ui(&ctx);
         }
