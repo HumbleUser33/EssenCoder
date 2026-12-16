@@ -5,6 +5,7 @@ use essencoder_core::filters::{FilterOrder, ResizeKernel};
 
 use super::denoise_tab::vs_status;
 use super::EssenCoderApp;
+use crate::theme;
 
 impl EssenCoderApp {
     pub(super) fn resize_tab(&mut self, ui: &mut egui::Ui) {
@@ -18,7 +19,7 @@ impl EssenCoderApp {
                 let f = &mut self.encode.settings.filters;
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut f.resize.enabled, "");
-                    ui.strong("Resize");
+                    ui.label(theme::title("Resize"));
                 });
 
                 if f.resize.enabled {

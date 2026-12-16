@@ -38,7 +38,7 @@ impl EssenCoderApp {
                     );
                 }
                 // -- the source's own subtitle tracks ----------------------
-                ui.label("From the source");
+                ui.label(theme::title("From the source"));
                 let a = &mut self.encode.settings.subs;
                 for (mode, label, help) in [
                     (
@@ -111,7 +111,7 @@ impl EssenCoderApp {
                 // -- external subtitle files -------------------------------
                 ui.add_space(6.0);
                 ui.separator();
-                ui.label("External subtitle files");
+                ui.label(theme::title("External subtitle files"));
                 ui.weak(
                     "Always added, after the source's tracks, in list order. mkvmerge reads \
                      them itself\n(SRT/ASS/SSA, VobSub .idx, Blu-ray .sup, WebVTT, ...) - \

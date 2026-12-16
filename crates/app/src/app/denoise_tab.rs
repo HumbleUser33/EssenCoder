@@ -57,14 +57,19 @@ impl EssenCoderApp {
                 // ---- Auto FFT3D fitting (the bench-validated probe) -----
                 theme::card(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.strong("Auto FFT3D (analyse the film)");
+                        ui.label(theme::title("Auto FFT3D (analyse the film)"));
                         ui.weak("- picks the settings from a few test frames, no encode needed");
                     });
                     let st = &self.encode.autofit;
                     let ready = self.encode.info.is_some();
+                    let can_analyze = !st.running && ready;
                     ui.horizontal(|ui| {
                         if ui
-                            .add_enabled(!st.running && ready, egui::Button::new("Analyze film"))
+                            .add_enabled(
+                                can_analyze,
+                                // The one action of this block.
+                                theme::primary_button("Analyze film", can_analyze),
+                            )
                             .on_hover_text(
                                 "samples the film's brightness, runs FFT3D variants on 5 frames\n\
                                  and decides (grain meter + detail scores, bench-calibrated)\n\
@@ -272,7 +277,7 @@ impl EssenCoderApp {
                 let f = &mut self.encode.settings.filters;
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut f.denoise.enabled, "");
-                    ui.strong("Denoise - FFT3dNeoCL (GPU)");
+                    ui.label(theme::title("Denoise - FFT3dNeoCL (GPU)"));
                 });
                 ui.add(
                     egui::Label::new(

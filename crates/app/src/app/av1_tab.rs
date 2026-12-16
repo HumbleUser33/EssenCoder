@@ -201,7 +201,7 @@ impl EssenCoderApp {
                 if !self.encode.settings.zones.is_empty() {
                     ui.separator();
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("Zones").strong());
+                        ui.label(theme::title("Zones"));
                         ui.label(format!(
                             "{} zones - applied to the final pass",
                             self.encode.settings.zones.len()
@@ -214,7 +214,7 @@ impl EssenCoderApp {
                 ui.separator();
                 let parsed = parse_custom_args(&self.encode.settings.custom_args);
                 ui.horizontal(|ui| {
-                    ui.strong("Custom encoder options");
+                    ui.label(theme::title("Custom encoder options"));
                     if parsed.is_empty() {
                         ui.weak("none");
                     } else {

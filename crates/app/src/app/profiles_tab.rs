@@ -49,14 +49,16 @@ impl EssenCoderApp {
 
                 // ---- save ------------------------------------------------------
                 ui.horizontal(|ui| {
-                    ui.strong("Save the current setup as");
+                    ui.label(theme::title("Save the current setup as"));
                     ui.add_sized(
                         [220.0, 0.0],
                         egui::TextEdit::singleline(&mut self.profiles.name)
                             .hint_text("profile name"),
                     );
                     if ui
-                        .button("Save")
+                        // The one action of this page (the name is validated
+                        // on click, an empty one is refused with a message).
+                        .add(theme::primary_button("Save", true))
                         .on_hover_text(
                             "Writes data/profiles/<name>.json (replaces an existing one)",
                         )
@@ -69,7 +71,7 @@ impl EssenCoderApp {
                 // ---- list ------------------------------------------------------
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    ui.strong("Saved profiles");
+                    ui.label(theme::title("Saved profiles"));
                     ui.weak(format!(
                         "{}",
                         profiles::list_profiles(&dir).map_or(0, |v| v.len())
@@ -93,7 +95,7 @@ impl EssenCoderApp {
                     theme::card(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.vertical(|ui| {
-                                ui.strong(&name);
+                                ui.label(theme::strong(name.clone()));
                                 ui.weak(egui::RichText::new(&summary).small());
                             });
                             ui.with_layout(

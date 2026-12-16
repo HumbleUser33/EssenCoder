@@ -461,12 +461,15 @@ pub fn log_text() -> egui::Color32 {
 /// The title of a block, as its first line. One step above body with the
 /// semibold file, so a page gains structure without a box around everything.
 /// (A dialog's title is bigger: [`heading`].)
-pub fn section_header(ui: &mut egui::Ui, title: impl Into<egui::RichText>) {
-    ui.label(
-        title
-            .into()
-            .text_style(egui::TextStyle::Name(TITLE_STYLE.into())),
-    );
+pub fn title(text: impl Into<egui::RichText>) -> egui::RichText {
+    text.into()
+        .text_style(egui::TextStyle::Name(TITLE_STYLE.into()))
+}
+
+/// A block's title, on its own line (see [`title`] for a title that stays in
+/// a row, with a weak hint after it).
+pub fn section_header(ui: &mut egui::Ui, text: impl Into<egui::RichText>) {
+    ui.label(title(text));
 }
 
 /// A raised block that groups related controls, with a chosen border colour:

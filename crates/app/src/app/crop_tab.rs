@@ -73,7 +73,7 @@ impl EssenCoderApp {
 
                 let f = &mut self.encode.settings.filters;
                 ui.horizontal(|ui| {
-                    ui.strong("Crop");
+                    ui.label(theme::title("Crop"));
                     ui.weak("(removes black bars; runs before every other filter)");
                 });
                 let (src_w, src_h) = self

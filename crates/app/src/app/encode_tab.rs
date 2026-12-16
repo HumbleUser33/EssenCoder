@@ -188,14 +188,17 @@ impl EssenCoderApp {
             );
         });
         let running = self.encode.running || self.queue.running_id.is_some();
+        let can_start = !running && self.encode.source.is_some();
         ui.horizontal(|ui| {
-            ui.add_enabled_ui(!running && self.encode.source.is_some(), |ui| {
-                if ui
-                    .add(egui::Button::new(
-                        egui::RichText::new("Encode to WebM").strong(),
-                    ))
-                    .clicked()
-                {
+            ui.add_enabled_ui(can_start, |ui| {
+                // The label follows the container: MKV has been the default
+                // since 0.4.3 and the button still said "Encode to WebM",
+                // which read as a promise the job would not keep.
+                let start = theme::primary_button(
+                    format!("Encode to {}", self.encode.settings.container.label()),
+                    can_start,
+                );
+                if ui.add(start).clicked() {
                     want_encode = true;
                 }
                 if ui

@@ -231,17 +231,22 @@ impl EssenCoderApp {
                 {
                     want_select = Some(job.id);
                 }
-                ui.label(format!(
-                    "{}  ->  {}",
-                    job.source
-                        .file_name()
-                        .map(|s| s.to_string_lossy().to_string())
-                        .unwrap_or_default(),
-                    job.output
-                        .file_name()
-                        .map(|s| s.to_string_lossy().to_string())
-                        .unwrap_or_default()
-                ));
+                // The two names in fixed columns: as one label, a long source
+                // name pushed the "->" and the state of every other row, so a
+                // queue of three jobs had three different columns.
+                let src = job
+                    .source
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let out = job
+                    .output
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                theme::cell_label(ui, 210.0, src).on_hover_text(job.source.display().to_string());
+                ui.weak("->");
+                theme::cell_label(ui, 190.0, out).on_hover_text(job.output.display().to_string());
                 match &job.state {
                     JobState::Queued => {
                         ui.weak("queued");
