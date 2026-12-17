@@ -71,12 +71,17 @@ const DANGER: egui::Color32 = egui::Color32::from_rgb(232, 92, 100);
 const INFO: egui::Color32 = egui::Color32::from_rgb(126, 178, 224);
 
 /// The secondary progress lanes. The main bar paints the accent, so a lane
-/// must not: cool is the grain lane and the pre-stage bar, warm is the audio
-/// lane. The paler cool fill is what a bar with no real counter sweeps with,
-/// so an indeterminate sweep never looks like a progress that stalled.
+/// must not: cool is the pre-stage bar, the green lane is the audio encode,
+/// and the grain analysis lane is a muted amber of its own - clearly dimmer
+/// than the accent (it runs under the main bar, they must not read as one),
+/// and clearly not the warning orange: a lane is a big filled area, and a
+/// big orange bar would shout "fault" where there is none. The paler cool
+/// fill is what a bar with no real counter sweeps with, so an indeterminate
+/// sweep never looks like a progress that stalled.
 const LANE_COOL: egui::Color32 = egui::Color32::from_rgb(96, 140, 190);
 const LANE_COOL_SWEEP: egui::Color32 = egui::Color32::from_rgb(120, 150, 190);
 const LANE_WARM: egui::Color32 = egui::Color32::from_rgb(104, 158, 108);
+const LANE_GRAIN: egui::Color32 = egui::Color32::from_rgb(188, 156, 120);
 
 /// Lines drawn ON a picture: the crop preview's cut rectangle and loupe, the
 /// border of a sample image. These are NOT UI colours - they sit on whatever
@@ -268,7 +273,14 @@ fn visuals() -> egui::Visuals {
     // with the trailing fill, a CRF or a strength shows its value at a glance.
     v.slider_trailing_fill = true;
     v.selection.bg_fill = ACCENT_FILL;
-    v.selection.stroke = egui::Stroke::new(1.0, ACCENT);
+    // In egui 0.38 this stroke colour IS the text colour of everything
+    // selected (read in the vendored source): `Style::interact_selectable`
+    // paints a selected widget's text with it, `ProgressBar` falls back to
+    // it for its label, and selected text inside a TextEdit is tinted by it.
+    // A bar's label rides on BOTH backgrounds at once - the amber fill under
+    // the progress, the dark rail beyond it - so only a light ink reads on
+    // either; with ACCENT here it painted amber-on-amber (0.5.0 field bug).
+    v.selection.stroke = egui::Stroke::new(1.0, TEXT_STRONG);
     v.widgets = Widgets {
         noninteractive: widget_state(BG_PANEL, BG_PANEL, BORDER, TEXT),
         inactive: widget_state(BG_RAISED, BG_HOVERED, BORDER, TEXT),
@@ -439,6 +451,12 @@ pub fn lane_cool(live: bool) -> egui::Color32 {
 
 pub fn lane_warm() -> egui::Color32 {
     LANE_WARM
+}
+
+/// The grain analysis lane's fill: a muted amber, warm like the theme but
+/// neither the main bar's fill nor the warning orange (see LANE_GRAIN).
+pub fn lane_grain() -> egui::Color32 {
+    LANE_GRAIN
 }
 
 /// A cut line of the crop rectangle, drawn on the frame (see the palette).
@@ -682,9 +700,38 @@ mod tests {
             "{}",
             dist(LANE_COOL, LANE_WARM)
         );
-        for lane in [LANE_COOL, LANE_COOL_SWEEP, LANE_WARM] {
+        // The grain lane is the warm one that runs UNDER the main bar most
+        // of the time: it must not melt into the main bar's fill, the accent,
+        // or a warning, and stay apart from the audio lane's green.
+        assert!(
+            dist(LANE_GRAIN, ACCENT) > 50,
+            "{}",
+            dist(LANE_GRAIN, ACCENT)
+        );
+        assert!(dist(LANE_GRAIN, WARN) > 75, "{}", dist(LANE_GRAIN, WARN));
+        assert!(
+            dist(LANE_GRAIN, DANGER) > 50,
+            "{}",
+            dist(LANE_GRAIN, DANGER)
+        );
+        assert!(
+            dist(LANE_GRAIN, LANE_WARM) > 70,
+            "{}",
+            dist(LANE_GRAIN, LANE_WARM)
+        );
+        for lane in [LANE_COOL, LANE_COOL_SWEEP, LANE_WARM, LANE_GRAIN] {
             assert!(dist(lane, ACCENT_FILL) > 40, "{}", dist(lane, ACCENT_FILL));
         }
+        // The selection stroke is the text colour of everything selected
+        // (read in egui 0.38: `interact_selectable`, the ProgressBar label
+        // fallback, selected text inside a TextEdit). A progress bar's label
+        // rides on two backgrounds at once - the amber fill and the dark
+        // rail - so it must read on BOTH: this is the measurement that keeps
+        // the 0.5.0 amber-on-amber bug from coming back.
+        let sel = visuals().selection.stroke.color;
+        assert_eq!(visuals().selection.bg_fill, ACCENT_FILL);
+        assert!(dist(sel, ACCENT_FILL) > 200, "{}", dist(sel, ACCENT_FILL));
+        assert!(dist(sel, BG_DEEPEST) > 200, "{}", dist(sel, BG_DEEPEST));
         // Text on surfaces, including the two dimmer levels.
         for surface in [BG_DEEPEST, BG_PANEL, BG_RAISED] {
             assert!(dist(TEXT_STRONG, surface) > 150);

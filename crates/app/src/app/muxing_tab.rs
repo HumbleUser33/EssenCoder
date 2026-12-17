@@ -204,8 +204,11 @@ impl EssenCoderApp {
                                 }
                             }
                             // The track's own name in semibold, in a fixed
-                            // left-aligned column (theme::cell_label).
-                            theme::cell_label(ui, 250.0, theme::strong(row.label.clone()))
+                            // left-aligned column (theme::cell_label). The
+                            // fixed widths of this row (name / title / lang /
+                            // flags) are sized so the whole row fits the
+                            // app's minimum window width - see main.rs.
+                            theme::cell_label(ui, 210.0, theme::strong(row.label.clone()))
                                 .on_hover_text(row.tooltip.clone());
                             let Some(target) = row.target.as_ref() else {
                                 ui.weak("unnamed track");
@@ -218,7 +221,7 @@ impl EssenCoderApp {
                             if ui
                                 .add(
                                     egui::TextEdit::singleline(&mut name)
-                                        .desired_width(110.0)
+                                        .desired_width(95.0)
                                         .hint_text("title: source's"),
                                 )
                                 .on_hover_text(
@@ -253,8 +256,9 @@ impl EssenCoderApp {
                                 // A fixed width: the row's other controls sit
                                 // in columns, and a chosen language is longer
                                 // than "lang: source" (a too-long value is
-                                // elided, the popup shows it whole).
-                                .width(210.0)
+                                // elided, the popup shows it whole). Sized so
+                                // the row fits the minimum window (main.rs).
+                                .width(155.0)
                                 .selected_text(egui::RichText::new(cur).weak())
                                 .show_ui(ui, |ui| {
                                     popup_drawn = true;
@@ -358,8 +362,10 @@ fn flag_combo(ui: &mut egui::Ui, id: (&str, usize), label: &'static str, value: 
     };
     egui::ComboBox::from_id_salt(id)
         // Fixed width so every row's flag columns line up (see the language
-        // combo on the page for the same reason).
-        .width(118.0)
+        // combo on the page for the same reason) - and so the row fits the
+        // app's minimum window (main.rs): "default: source" is the longest
+        // text here.
+        .width(112.0)
         .selected_text(egui::RichText::new(cur).weak())
         .show_ui(ui, |ui| {
             if ui

@@ -143,7 +143,12 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1100.0, 760.0])
-            .with_min_inner_size([800.0, 560.0])
+            // 1024, not egui's 800 default thinking: measured with
+            // scripts/ui-screenshot.ps1 (roadmap item 57) - at narrower
+            // widths the Muxing row loses its flag columns and the queue
+            // toolbar loses "Clear finished". Height stays free: every
+            // page scrolls vertically.
+            .with_min_inner_size([1024.0, 560.0])
             // The 256 px PNG next to the .ico: replaces the egui default
             // logo in the title bar and the taskbar (the .ico itself only
             // styles the file in Explorer).

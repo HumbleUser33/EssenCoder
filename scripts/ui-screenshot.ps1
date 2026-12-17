@@ -35,6 +35,8 @@
     scripts\ui-screenshot.ps1 -Exe target\release\EssenCoder.exe -Tag after
     # a page full of real data (the app's own --open, probe included):
     scripts\ui-screenshot.ps1 -Page 'muxing','audio' -Open 'Test-samples\Sample-ORIG.mkv'
+    # the window of an app that is ALREADY running (mid-encode capture):
+    scripts\ui-screenshot.ps1 -AttachPid 12345 -WinW 1040 -WinH 880 -Tag live
 #>
 param(
     # Sidebar page names: tools, video, audio, subs, crop, denoise, resize,
@@ -46,6 +48,10 @@ param(
     # A source to load at startup (the app's --open): pages then show real
     # tracks instead of "open a file first".
     [string]$Open = '',
+    # Shoot the window of an app that is ALREADY running (pid) instead of
+    # launching one: for capturing a live encode mid-progress. Nothing is
+    # started and nothing is killed in this mode.
+    [int]$AttachPid = 0,
     [int]$WinW = 1280,
     [int]$WinH = 860,
     # Extra wait after the window appears (tool versions, probes, animations).
@@ -245,6 +251,23 @@ if ($Open) {
     $Open = (Resolve-Path -LiteralPath $Open).Path
 }
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+
+if ($AttachPid -gt 0) {
+    # Attach mode: the app is already running (its own pid given); find its
+    # window, lift it the same way, shoot once, touch nothing else.
+    $hwnd = [IntPtr]::Zero
+    $deadline = (Get-Date).AddSeconds(10)
+    while ((Get-Date) -lt $deadline -and $hwnd -eq [IntPtr]::Zero) {
+        $found = Find-AppWindow $AttachPid
+        if ($found) { $hwnd = $found } else { Start-Sleep -Milliseconds 250 }
+    }
+    if ($hwnd -eq [IntPtr]::Zero) { throw "no window found for pid $AttachPid" }
+    [void][Win32Shot]::ShowWindow($hwnd, 9)   # SW_RESTORE
+    Force-OnTop $hwnd
+    Start-Sleep -Milliseconds $SettleMs
+    Grab-Window $hwnd (Join-Path $OutDir ("{0}-attached.png" -f $Tag))
+    return
+}
 
 foreach ($name in $Page) {
     $appArgs = @('--page', $name)

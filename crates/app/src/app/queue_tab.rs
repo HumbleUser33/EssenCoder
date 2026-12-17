@@ -102,7 +102,9 @@ impl EssenCoderApp {
         let mut want_cancel = false;
         let mut want_remove = false;
         let mut want_clear = false;
-        let mut want_select: Option<u64> = None;
+        // Some(Some(id)) = select this job, Some(None) = clicking the
+        // selected row again clears the selection (a checkbox toggles).
+        let mut want_select: Option<Option<u64>> = None;
 
         let something_running = self.encode.running || self.queue.running_id.is_some();
         if something_running {
@@ -133,9 +135,16 @@ impl EssenCoderApp {
                 }
             });
             let has_queued = self.queue.jobs.iter().any(|j| j.state == JobState::Queued);
+            // Same look as "Encode to MKV": the queue's own filled action,
+            // dimmed exactly like every other disabled button (0.5.0 had it
+            // as a plain button beside a big amber one).
             ui.add_enabled_ui(has_queued && !something_running, |ui| {
                 if ui
-                    .button(format!("{} Start queue", theme::icon::PLAY))
+                    .add(theme::primary_button(
+                        format!("{} Start queue", theme::icon::PLAY),
+                        has_queued && !something_running,
+                    ))
+                    .on_hover_text("runs every queued job, one after the other")
                     .clicked()
                 {
                     want_start = true;
@@ -241,11 +250,16 @@ impl EssenCoderApp {
             let mut bar_align: Option<(f32, f32)> = None;
             // One line per job: id, files, then the state on the same row.
             ui.horizontal(|ui| {
+                // A real checkbox, not a selectable label: it toggles, so
+                // clicking the selected row again drops the selection (the
+                // label could only ever select, and did not read as one).
+                let mut checked = selected;
                 if ui
-                    .selectable_label(selected, format!("#{}", job.id))
+                    .checkbox(&mut checked, format!("#{}", job.id))
+                    .on_hover_text("select this job for \"Remove selected\"")
                     .clicked()
                 {
-                    want_select = Some(job.id);
+                    want_select = Some(if selected { None } else { Some(job.id) });
                 }
                 // The two names in fixed columns: as one label, a long source
                 // name pushed the "->" and the state of every other row, so a
@@ -417,8 +431,8 @@ impl EssenCoderApp {
         }
 
         // ---- execute deferred actions ---------------------------------------
-        if let Some(id) = want_select {
-            self.queue.selected = Some(id);
+        if let Some(sel) = want_select {
+            self.queue.selected = sel;
         }
         if want_add {
             self.add_current_job();

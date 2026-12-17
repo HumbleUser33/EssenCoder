@@ -28,8 +28,9 @@ pub(crate) fn fmt_secs(total: f64) -> String {
 
 /// The grain lane's bar: shown while an overlapped pre-analysis runs
 /// (and frozen where it stopped once it finished, until the job ends).
-/// Same wording as the main bar with a softer fill so the two lanes are
-/// easy to tell apart.
+/// Same wording as the main bar, and its own muted amber fill: warm like
+/// the theme, yet apart from the main bar's fill it runs under and from
+/// the audio lane's green (theme::lane_grain).
 pub(crate) fn grain_progress_ui(ui: &mut egui::Ui, p: EncodeProgress, width: Option<f32>) {
     let (total, done) = (p.frames_total, p.frames_done);
     if total == 0 {
@@ -39,7 +40,7 @@ pub(crate) fn grain_progress_ui(ui: &mut egui::Ui, p: EncodeProgress, width: Opt
     }
     let mut bar = egui::ProgressBar::new((done as f32 / total as f32).min(1.0))
         .text(progress_text(&p, total, done))
-        .fill(theme::lane_cool(true));
+        .fill(theme::lane_grain());
     if let Some(w) = width {
         bar = bar.desired_width(w);
     }
