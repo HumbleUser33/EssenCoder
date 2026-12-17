@@ -328,13 +328,18 @@ fn opus_section_ui(
                             ui.selectable_value(&mut o.target, value, label)
                                 .on_hover_text(help);
                         }
-                    });
-                ui.weak(
-                    "The gain stops short of clipping: it never takes the true peak past \
-                     -1 dBTP\n(the Peak choice aims at full scale itself). Measured numbers - \
-                     loudness, peaks, dynamic\nrange, the gain and why it stopped there - are \
-                     in the log for every track.",
-                );
+                    })
+                    .response
+                    // The how-far-the-gain-goes rules used to be a text block
+                    // beside the combo (0.6.0 field report: it overflowed the
+                    // row); they qualify THIS choice, so they live in its
+                    // hover text now.
+                    .on_hover_text(
+                        "The gain stops short of clipping: it never takes the true peak \
+                         past -1 dBTP (the Peak choice aims at full scale itself). \
+                         Measured numbers - loudness, peaks, dynamic range, the gain and \
+                         why it stopped there - are in the log for every track.",
+                    );
                 ui.end_row();
                 ui.label("Volume floor");
                 ui.checkbox(&mut o.never_reduce, "never go quieter than the source")
@@ -352,11 +357,6 @@ fn opus_section_ui(
                      files).\nTurning it off matters only for strict compatibility.",
                 );
             ui.end_row();
-            ui.weak(
-                "Quality/Complexity is fixed at 10 (\"best\", StaxRip's default): \
-                 libopus has no lower setting.",
-            );
-            ui.weak("A 44.1 kHz track becomes 48 kHz - the codec's rate.");
         });
     // The pass itself: start it here so it cooks while the crop, denoise
     // and encoder settings are still being worked on; the finished files
@@ -385,6 +385,14 @@ fn opus_section_ui(
         if st.running && ui.button("Cancel").clicked() {
             *want_cancel = true;
         }
+        // The two codec facts used to be text rows inside the grid (0.6.0
+        // field report: they overflowed their column). Nothing changes on
+        // the page about them - one quiet line beside the action they
+        // describe, wrapping with the window.
+        ui.weak(
+            "libopus has no complexity below 10 (\"best\", StaxRip's default) - and a \
+             44.1 kHz track becomes 48 kHz, the codec's rate.",
+        );
     });
     if st.running {
         super::progress_ui::audio_progress_ui(ui, st.done, st.total, &st.label, Some(340.0));

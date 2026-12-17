@@ -81,29 +81,23 @@ impl EssenCoderApp {
                 if info.hdr.label() != "SDR" {
                     hdr_card(ui, info);
                 }
-                if info.hdr.dovi_p5() {
-                    // The P5 passthrough (AGENTS.md item 31): the RPU goes
-                    // into the output untouched and mkvmerge writes the
-                    // container's Dolby Vision record, so a DV-capable
-                    // player converts the colors at render time. Others
-                    // would show a color cast - worth the orange line.
-                    ui.colored_label(
-                        theme::warning(),
-                        "Dolby Vision Profile 5: the DV layer is embedded untouched - the \
-                         result shows correct colors only on a Dolby Vision-capable player \
-                         (MPC Video Renderer, mpv, a DV TV); other players show a color \
-                         cast. Keep the MKV container and install mkvmerge on the Tools \
-                         page: it writes the Dolby Vision record the player looks for.",
-                    );
-                }
                 // Copy-mux keeps the tracks; a WebM output cannot hold them.
                 let note = match self.encode.settings.container {
                     Container::Mkv => "copied as-is",
                     Container::WebM => "dropped (WebM output is video-only)",
                 };
                 tracks_card(ui, "Audio tracks", &info.audio, note);
-                tracks_card(ui, "Subtitle tracks", &info.subtitles, note);
-                chapters_card(ui, info);
+                if info.chapters.is_empty() {
+                    tracks_card(ui, "Subtitle tracks", &info.subtitles, note);
+                } else {
+                    // Two lists one reads to take the file in: side by side
+                    // rather than one scroll after the other (0.6.0 field
+                    // report - the stacked page read endless).
+                    ui.columns(2, |cols| {
+                        tracks_card(&mut cols[0], "Subtitle tracks", &info.subtitles, note);
+                        chapters_card(&mut cols[1], info);
+                    });
+                }
             });
 
         if want_open {
@@ -379,10 +373,28 @@ fn hdr_card(ui: &mut egui::Ui, info: &VideoInfo) {
                 hdr.max_cll, hdr.max_fall
             ));
         }
+        if hdr.dovi_p5() {
+            // The P5 passthrough (AGENTS.md item 31): the RPU goes into the
+            // output untouched and mkvmerge writes the container's Dolby
+            // Vision record, so a DV-capable player converts the colors at
+            // render time. Others would show a color cast - worth the orange
+            // line, and it belongs inside the HDR card it qualifies.
+            ui.colored_label(
+                theme::warning(),
+                "Dolby Vision Profile 5: the DV layer is embedded untouched - the \
+                 result shows correct colors only on a Dolby Vision-capable player \
+                 (MPC Video Renderer, mpv, a DV TV); other players show a color \
+                 cast. Keep the MKV container and install mkvmerge on the Tools \
+                 page: it writes the Dolby Vision record the player looks for.",
+            );
+        }
     });
 }
 
-/// Audio or subtitle tracks, one row each.
+/// Audio or subtitle tracks, one row each: fixed columns (# / description /
+/// what the mux does with it), so the notes line up down the card - and the
+/// description gets the room that is left and elides instead of pushing the
+/// note out when the card is half the page (side by side with the chapters).
 fn tracks_card(ui: &mut egui::Ui, title: &str, tracks: &[Track], fate: &str) {
     theme::card(ui, |ui| {
         ui.horizontal(|ui| {
@@ -393,13 +405,15 @@ fn tracks_card(ui: &mut egui::Ui, title: &str, tracks: &[Track], fate: &str) {
             ui.weak("none in this file");
             return;
         }
+        let w_fate = 205.0;
+        let w_desc = (ui.available_width() - 34.0 - w_fate - 24.0).max(140.0);
         egui::Grid::new(format!("tracks_{title}"))
             .num_columns(3)
             .spacing([12.0, 3.0])
             .show(ui, |ui| {
                 for track in tracks {
                     ui.monospace(format!("#{}", track.index));
-                    ui.label(track.describe());
+                    theme::cell_label(ui, w_desc, track.describe()).on_hover_text(track.describe());
                     ui.weak(egui::RichText::new(fate).small());
                     ui.end_row();
                 }
@@ -407,11 +421,19 @@ fn tracks_card(ui: &mut egui::Ui, title: &str, tracks: &[Track], fate: &str) {
     });
 }
 
+/// The chapter list, as a card (it sat outside every card up to 0.5.0,
+/// a bare collapse among raised blocks). Now it can share a row with the
+/// subtitle tracks, which is why the titles truncate: the card may be half
+/// the page wide.
 fn chapters_card(ui: &mut egui::Ui, info: &VideoInfo) {
     if info.chapters.is_empty() {
         return;
     }
-    ui.collapsing(format!("Chapters ({})", info.chapters.len()), |ui| {
+    theme::card(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.strong("Chapters");
+            ui.weak(format!("{}", info.chapters.len()));
+        });
         egui::ScrollArea::vertical()
             .id_salt("chapters_scroll")
             .max_height(220.0)
@@ -420,11 +442,14 @@ fn chapters_card(ui: &mut egui::Ui, info: &VideoInfo) {
                     ui.horizontal(|ui| {
                         ui.monospace(format!("{:>2}", i + 1));
                         ui.monospace(fmt_secs(chapter.start_secs));
-                        ui.label(
-                            chapter
-                                .title
-                                .clone()
-                                .unwrap_or_else(|| "(untitled)".to_string()),
+                        ui.add(
+                            egui::Label::new(
+                                chapter
+                                    .title
+                                    .clone()
+                                    .unwrap_or_else(|| "(untitled)".to_string()),
+                            )
+                            .truncate(),
                         );
                     });
                 }

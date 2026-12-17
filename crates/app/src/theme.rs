@@ -535,18 +535,32 @@ pub fn section_header(ui: &mut egui::Ui, text: impl Into<egui::RichText>) {
 
 /// A raised block that groups related controls, with a chosen border colour:
 /// the normal case is [`card`], a state colour marks a block that needs
-/// attention (`card(ui, theme::warning(), ..)`).
+/// attention (`card_with(ui, theme::warning(), ..)`).
+///
+/// Every card fills the row it sits in. Cards that each stopped at their own
+/// content width made the Video page a stack of blocks starting over (0.6.0
+/// field report), and inside `ui.columns` filling is what gives two
+/// side-by-side cards the same width. egui's `Frame::show` sizes its box from
+/// the content AFTER the fact and cannot claim the row first, so begin/end
+/// are called by hand here: same frame, only the content UI is told its
+/// minimum width while its cursor is still at the card's left edge (wider
+/// content still grows the card - it is a minimum).
 pub fn card_with<R>(
     ui: &mut egui::Ui,
     border: egui::Color32,
     add: impl FnOnce(&mut egui::Ui) -> R,
 ) -> egui::InnerResponse<R> {
-    egui::Frame::new()
+    let inner_width = (ui.available_width() - 22.0).max(0.0); // inner margin 2x10 + stroke 2x1
+    let frame = egui::Frame::new()
         .fill(BG_RAISED)
         .stroke(egui::Stroke::new(1.0, border))
         .corner_radius(egui::CornerRadius::same(8))
-        .inner_margin(egui::Margin::same(10))
-        .show(ui, add)
+        .inner_margin(egui::Margin::same(10));
+    let mut prepared = frame.begin(ui);
+    prepared.content_ui.set_min_width(inner_width);
+    let inner = add(&mut prepared.content_ui);
+    let response = prepared.end(ui);
+    egui::InnerResponse { inner, response }
 }
 
 /// The plain card: same surface as an inactive button, the palette's own line.
