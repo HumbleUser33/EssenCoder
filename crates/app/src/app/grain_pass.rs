@@ -159,9 +159,10 @@ pub(crate) fn grain_table_pass(g: &mut GrainPass) -> Option<PathBuf> {
                     "grain feed: SvtScdEssential {}",
                     fgt::scd_args(g.source, &cfg).join(" ")
                 ));
-                let r = essencoder_runner::run_capture(
-                    std::process::Command::new(scd).args(fgt::scd_args(g.source, &cfg)),
-                );
+                let mut scd_cmd = std::process::Command::new(scd);
+                scd_cmd.args(fgt::scd_args(g.source, &cfg));
+                super::prep::note_command(g.send, "grain: scene cuts", &scd_cmd);
+                let r = essencoder_runner::run_capture(&mut scd_cmd);
                 if matches!(&r, Ok(o) if o.status.success()) && cfg.is_file() {
                     Some(cfg)
                 } else {
@@ -236,6 +237,7 @@ pub(crate) fn grain_table_pass(g: &mut GrainPass) -> Option<PathBuf> {
                 path_env.push(";");
                 path_env.push(std::env::var_os("PATH").unwrap_or_default());
                 c.env("PATH", path_env);
+                super::prep::note_command(g.send, "grain diff: filtered copy", &c);
                 essencoder_runner::run_capture(&mut c)
             }
             None => {
@@ -247,10 +249,10 @@ pub(crate) fn grain_table_pass(g: &mut GrainPass) -> Option<PathBuf> {
                     "grain table (difference): converting the denoised video to a raw stream..."
                         .to_string(),
                 );
-                essencoder_runner::run_capture(
-                    std::process::Command::new(ffmpeg)
-                        .args(fgt::reference_y4m_args(g.source, &out, g.crop_vf)),
-                )
+                let mut ff = std::process::Command::new(ffmpeg);
+                ff.args(fgt::reference_y4m_args(g.source, &out, g.crop_vf));
+                super::prep::note_command(g.send, "grain diff: raw copy", &ff);
+                essencoder_runner::run_capture(&mut ff)
             }
         };
         match &r {
@@ -352,6 +354,7 @@ pub(crate) fn grain_table_pass(g: &mut GrainPass) -> Option<PathBuf> {
                         ""
                     }
                 ));
+                super::prep::note_command(g.send, "grain feed", &c);
                 essencoder_runner::StreamedChild::spawn(&mut c)
             }
             _ => match g.ffmpeg {
@@ -364,6 +367,7 @@ pub(crate) fn grain_table_pass(g: &mut GrainPass) -> Option<PathBuf> {
                     line(format!("grain feed: ffmpeg {}", args.join(" ")));
                     let mut c = std::process::Command::new(ffmpeg);
                     c.args(&args);
+                    super::prep::note_command(g.send, "grain feed", &c);
                     essencoder_runner::StreamedChild::spawn(&mut c)
                 }
                 None => {
@@ -396,19 +400,18 @@ pub(crate) fn grain_table_pass(g: &mut GrainPass) -> Option<PathBuf> {
     // The tool runs with a stdin the app writes to (not the raw producer
     // pipe) so the frames can be framed and counted on their way through.
     let mut fg_stdin: Option<std::process::ChildStdin> = None;
+    let mut fg_cmd = std::process::Command::new(g.svt_fg);
+    fg_cmd.args(&fg_args);
+    super::prep::note_command(g.send, "grain analysis", &fg_cmd);
     let mut child = match if use_pipe {
-        essencoder_runner::StreamedChild::spawn_with_writable_stdin(
-            std::process::Command::new(g.svt_fg).args(&fg_args),
+        essencoder_runner::StreamedChild::spawn_with_writable_stdin(&mut fg_cmd).map(
+            |(c, stdin)| {
+                fg_stdin = Some(stdin);
+                c
+            },
         )
-        .map(|(c, stdin)| {
-            fg_stdin = Some(stdin);
-            c
-        })
     } else {
-        essencoder_runner::StreamedChild::spawn_with_stdin(
-            std::process::Command::new(g.svt_fg).args(&fg_args),
-            None,
-        )
+        essencoder_runner::StreamedChild::spawn_with_stdin(&mut fg_cmd, None)
     } {
         Ok(c) => c,
         Err(err) => {

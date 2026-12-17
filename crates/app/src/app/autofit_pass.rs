@@ -769,6 +769,9 @@ pub(crate) fn run(
     let prep = Prep {
         cancel: &req.cancel,
         pids: &req.pids,
+        // The Denoise page probe is not an encode job: its commands stay out
+        // of the Encode page's history (the probe reports on its own bar).
+        report: None,
     };
     let ffmpeg = req.ffmpeg.as_path();
     let vspipe = req.vspipe.as_path();
@@ -860,7 +863,7 @@ pub(crate) fn run(
             // ffmpeg's filter syntax cannot take a Windows path: run the
             // dump from the temp folder with a bare file name.
             .current_dir(&tmp);
-        let out = run_prep_tool(&mut cmd, &prep)
+        let out = run_prep_tool(&mut cmd, "auto-fit probe (ffmpeg signalstats)", &prep)
             .map_err(|e| format!("starting ffmpeg: {e}"))?
             .ok_or_else(|| "cancelled".to_string())?;
         if !out.status.success() {

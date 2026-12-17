@@ -3,7 +3,7 @@
 //! the UI only through `WorkerEvent`s, so it never touches egui state. The
 //! JobLog below it is its persistent on-disk twin of the UI log.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -26,7 +26,7 @@ use super::hdr_extract::{
     Hdr10PlusExtract, LayerOutcome,
 };
 use super::page_paths::{dyn_meta_temp_path, mux_temp_path, vpy_path_for};
-use super::prep::{run_prep_tool, run_prep_tool_lines, Prep};
+use super::prep::{display_command, note_command, run_prep_tool, run_prep_tool_lines, Prep};
 use super::vs_probe::{
     lsmas_index_file, probe_ffprobe, refresh_vapoursynth_plugins, vapoursynth_paths,
     vapoursynth_root,
@@ -133,8 +133,17 @@ pub(crate) fn spawn_worker(
         }
         let log_send = log.clone();
         let send = |event: WorkerEvent| {
-            if let WorkerEvent::EncodeLine(msg) = &event {
-                log_send.line(msg);
+            match &event {
+                WorkerEvent::EncodeLine(msg) => log_send.line(msg),
+                // Command lines belong in the log file too: it is what the
+                // field reads back after a run nobody watched.
+                WorkerEvent::CommandLine(line) => {
+                    log_send.line(&format!("command [final pass]: {line}"));
+                }
+                WorkerEvent::JobCommand { label, line } => {
+                    log_send.line(&format!("command [{label}]: {line}"));
+                }
+                _ => {}
             }
             tx.send(event).ok();
             ctx.request_repaint();
@@ -259,8 +268,15 @@ pub(crate) fn spawn_worker(
                                 // what removing it freed) are exactly what a
                                 // field report needs afterwards.
                                 let send = |ev: WorkerEvent| {
-                                    if let WorkerEvent::EncodeLine(msg) = &ev {
-                                        log_ev.line(msg);
+                                    match &ev {
+                                        WorkerEvent::EncodeLine(msg) => log_ev.line(msg),
+                                        WorkerEvent::CommandLine(line) => {
+                                            log_ev.line(&format!("command [final pass]: {line}"));
+                                        }
+                                        WorkerEvent::JobCommand { label, line } => {
+                                            log_ev.line(&format!("command [{label}]: {line}"));
+                                        }
+                                        _ => {}
                                     }
                                     tx_ev.send(ev).ok();
                                     ctx_ev.request_repaint();
@@ -453,6 +469,7 @@ pub(crate) fn spawn_worker(
         let prep = Prep {
             cancel: &cancel,
             pids: &pid_slot,
+            report: Some(&send),
         };
         let hdrcache_dir =
             essencoder_core::caches::CacheKind::Metadata.dir(&essencoder_tools::paths::data_dir());
@@ -640,8 +657,15 @@ pub(crate) fn spawn_worker(
                 let ctx2 = ctx.clone();
                 let log2 = log.clone();
                 Arc::new(move |event: WorkerEvent| {
-                    if let WorkerEvent::EncodeLine(msg) = &event {
-                        log2.line(msg);
+                    match &event {
+                        WorkerEvent::EncodeLine(msg) => log2.line(msg),
+                        WorkerEvent::CommandLine(line) => {
+                            log2.line(&format!("command [final pass]: {line}"));
+                        }
+                        WorkerEvent::JobCommand { label, line } => {
+                            log2.line(&format!("command [{label}]: {line}"));
+                        }
+                        _ => {}
                     }
                     tx2.send(event).ok();
                     ctx2.request_repaint();
@@ -953,16 +977,17 @@ pub(crate) fn spawn_worker(
             ),
         ));
 
-        if let Some((_, vpy)) = &pipeline {
-            send(WorkerEvent::EncodeLine(format!(
-                "vspipe -c y4m {} -",
-                vpy.display()
-            )));
-        }
+        // The raw args stay the log's command line (the e2e suite parses it);
+        // the event below is the same command properly quoted, for the card
+        // and the file.
         send(WorkerEvent::EncodeLine(args.join(" ")));
-        // Also kept apart so the Encode page can show the exact command the
-        // run uses (the log area scrolls it away).
-        send(WorkerEvent::CommandLine(args.clone()));
+        // Fully-quoted headline command of the final pass: the `send` closure
+        // writes it to the log file, and the Encode page keeps it in the
+        // "Command line" card (the log area scrolls it away).
+        send(WorkerEvent::CommandLine(display_command(
+            encoder.as_os_str(),
+            args.iter().map(OsStr::new),
+        )));
 
         // Start vspipe first when the filter pipeline is active.
         let mut vspipe: Option<essencoder_runner::StreamedChild> = None;
@@ -1041,7 +1066,12 @@ pub(crate) fn spawn_worker(
                     idx_ctx.request_repaint();
                 }
             };
-            match run_prep_tool_lines(&mut info_cmd, &prep, on_index_line) {
+            match run_prep_tool_lines(
+                &mut info_cmd,
+                "pipeline preflight (vspipe --info)",
+                &prep,
+                on_index_line,
+            ) {
                 Ok(None) => {
                     clean_dyn_temps(&dyn_temps);
                     fail_cancelled("the source indexing", &output);
@@ -1098,6 +1128,7 @@ pub(crate) fn spawn_worker(
             path_env.push(";");
             path_env.push(std::env::var_os("PATH").unwrap_or_default());
             vs_cmd.env("PATH", path_env);
+            note_command(&send, "final pass feed", &vs_cmd);
             match essencoder_runner::StreamedChild::spawn(&mut vs_cmd) {
                 Ok(mut vp) => {
                     pid_slot.lock().unwrap().push(vp.pid());
@@ -1336,7 +1367,7 @@ pub(crate) fn spawn_worker(
                     id_cmd
                         .args(["--ui-language", "en", "--identify", "-J"])
                         .arg(&source);
-                    match run_prep_tool(&mut id_cmd, &prep) {
+                    match run_prep_tool(&mut id_cmd, "mux: source track scan", &prep) {
                         Ok(Some(out)) if out.status.success() => {
                             let tracks = essencoder_core::encode::identify_tracks(
                                 &String::from_utf8_lossy(&out.stdout),
@@ -1505,9 +1536,10 @@ pub(crate) fn spawn_worker(
                     }
                 }
                 if let Some(args) = &mux_built {
-                    match essencoder_runner::StreamedChild::spawn(
-                        Command::new(&mkvmerge).args(args),
-                    ) {
+                    let mut mux_cmd = Command::new(&mkvmerge);
+                    mux_cmd.args(args);
+                    note_command(&send, "mux", &mux_cmd);
+                    match essencoder_runner::StreamedChild::spawn(&mut mux_cmd) {
                         Ok(mut mc) => {
                             pid_slot.lock().unwrap().push(mc.pid());
                             if let Some(stdout) = mc.take_stdout() {
@@ -1635,7 +1667,11 @@ pub(crate) fn spawn_worker(
                         "ENCODER_SETTINGS=".to_string(),
                         stripped.display().to_string(),
                     ];
-                    match run_prep_tool(Command::new(&exe).args(&args), &prep) {
+                    match run_prep_tool(
+                        Command::new(&exe).args(&args),
+                        "privacy strip (WebM)",
+                        &prep,
+                    ) {
                         Ok(Some(st)) if st.status.success() => {
                             // std rename replaces the destination on Windows.
                             if std::fs::rename(&stripped, &output).is_ok() {

@@ -197,7 +197,7 @@ fn stderr_tail(stderr: &[u8]) -> String {
 fn failure_context(ffmpeg: &Path, prep: &Prep, cache_dir: &Path) -> String {
     let mut cmd = Command::new(ffmpeg);
     cmd.args(["-version"]);
-    let version = run_prep_tool(&mut cmd, prep)
+    let version = run_prep_tool(&mut cmd, "audio: ffmpeg -version (diagnostics)", prep)
         .ok()
         .flatten()
         .and_then(|o| {
@@ -462,6 +462,9 @@ fn encode_track(
     let prep = Prep {
         cancel: &req.cancel,
         pids: &req.pids,
+        // Every ffmpeg step of this track lands in the Encode page's
+        // "Commands run this job" card (it can run inside a video job).
+        report: Some(send),
     };
     let stopped = || abort.load(Ordering::Relaxed) || req.cancel.is_cancelled();
     let sig = opuscache::settings_signature(&req.opus, idx);
@@ -476,7 +479,7 @@ fn encode_track(
     let measure = |input: &Path, stream: u32| -> Result<Option<encode::Loudness>, String> {
         let mut cmd = Command::new(&req.ffmpeg);
         cmd.args(encode::loudness_measure_args(input, stream));
-        let out = run_prep_tool(&mut cmd, &prep)
+        let out = run_prep_tool(&mut cmd, &format!("audio track {idx}: loudness"), &prep)
             .map_err(|e| format!("starting the loudness measurement: {e}"))?
             .ok_or_else(|| {
                 drop_flac(&flac, idx, " on cancel", send);
@@ -500,7 +503,7 @@ fn encode_track(
     let started = std::time::Instant::now();
     let mut cmd = Command::new(&req.ffmpeg);
     cmd.args(encode::opus_flac_args(&req.source, idx, &flac));
-    let out = run_prep_tool(&mut cmd, &prep)
+    let out = run_prep_tool(&mut cmd, &format!("audio track {idx}: FLAC"), &prep)
         .map_err(|e| format!("starting the FLAC conversion: {e}"))?
         .ok_or_else(|| {
             drop_flac(&flac, idx, " on cancel", send);
@@ -603,7 +606,7 @@ fn encode_track(
     ));
     // The FLAC is this child's only input, so it ends with it on every path:
     // a spawn error used to leave a multi-gigabyte file until the next pass.
-    let out = match run_prep_tool(&mut cmd, &prep) {
+    let out = match run_prep_tool(&mut cmd, &format!("audio track {idx}: Opus"), &prep) {
         Ok(Some(out)) => out,
         Ok(None) => {
             drop_flac(&flac, idx, " on cancel", send);
@@ -663,9 +666,13 @@ fn run_track_direct(
         t.channels,
         &staged,
     ));
-    let out = run_prep_tool(&mut cmd, prep)
-        .map_err(|e| format!("starting the Opus encoder: {e}"))?
-        .ok_or_else(|| "cancelled".to_string())?;
+    let out = run_prep_tool(
+        &mut cmd,
+        &format!("audio track {idx}: Opus direct (no FLAC)"),
+        prep,
+    )
+    .map_err(|e| format!("starting the Opus encoder: {e}"))?
+    .ok_or_else(|| "cancelled".to_string())?;
     let committed = if out.status.success() {
         opuscache::commit(&req.cache_dir, &req.source, &req.ffmpeg, &sig, &staged)
             .map_err(|e| format!("writing the cache entry: {e}"))

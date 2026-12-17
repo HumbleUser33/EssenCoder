@@ -83,7 +83,7 @@ pub(crate) fn extract_dyn_hdr_layer(
     )));
     let mut cmd = Command::new(exe);
     cmd.args(args);
-    let run = match run_prep_tool(&mut cmd, prep) {
+    let run = match run_prep_tool(&mut cmd, &format!("extract {layer}"), prep) {
         Ok(Some(o)) => o,
         // Cancelled mid-extraction: stop, do not fall through as "no layer".
         // A killed tool can leave a half-written file: it is nobody's cache,
@@ -161,7 +161,7 @@ enum DoviToolRun {
 fn run_dovi_tool(exe: &Path, args: &[&str], prep: &Prep) -> DoviToolRun {
     let mut cmd = Command::new(exe);
     cmd.args(args);
-    match run_prep_tool(&mut cmd, prep) {
+    match run_prep_tool(&mut cmd, &format!("Dolby Vision: {}", args[0]), prep) {
         Ok(Some(o)) => DoviToolRun::Done(o),
         Ok(None) => DoviToolRun::Cancelled,
         Err(err) => DoviToolRun::Failed(format!("could not start dovi_tool: {err}")),
@@ -233,7 +233,7 @@ fn prepare_annexb_input(
     cmd.args(essencoder_core::encode::ffmpeg_hevc_annexb_args(
         source, &hevc,
     ));
-    match run_prep_tool(&mut cmd, prep) {
+    match run_prep_tool(&mut cmd, &format!("extract {layer}: Annex-B copy"), prep) {
         Ok(Some(o)) if o.status.success() && hevc.is_file() => AnnexbInput::Detour(hevc),
         Ok(Some(o)) => {
             let why = String::from_utf8_lossy(&o.stderr)
@@ -513,7 +513,7 @@ pub(crate) fn guard_dovi_crop(
     let run = |args: &[&str]| -> Result<String, String> {
         let mut cmd = Command::new(dovi_tool);
         cmd.args(args);
-        match run_prep_tool(&mut cmd, prep) {
+        match run_prep_tool(&mut cmd, &format!("Dolby Vision: {}", args[0]), prep) {
             Ok(Some(o)) if o.status.success() => {
                 Ok(String::from_utf8_lossy(&o.stdout).into_owned())
             }

@@ -277,8 +277,14 @@ fn index_prime(
     let prep = super::prep::Prep {
         cancel: ctx.cancel,
         pids: ctx.pids,
+        report: Some(&*ctx.send),
     };
-    match super::prep::run_prep_tool_lines(&mut cmd, &prep, on_index_line) {
+    match super::prep::run_prep_tool_lines(
+        &mut cmd,
+        "index prime (vspipe --info)",
+        &prep,
+        on_index_line,
+    ) {
         Ok(Some(out)) => Ok(out),
         Ok(None) => Err(CANCELLED.to_string()),
         Err(err) => Err(format!(
@@ -343,6 +349,7 @@ fn run_fast_pass_single(
         vs_cmd.args(["-c", "y4m"]);
         vs_cmd.arg(vpy);
         vs_cmd.arg("-");
+        super::prep::note_command(&*ctx.send, "fast pass feed", &vs_cmd);
         let mut vp = essencoder_runner::StreamedChild::spawn(&mut vs_cmd)
             .map_err(|e| format!("could not start vspipe for the fast pass: {e}"))?;
         ctx.pids.lock().unwrap().push(vp.pid());
@@ -389,19 +396,20 @@ fn run_fast_pass_single(
         fast_settings.boost.fast_preset_clamped(),
     );
     (ctx.send)(WorkerEvent::EncodeLine(args.join(" ")));
-    let mut child = match essencoder_runner::StreamedChild::spawn_with_stdin(
-        Command::new(ctx.encoder).args(&args),
-        encoder_stdin,
-    ) {
-        Ok(child) => child,
-        Err(err) => {
-            if let Some(mut vp) = vspipe {
-                let _ = vp.kill();
-                let _ = vp.wait();
+    let mut enc_cmd = Command::new(ctx.encoder);
+    enc_cmd.args(&args);
+    super::prep::note_command(&*ctx.send, "fast pass", &enc_cmd);
+    let mut child =
+        match essencoder_runner::StreamedChild::spawn_with_stdin(&mut enc_cmd, encoder_stdin) {
+            Ok(child) => child,
+            Err(err) => {
+                if let Some(mut vp) = vspipe {
+                    let _ = vp.kill();
+                    let _ = vp.wait();
+                }
+                return Err(format!("could not start the encoder: {err}"));
             }
-            return Err(format!("could not start the encoder: {err}"));
-        }
-    };
+        };
     ctx.pids.lock().unwrap().push(child.pid());
 
     if let Some(stdout) = child.take_stdout() {
@@ -544,6 +552,7 @@ fn run_fast_pass_segments(
         vs_cmd.args(["-c", "y4m"]);
         vs_cmd.arg(vpy);
         vs_cmd.arg("-");
+        super::prep::note_command(&*ctx.send, &format!("fast pass feed segment {i}"), &vs_cmd);
         let mut vp = match essencoder_runner::StreamedChild::spawn(&mut vs_cmd) {
             Ok(vp) => vp,
             Err(e) => {
@@ -587,8 +596,11 @@ fn run_fast_pass_segments(
             ),
             fast_settings.boost.fast_preset_clamped(),
         );
+        let mut enc_cmd = Command::new(ctx.encoder);
+        enc_cmd.args(&args);
+        super::prep::note_command(&*ctx.send, &format!("fast pass segment {i}"), &enc_cmd);
         let mut enc = match essencoder_runner::StreamedChild::spawn_with_stdin(
-            Command::new(ctx.encoder).args(&args),
+            &mut enc_cmd,
             vp.take_stdout(),
         ) {
             Ok(enc) => enc,
@@ -861,6 +873,7 @@ fn run_metrics_single(
     cmd.arg("-p");
     cmd.arg(vpy);
     cmd.arg("--");
+    super::prep::note_command(&*ctx.send, "scoring", &cmd);
     let mut child = essencoder_runner::StreamedChild::spawn(&mut cmd)
         .map_err(|e| format!("could not start vspipe for the metrics pass: {e}"))?;
     ctx.pids.lock().unwrap().push(child.pid());
@@ -998,6 +1011,7 @@ fn run_metrics_parallel(
         cmd.arg("-p");
         cmd.arg(vpy);
         cmd.arg("--");
+        super::prep::note_command(&*ctx.send, "scoring worker", &cmd);
         match essencoder_runner::StreamedChild::spawn(&mut cmd) {
             Ok(child) => {
                 ctx.pids.lock().unwrap().push(child.pid());

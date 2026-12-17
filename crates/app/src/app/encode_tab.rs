@@ -45,6 +45,13 @@ pub struct EncodeDoneReport {
     pub warning: Option<String>,
 }
 
+/// One child process a job started: what stage it is and the exact command
+/// line (`WorkerEvent::JobCommand`, the "Commands run this job" card).
+pub struct JobCommand {
+    pub label: String,
+    pub line: String,
+}
+
 /// Everything the shared encode worker needs. The Encode page builds one for
 /// direct and test encodes, the queue builds one per queued job, the
 /// `--headless` CLI mode one from a `jobs.json` file.
@@ -115,6 +122,10 @@ pub struct EncodeState {
     /// The command line the worker actually started the final pass with
     /// (shown in the "Command line" block; empty until an encode ran).
     pub command_line: Option<String>,
+    /// Every child process this job started, in spawn order (the
+    /// "Commands run this job" block): stage label + exact command line.
+    /// Cleared when a job starts, kept after it ends for diagnosis.
+    pub job_commands: Vec<JobCommand>,
     pub started_at: Option<Instant>,
     /// When the *current* progress stage started: the silent preparation
     /// bars count these (`started_at` is the whole job).
@@ -163,6 +174,17 @@ impl EncodeState {
         let overflow = self.encoder_log.len().saturating_sub(400);
         if overflow > 0 {
             self.encoder_log.drain(..overflow);
+        }
+    }
+
+    /// Records one started child for the "Commands run this job" card.
+    /// Bounded like the log: a queue of long Auto-Boost jobs must not grow
+    /// without limit; the newest commands are the interesting ones.
+    pub(super) fn push_job_command(&mut self, label: String, line: String) {
+        self.job_commands.push(JobCommand { label, line });
+        let overflow = self.job_commands.len().saturating_sub(120);
+        if overflow > 0 {
+            self.job_commands.drain(..overflow);
         }
     }
 }
@@ -355,6 +377,40 @@ impl EssenCoderApp {
                         );
                     }
                 }
+            });
+        }
+
+        // ---- commands run this job -----------------------------------------
+        // Every child the job starts reports itself (`WorkerEvent::JobCommand`):
+        // the fast pass and its scoring, the grain analysis, the audio steps,
+        // the prep tools, the mux. Collapsed by default so a normal page stays
+        // quiet; kept after the run (like the last command line) so a finished
+        // job can still be diagnosed line by line - each entry copies as one
+        // paste-able command.
+        if !self.encode.job_commands.is_empty() {
+            let count = self.encode.job_commands.len();
+            ui.collapsing(format!("Commands run this job ({count})"), |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("job_commands_scroll")
+                    .max_height(240.0)
+                    .show(ui, |ui| {
+                        for (i, c) in self.encode.job_commands.iter().enumerate() {
+                            if i > 0 {
+                                ui.separator();
+                            }
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(&c.label).small().strong());
+                                if ui
+                                    .button("Copy")
+                                    .on_hover_text("copy this command line")
+                                    .clicked()
+                                {
+                                    ui.ctx().copy_text(c.line.clone());
+                                }
+                            });
+                            ui.monospace(egui::RichText::new(&c.line).small());
+                        }
+                    });
             });
         }
 
@@ -809,6 +865,7 @@ impl EssenCoderApp {
         self.encode.stage_shown = None;
         self.encode.encoder_log.clear();
         self.encode.command_line = None;
+        self.encode.job_commands.clear();
         self.encode.cancel = Arc::new(Cancel::new());
         self.encode.pids = Arc::new(Mutex::new(Vec::new()));
 
@@ -1065,5 +1122,23 @@ impl EssenCoderApp {
                 size_bytes as f64 / 1e6
             )
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn job_command_history_keeps_the_newest_within_the_cap() {
+        let mut st = EncodeState::default();
+        for i in 0..(120 + 25) {
+            st.push_job_command(format!("stage {i}"), format!("tool --arg {i}"));
+        }
+        assert_eq!(st.job_commands.len(), 120);
+        // Oldest dropped, newest kept (the interesting commands are the last
+        // ones a long queue of jobs ran).
+        assert_eq!(st.job_commands[0].label, "stage 25");
+        assert_eq!(st.job_commands[119].label, "stage 144");
     }
 }

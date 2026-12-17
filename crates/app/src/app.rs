@@ -71,7 +71,14 @@ pub enum WorkerEvent {
     CropPreview(Result<essencoder_core::crop::CroppedFrame, String>),
     EncodeLine(String),
     /// Exact command line of the final pass (for the "Command line" block).
-    CommandLine(Vec<String>),
+    CommandLine(String),
+    /// One child process a job started: its stage label and the exact
+    /// command line, in spawn order (the "Commands run this job" card -
+    /// remote diagnosis without the log file, since 0.6.0).
+    JobCommand {
+        label: String,
+        line: String,
+    },
     EncodeProgress(EncodeProgress),
     /// Progress of an overlapped grain-table pre-analysis: same payload on
     /// its own lane so the UI can stack a second bar under the main one.
@@ -680,8 +687,15 @@ impl EssenCoderApp {
                 WorkerEvent::AudioStarted => self.handle_audio_started(),
                 WorkerEvent::AudioDone(result) => self.handle_audio_done(result),
                 WorkerEvent::EncodeLine(line) => self.encode.push_line(line),
-                WorkerEvent::CommandLine(args) => {
-                    self.encode.command_line = Some(args.join(" "));
+                WorkerEvent::CommandLine(line) => {
+                    // The headline command of the run, and part of the
+                    // command history like every other child.
+                    self.encode
+                        .push_job_command("final pass".to_string(), line.clone());
+                    self.encode.command_line = Some(line);
+                }
+                WorkerEvent::JobCommand { label, line } => {
+                    self.encode.push_job_command(label, line);
                 }
                 WorkerEvent::EncodeProgress(progress) => {
                     // A stage change restarts the stage clock: the silent

@@ -110,6 +110,11 @@ pub(crate) fn run(jobs_path: &Path, cancel_after: Option<u64>) -> i32 {
     loop {
         match rx.recv() {
             Ok(crate::app::WorkerEvent::EncodeLine(line)) => println!("{line}"),
+            // Every child's command line, printed (the e2e suite greps these
+            // to pin what actually ran, and a field run can be read offline).
+            Ok(crate::app::WorkerEvent::JobCommand { label, line }) => {
+                println!("[cmd] {label}: {line}");
+            }
             Ok(crate::app::WorkerEvent::EncodeDone(report)) => {
                 println!(
                     "FINAL ok={} cancelled={} size={} bytes secs={} log={}",
