@@ -33,6 +33,23 @@ pub(crate) fn fmt_secs(total: f64) -> String {
 /// the audio lane's green (theme::lane_grain).
 pub(crate) fn grain_progress_ui(ui: &mut egui::Ui, p: EncodeProgress, width: Option<f32>) {
     let (total, done) = (p.frames_total, p.frames_done);
+    if p.stage == essencoder_core::progress::ProgressStage::GrainScenes {
+        // Scene-cut detection reads the whole source and SvtScdEssential
+        // reports nothing on a pipe (measured v1.0.0): sweep so the lane
+        // visibly works, and say which phase this is - the frame-counted
+        // analysis bar starts after it.
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(90));
+        let frac = (ui.input(|i| i.time) as f32 % 1.5) / 1.5;
+        let mut bar = egui::ProgressBar::new(frac)
+            .text("grain analysis - detecting scene cuts")
+            .fill(theme::lane_grain());
+        if let Some(w) = width {
+            bar = bar.desired_width(w);
+        }
+        ui.add(bar);
+        return;
+    }
     if total == 0 {
         // No counter to build a bar from: plain text (like the main bar).
         ui.label(progress_text(&p, total, done));

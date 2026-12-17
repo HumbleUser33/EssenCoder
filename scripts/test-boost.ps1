@@ -56,6 +56,12 @@ Log ""
 # ---------------------------------------------------------------------------
 # 0. Prerequisites
 # ---------------------------------------------------------------------------
+# Build first: a Test-Path check alone happily runs a binary from BEFORE
+# the last code change (measured 2026-12-17: a scene-cache feature e2e
+# "failed" six ways against a pre-feature exe).
+cargo build --manifest-path (Join-Path $root 'Cargo.toml') 2>&1 |
+    ForEach-Object { if ($_ -is [string] -and $_ -notmatch '^\s*$') { Log "  cargo: $_" } }
+Check ($LASTEXITCODE -eq 0) 'cargo build ok (the suite runs current code)' "exit=$LASTEXITCODE"
 Check (Test-Path $exe) 'EssenCoder.exe built' $exe
 Check (Test-Path $ffmpeg) 'ffmpeg present' $ffmpeg
 $vszip = Join-Path $root 'target\debug\tools\vapoursynth\lib\site-packages\vapoursynth\plugins\vszip\vszip.dll'
@@ -439,7 +445,7 @@ if (-not (Test-Path $fgExe) -or -not (Test-Path $dvClip)) {
         ForEach-Object { Log "  ffmpeg: $_" }
     Check ((Test-Path $grainSrc)) 'grain source cut (60 s 720p)' $grainSrc
     $escG = $grainSrc -replace '\\', '\\'
-    function New-OverlapJob([int]$id, [string]$outPath, [bool]$overlap) {
+    function New-OverlapJob([int]$id, [string]$outPath, [bool]$overlap, [double]$Mult = 1.0) {
         $ov = if ($overlap) { 'true' } else { 'false' }
         $escO = $outPath -replace '\\', '\\'
         @"
@@ -457,7 +463,7 @@ if (-not (Test-Path $fgExe) -or -not (Test-Path $dvClip)) {
         "crf": 30.0,
         "boost": { "enabled": true, "fast_preset": 10, "scoring_jobs": 0, "aggressive": false, "unshackle": false },
         "filters": { "denoise": { "enabled": true }, "resize": { "enabled": true, "width": 640, "height": 360, "kernel": "Spline36", "keep_aspect": false } },
-        "grain": { "mode": "Table", "table_diff": false, "overlap_scoring": $ov }
+        "grain": { "mode": "Table", "table_diff": false, "overlap_scoring": $ov, "fgs_multiplier": $Mult }
       },
       "state": { "state": "queued" }
     }
@@ -508,6 +514,29 @@ if (-not (Test-Path $fgExe) -or -not (Test-Path $dvClip)) {
     Log ("  wall clock: sequential {0:N1} s vs overlapped {1:N1} s" -f $tOff.TotalSeconds, $tOn.TotalSeconds)
     Check ($tOn.TotalSeconds -lt $tOff.TotalSeconds) 'overlap finished earlier'
 
+    # Scene-cut list cache: the detection pass reads the whole source once
+    # (the grain thread's first, invisible phase - the movie-scale reason
+    # the grain bar looks frozen). A RE-analysis - forced here by a new
+    # multiplier, fgtable-* cleared, scenes-*.cfg kept - must reuse the
+    # list and never re-run SvtScdEssential.
+    $sceneFiles = @(Get-ChildItem $grainCacheDir -Filter 'scenes-*.cfg' -ErrorAction SilentlyContinue)
+    Check ($sceneFiles.Count -eq 1) 'scene-cut list cached by the overlap run' "$($sceneFiles.Count) files"
+    Check ($encOvl -match 'detecting scene cuts') 'the cold overlap run detected the scene cuts'
+    Remove-Item (Join-Path $grainCacheDir 'fgtable-*') -Force -ErrorAction SilentlyContinue
+    $outSc = Join-Path $work 'ovl-scene.webm'
+    $jobScFile = Join-Path $work 'ovl-scene.job.json'
+    [IO.File]::WriteAllText($jobScFile, (New-OverlapJob 996 $outSc $true 0.8), $utf8NoBom)
+    cmd /c "`"$exe`" --headless `"$jobScFile`"" 1> (Join-Path $work 'ovl-scene.out.txt') 2> (Join-Path $work 'ovl-scene.err.txt')
+    $codeSc = $LASTEXITCODE
+    $encSc = ((Get-Content (Join-Path $work 'ovl-scene.out.txt') -ErrorAction SilentlyContinue) -join "`n")
+    Check ($codeSc -eq 0 -and $encSc -match 'FINAL ok=true') 're-analysis job ok' "exit=$codeSc"
+    Check ($encSc -match '--multiplier 0.8') 're-analysis really used the new multiplier'
+    Check ($encSc -match 'reusing the cached scene-cut list') 're-analysis reuses the cached scene-cut list'
+    Check ($encSc -notmatch 'detecting scene cuts') 're-analysis skips the detection pass'
+    Check ($encSc -notmatch 'grain: scene cuts') 'SvtScdEssential never starts on the warm run'
+    Check ($encSc -match '--keyframes[^\r\n]*graincache[^\r\n]*scenes-') 'SvtFgEssential gets the cached list from the cache folder'
+    Check (@(Get-ChildItem $grainCacheDir -Filter 'scenes-*.cfg' -ErrorAction SilentlyContinue).Count -eq 1) 'the cached list is not duplicated'
+
     # Cancel during the overlap window: the fast-pass duration read from
     # the ON log + 1 s lands right where scoring and the grain feed run
     # together. One click must end everything without orphans.
@@ -536,8 +565,8 @@ if (-not (Test-Path $fgExe) -or -not (Test-Path $dvClip)) {
             $caught = $encCan -match 'grain feed: vspipe'
             Check ($encCan -match 'FINAL ok=false cancelled=true') "cancel reported as cancelled (try $try)"
             Check ($tCan.TotalSeconds -lt ($after + 60)) "no hung join after the cancel (try $try)" "wall=$([int]$tCan.TotalSeconds)s cancel-after=$after"
-            $strays = @(Get-Process -Name vspipe, SvtFgEssential -ErrorAction SilentlyContinue)
-            Check ($strays.Count -eq 0) "no orphan vspipe/SvtFgEssential after the cancel (try $try)" (($strays | ForEach-Object Name) -join ', ')
+            $strays = @(Get-Process -Name vspipe, SvtFgEssential, SvtScdEssential -ErrorAction SilentlyContinue)
+            Check ($strays.Count -eq 0) "no orphan vspipe/SvtFg/SvtScd after the cancel (try $try)" (($strays | ForEach-Object Name) -join ', ')
             if ($caught) { break }
             Log "  (cancel try $try missed the analysis window: the fast pass ran longer than the measured baseline - retrying)"
             Clear-BothCaches

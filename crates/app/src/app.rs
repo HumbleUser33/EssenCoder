@@ -1029,6 +1029,13 @@ mod tests {
                 stage: ProgressStage::GrainTable,
                 ..Default::default()
             },
+            EncodeProgress {
+                frames_done: 0,
+                frames_total: 0,
+                is_analysis: true,
+                stage: ProgressStage::GrainScenes,
+                ..Default::default()
+            },
         ] {
             app.encode.grain_progress = Some(grain);
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {

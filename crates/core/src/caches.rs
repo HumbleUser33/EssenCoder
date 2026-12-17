@@ -82,7 +82,8 @@ impl CacheKind {
                 "Dolby Vision / HDR10+ extractions, kept so re-encodes skip the extraction"
             }
             CacheKind::Grain => {
-                "film-grain analyses (every frame read once), kept so re-encodes skip the analysis"
+                "film-grain analyses (every frame read once) and their scene-cut lists, kept \
+                 so re-encodes skip the analysis"
             }
             CacheKind::Boost => {
                 "Auto-Boost analyses (per-scene scores + scene list), kept so re-encoding at \
@@ -112,8 +113,8 @@ impl CacheKind {
                  on the next encode that needs them)"
             }
             CacheKind::Grain => {
-                "delete every cached film-grain analysis (it will be re-analysed \
-                 on the next encode that needs it)"
+                "delete every cached film-grain analysis and scene-cut list (they will be \
+                 re-analysed on the next encode that needs them)"
             }
             CacheKind::Boost => {
                 "delete every cached Auto-Boost analysis (the next encode of that \

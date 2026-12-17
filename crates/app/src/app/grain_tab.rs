@@ -196,7 +196,9 @@ impl EssenCoderApp {
                                     .on_hover_text(
                                         "Runs SvtScdEssential first (a fast pre-analysis) so the\n\
                                          grain estimate restarts on every scene cut instead of\n\
-                                         bleeding across it. Slightly longer, more accurate.",
+                                         bleeding across it. Slightly longer, more accurate.\n\
+                                         The list is cached per source: a later re-analysis\n\
+                                         (new Amplitude, cleared table) skips this pass.",
                                     );
                                     ui.end_row();
                                     ui.label("Amplitude");

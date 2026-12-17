@@ -20,6 +20,13 @@
 //! source against the fully filtered (denoised) video and takes an
 //! extra external grainy reference: many more inputs to key on, and it
 //! is rarely re-run - left uncached.
+//!
+//! The scene-cut pre-pass (`SvtScdEssential`, [`scenes_lookup`] /
+//! [`scenes_store`]) is cached separately, under its own key: it reads
+//! the whole source file and depends on nothing but that file and the
+//! detector binary - no geometry, no multiplier. A re-analysis forced
+//! by a new multiplier therefore skips the detection pass entirely and
+//! starts the estimation immediately.
 
 use std::path::{Path, PathBuf};
 
@@ -178,9 +185,77 @@ pub fn store(
     Ok(data)
 }
 
-/// Deletes every cached table and stamp. Returns the number of tables
-/// removed. The folder itself stays (empty): it is the app's own data
-/// folder, not user content.
+/// Signature marker of a scene-cut list entry: those files depend on
+/// the source and the detector only - never on the feed geometry or the
+/// estimation settings (the detector always reads the source file, and
+/// crop/resize/denoise preserve the frame count and order, so the list
+/// stays aligned with the analysed stream).
+const SCENES_SIG: &str = "scenes-v1";
+
+/// Data file name of a scene-cut list: source only (the stamp below
+/// still validates everything before a path is handed out).
+fn scenes_name(source: &Path) -> String {
+    format!(
+        "scenes-{:016x}.cfg",
+        fnv1a64(source.as_os_str().as_encoded_bytes())
+    )
+}
+
+/// Returns the cached scene-cut list when a still-valid entry exists
+/// for this (source, detector) pair; `None` otherwise. Never runs a tool.
+pub fn scenes_lookup(cache_dir: &Path, source: &Path, scd: &Path) -> Option<PathBuf> {
+    let data = cache_dir.join(scenes_name(source));
+    let stamp = std::fs::read_to_string(stamp_path(&data)).ok()?;
+    let entry: Entry = serde_json::from_str(&stamp).ok()?;
+    if entry.signature != SCENES_SIG
+        || !source_matches(&entry, source)
+        || !tools_match(&entry, &[scd])
+    {
+        return None;
+    }
+    data.is_file().then_some(data)
+}
+
+/// Copies a freshly detected scene-cut list into the cache and writes
+/// its stamp (last, so a crash never leaves a trusted half-entry).
+pub fn scenes_store(
+    cache_dir: &Path,
+    source: &Path,
+    scd: &Path,
+    produced: &Path,
+) -> std::io::Result<PathBuf> {
+    let (source_size, secs, nanos) = stamp_of(source)?;
+    let (t_size, t_secs, t_nanos) = stamp_of(scd)?;
+    std::fs::create_dir_all(cache_dir)?;
+    let data = cache_dir.join(scenes_name(source));
+    let tmp = cache_dir.join(format!(
+        "{}.tmp-{}",
+        scenes_name(source),
+        std::process::id()
+    ));
+    std::fs::copy(produced, &tmp)?;
+    std::fs::rename(&tmp, &data)?;
+    let entry = Entry {
+        source: source.to_path_buf(),
+        source_size,
+        source_mtime: (secs, nanos),
+        tools: vec![ToolStamp {
+            path: scd.to_path_buf(),
+            size: t_size,
+            mtime: (t_secs, t_nanos),
+        }],
+        signature: SCENES_SIG.to_string(),
+    };
+    std::fs::write(
+        stamp_path(&data),
+        serde_json::to_vec_pretty(&entry).map_err(std::io::Error::other)?,
+    )?;
+    Ok(data)
+}
+
+/// Deletes every cached table, scene-cut list and stamp. Returns the
+/// number of analysis files removed. The folder itself stays (empty):
+/// it is the app's own data folder, not user content.
 pub fn clear(cache_dir: &Path) -> std::io::Result<usize> {
     let mut removed = 0;
     match std::fs::read_dir(cache_dir) {
@@ -191,10 +266,10 @@ pub fn clear(cache_dir: &Path) -> std::io::Result<usize> {
                     .extension()
                     .map(|s| s.to_string_lossy().to_lowercase())
                     .unwrap_or_default();
-                if !path.is_file() || (ext != "tbl" && ext != "json") {
+                if !path.is_file() || (ext != "tbl" && ext != "json" && ext != "cfg") {
                     continue;
                 }
-                if std::fs::remove_file(&path).is_ok() && ext == "tbl" {
+                if std::fs::remove_file(&path).is_ok() && (ext == "tbl" || ext == "cfg") {
                     removed += 1;
                 }
             }
@@ -388,5 +463,54 @@ mod tests {
         // Data and stamp both gone.
         let left: Vec<_> = std::fs::read_dir(&f.cache).unwrap().flatten().collect();
         assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[test]
+    fn scene_lists_round_trip_under_their_own_key() {
+        let f = fixture("scenes");
+        let cfg = f.tmp.0.join("scenes.cfg");
+        write(&cfg, b"ForceKeyFrames : 0f,240f,480f\n");
+        assert!(scenes_lookup(&f.cache, &f.source, &f.scd).is_none());
+        let cached = scenes_store(&f.cache, &f.source, &f.scd, &cfg).unwrap();
+        assert_eq!(
+            std::fs::read(&cached).unwrap(),
+            b"ForceKeyFrames : 0f,240f,480f\n"
+        );
+        assert_eq!(
+            scenes_lookup(&f.cache, &f.source, &f.scd).as_deref(),
+            Some(cached.as_path())
+        );
+        // The scene list does not care about the table entry (and vice
+        // versa): a table lookup never finds it, a scenes lookup never
+        // finds a table.
+        let sig = analysis_signature("ffms2", 1.0, true);
+        store(&f.cache, &f.source, &[&f.fg, &f.scd], &sig, &table(&f)).unwrap();
+        assert_eq!(clear(&f.cache).unwrap(), 2); // table + scene list
+        let left: Vec<_> = std::fs::read_dir(&f.cache).unwrap().flatten().collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[test]
+    fn a_scene_list_follows_its_source_and_its_detector() {
+        let f = fixture("scenes-change");
+        let cfg = f.tmp.0.join("scenes.cfg");
+        write(&cfg, b"ForceKeyFrames : 0f\n");
+        scenes_store(&f.cache, &f.source, &f.scd, &cfg).unwrap();
+        assert!(scenes_lookup(&f.cache, &f.source, &f.scd).is_some());
+        // The movie behind the path changed (size + mtime): the cuts
+        // may be anywhere else now.
+        write(&f.source, b"different mkv");
+        assert!(scenes_lookup(&f.cache, &f.source, &f.scd).is_none());
+    }
+
+    #[test]
+    fn an_updated_detector_invalidates_its_scene_lists() {
+        let f = fixture("scenes-detector");
+        let cfg = f.tmp.0.join("scenes.cfg");
+        write(&cfg, b"ForceKeyFrames : 0f\n");
+        scenes_store(&f.cache, &f.source, &f.scd, &cfg).unwrap();
+        // The Tools updater replaced SvtScdEssential: its verdict may differ.
+        write(&f.scd, b"scd v2 longer");
+        assert!(scenes_lookup(&f.cache, &f.source, &f.scd).is_none());
     }
 }

@@ -29,6 +29,11 @@ pub enum ProgressStage {
     /// Grain-table pre-analysis: the tool prints nothing per frame, so
     /// there is nothing a progress bar could show.
     GrainTable,
+    /// The scene-cut pre-pass (`SvtScdEssential`) that runs before the
+    /// grain-table estimation: one extra decode pass over the whole
+    /// source file. The tool reports nothing while it runs (measured
+    /// v1.0.0: not a byte on a pipe), so the grain lane sweeps.
+    GrainScenes,
     /// Dynamic HDR metadata extraction (`dovi_tool` / `hdr10plus_tool`).
     /// One silent child process: their progress bars hide themselves when
     /// stderr is a pipe (indicatif, verified with dovi_tool 2.3.4: nothing
@@ -252,6 +257,9 @@ mod tests {
         assert!(!ProgressStage::FastPass.is_pre_stage());
         assert!(!ProgressStage::Scoring.is_pre_stage());
         assert!(!ProgressStage::GrainTable.is_pre_stage());
+        // The scene-cut sweep belongs to the grain lane, not the
+        // preparation lane under it.
+        assert!(!ProgressStage::GrainScenes.is_pre_stage());
         // A pre-stage start is an analysis event with no frame to show.
         let p = stage_start(0, ProgressStage::Indexing);
         assert!(p.is_analysis && p.stage.is_pre_stage() && !p.first_run);

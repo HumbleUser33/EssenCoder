@@ -152,25 +152,103 @@ pub(crate) fn grain_table_pass(g: &mut GrainPass) -> Option<PathBuf> {
     let scenes = if !g.grain.table_diff && g.grain.table_scene_cuts {
         match g.svt_scd {
             Some(scd) => {
-                let cfg = dyn_meta_temp_path(g.encode_out, "grain-scenes-temp.cfg");
-                g.dyn_temps.push(cfg.clone());
-                line("grain table: detecting scene cuts (SvtScdEssential)...".to_string());
-                line(format!(
-                    "grain feed: SvtScdEssential {}",
-                    fgt::scd_args(g.source, &cfg).join(" ")
-                ));
-                let mut scd_cmd = std::process::Command::new(scd);
-                scd_cmd.args(fgt::scd_args(g.source, &cfg));
-                super::prep::note_command(g.send, "grain: scene cuts", &scd_cmd);
-                let r = essencoder_runner::run_capture(&mut scd_cmd);
-                if matches!(&r, Ok(o) if o.status.success()) && cfg.is_file() {
-                    Some(cfg)
+                // The list depends on the source file and the detector
+                // only, so a re-analysis forced by other settings (a new
+                // multiplier, a cleared table cache) skips this extra
+                // full decode pass.
+                if let Some(hit) =
+                    essencoder_core::graincache::scenes_lookup(&cache_dir, g.source, scd)
+                {
+                    line(format!(
+                        "grain table: reusing the cached scene-cut list ({})",
+                        hit.display()
+                    ));
+                    Some(hit)
                 } else {
-                    line(
-                        "scene-cut detection failed - estimating without the keyframe list"
-                            .to_string(),
-                    );
-                    None
+                    let cfg = dyn_meta_temp_path(g.encode_out, "grain-scenes-temp.cfg");
+                    g.dyn_temps.push(cfg.clone());
+                    line("grain table: detecting scene cuts (SvtScdEssential)...".to_string());
+                    line(format!(
+                        "grain feed: SvtScdEssential {}",
+                        fgt::scd_args(g.source, &cfg).join(" ")
+                    ));
+                    // The detector reads the whole source (minutes on a
+                    // movie), so it gets the grain thread's own care:
+                    // registered pid (Cancel kills it), below-normal
+                    // priority next to the scoring, bar phase labelled.
+                    g.progress(essencoder_core::progress::stage_start(
+                        0,
+                        essencoder_core::progress::ProgressStage::GrainScenes,
+                    ));
+                    let mut scd_cmd = std::process::Command::new(scd);
+                    scd_cmd.args(fgt::scd_args(g.source, &cfg));
+                    super::prep::note_command(g.send, "grain: scene cuts", &scd_cmd);
+                    let r = (|| -> std::io::Result<bool> {
+                        let mut child = essencoder_runner::StreamedChild::spawn(&mut scd_cmd)?;
+                        if g.low_priority {
+                            child.set_below_normal_priority();
+                        }
+                        if register_pid(g.pids, g.cancel, child.pid(), &kill_pid_ok) {
+                            let _ = child.kill();
+                            return Ok(false);
+                        }
+                        // Silent on a pipe (measured v1.0.0); drained so
+                        // a chatty or failing run cannot fill the buffer.
+                        let mut out_err = child.take_stderr();
+                        let status = std::thread::scope(|s| {
+                            if let Some(err) = out_err.take() {
+                                s.spawn(move || {
+                                    essencoder_core::lineio::for_each_line(err, |_| {})
+                                });
+                            }
+                            child.wait()
+                        });
+                        let ok = matches!(&status, Ok(st) if st.success()) && cfg.is_file();
+                        status.map(|_| ok)
+                    })();
+                    match r {
+                        Ok(true) => {
+                            let kept = match essencoder_core::graincache::scenes_store(
+                                &cache_dir, g.source, scd, &cfg,
+                            ) {
+                                Ok(p) => Some(p),
+                                Err(err) => {
+                                    line(format!(
+                                        "grain table: could not cache the scene-cut list ({err})"
+                                    ));
+                                    None
+                                }
+                            };
+                            if kept.is_some() {
+                                line(
+                                    "grain table: scene-cut list cached (re-analyses skip the detection pass)"
+                                        .to_string(),
+                                );
+                            }
+                            // Analyse from the cached copy when it exists:
+                            // the job's temp list removes the original.
+                            Some(kept.unwrap_or(cfg))
+                        }
+                        Ok(false) => {
+                            if g.cancel.is_cancelled() {
+                                line(
+                                    "grain table: cancelled during scene-cut detection".to_string(),
+                                );
+                                return None;
+                            }
+                            line(
+                                "scene-cut detection failed - estimating without the keyframe list"
+                                    .to_string(),
+                            );
+                            None
+                        }
+                        Err(err) => {
+                            line(format!(
+                                "scene-cut detection failed ({err}) - estimating without the keyframe list"
+                            ));
+                            None
+                        }
+                    }
                 }
             }
             None => {

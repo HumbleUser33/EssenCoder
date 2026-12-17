@@ -446,8 +446,9 @@ impl EssenCoderApp {
                                                 .map(|n| format!("{n} extraction(s) removed"))
                                         }
                                         essencoder_core::caches::CacheKind::Grain => {
-                                            essencoder_core::graincache::clear(&dir)
-                                                .map(|n| format!("{n} table(s) removed"))
+                                            essencoder_core::graincache::clear(&dir).map(|n| {
+                                                format!("{n} table(s)/scene list(s) removed")
+                                            })
                                         }
                                         essencoder_core::caches::CacheKind::Boost => {
                                             essencoder_core::boostcache::clear(&dir)
