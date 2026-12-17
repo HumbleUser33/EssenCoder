@@ -21,19 +21,30 @@ impl EssenCoderApp {
             {
                 self.rescan(ctx);
             }
-            let check_ready = self.busy.is_none() && !self.scan_busy;
+            let check_ready = self.busy.is_none() && !self.scan_busy && !self.update_check_busy;
+            // While a check runs the button visibly works: disabled and
+            // its label counts dots (the requests go one per tool, so a
+            // silent few seconds read as a dead button on 0.6.0).
+            let check_label = if self.update_check_busy {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(250));
+                let dots = 1 + (ui.input(|i| i.time * 2.0) as usize % 3);
+                format!(
+                    "{} Checking for updates{}",
+                    theme::icon::CLOCK_COUNTER_CLOCKWISE,
+                    ".".repeat(dots)
+                )
+            } else {
+                format!("{} Check for updates", theme::icon::CLOCK_COUNTER_CLOCKWISE)
+            };
             // The page's one primary action: everything else here follows
             // from its answer (see theme::primary_button).
             if ui
-                .add_enabled(
-                    check_ready,
-                    theme::primary_button(
-                        format!("{} Check for updates", theme::icon::CLOCK_COUNTER_CLOCKWISE),
-                        check_ready,
-                    ),
-                )
+                .add_enabled(check_ready, theme::primary_button(check_label, check_ready))
                 .on_hover_text(if self.scan_busy {
                     "waits for the tools/ scan: the plans are computed from its answers"
+                } else if self.update_check_busy {
+                    "GitHub is being asked, one request per tool - the answers land as they arrive"
                 } else {
                     "ask GitHub for newer releases of every tool"
                 })
@@ -194,6 +205,7 @@ impl EssenCoderApp {
                 let mut install_request: Option<UpdatePlan> = None;
                 let mut adopt_request: Option<(String, String)> = None;
                 let checked = self.checked;
+                let check_busy = self.update_check_busy;
 
                 egui::Grid::new("tools_table")
                     .num_columns(4)
@@ -248,46 +260,57 @@ impl EssenCoderApp {
                             }
 
                             // Latest: the pending plan, else the honest check state
-                            // (never the old ambiguous "up to date?").
-                            match plan {
-                                Some(p) => {
-                                    let what = if p.action == "update" {
-                                        "update available"
-                                    } else {
-                                        "not installed yet"
-                                    };
-                                    // Plain text, not the amber accent: measured,
-                                    // the accent sits only 49/441 away from the
-                                    // warning orange (see theme's palette test),
-                                    // and this table shows both kinds of message
-                                    // side by side. The Update button beside it
-                                    // carries the action. The size only shows
-                                    // when a source announced one (the HEAD for
-                                    // the MKVToolNix `.7z` can fail - a fake
-                                    // "(0 MB)" is worse than none).
-                                    let size_part = if p.size > 0 {
-                                        format!(" ({} MB)", p.size / 1_000_000)
-                                    } else {
-                                        String::new()
-                                    };
-                                    ui.label(format!(
-                                        "{}{}",
-                                        essencoder_core::version::short_version(&p.latest_tag),
-                                        size_part
-                                    ))
-                                    .on_hover_text(format!("release {} - {}", p.latest_tag, what));
+                            // (never the old ambiguous "up to date?"). While a
+                            // check is running every row says so: the answers
+                            // arrive one tool at a time, seconds apart.
+                            if check_busy {
+                                ui.colored_label(theme::muted_text(), "checking...")
+                                    .on_hover_text(
+                                        "GitHub is being asked - one request per tool, in order",
+                                    );
+                            } else {
+                                match plan {
+                                    Some(p) => {
+                                        let what = if p.action == "update" {
+                                            "update available"
+                                        } else {
+                                            "not installed yet"
+                                        };
+                                        // Plain text, not the amber accent: measured,
+                                        // the accent sits only 49/441 away from the
+                                        // warning orange (see theme's palette test),
+                                        // and this table shows both kinds of message
+                                        // side by side. The Update button beside it
+                                        // carries the action. The size only shows
+                                        // when a source announced one (the HEAD for
+                                        // the MKVToolNix `.7z` can fail - a fake
+                                        // "(0 MB)" is worse than none).
+                                        let size_part = if p.size > 0 {
+                                            format!(" ({} MB)", p.size / 1_000_000)
+                                        } else {
+                                            String::new()
+                                        };
+                                        ui.label(format!(
+                                            "{}{}",
+                                            essencoder_core::version::short_version(&p.latest_tag),
+                                            size_part
+                                        ))
+                                        .on_hover_text(
+                                            format!("release {} - {}", p.latest_tag, what),
+                                        );
+                                    }
+                                    None if is_busy => {
+                                        ui.label("");
+                                    }
+                                    None if checked => {
+                                        ui.colored_label(theme::ok(), "up to date");
+                                    }
+                                    None => {
+                                        ui.colored_label(theme::muted_text(), "not checked yet")
+                                            .on_hover_text("click 'Check for updates'");
+                                    }
                                 }
-                                None if is_busy => {
-                                    ui.label("");
-                                }
-                                None if checked => {
-                                    ui.colored_label(theme::ok(), "up to date");
-                                }
-                                None => {
-                                    ui.colored_label(theme::muted_text(), "not checked yet")
-                                        .on_hover_text("click 'Check for updates'");
-                                }
-                            };
+                            }
 
                             if is_busy {
                                 let total = plan.map(|p| p.size).unwrap_or(0);

@@ -247,6 +247,12 @@ pub struct EssenCoderApp {
     /// True once a "Check for updates" finished since startup/last re-scan:
     /// the Latest column then says "up to date" instead of "not checked".
     checked: bool,
+    /// A "Check for updates" is running right now: the button reads
+    /// "Checking for updates..." (disabled, animated dots) and every
+    /// Latest column says "checking..." - the requests go one per tool,
+    /// so seconds pass before the first answer, and a click that changed
+    /// nothing visibly read as a dead button (reported on 0.6.0).
+    update_check_busy: bool,
     /// CPU variants published by the encoder repo (for the picker).
     variants: Vec<String>,
     busy: Option<String>,
@@ -323,6 +329,7 @@ impl Default for EssenCoderApp {
             settings,
             plans: Vec::new(),
             checked: false,
+            update_check_busy: false,
             variants: Vec::new(),
             busy: None,
             progress_bytes: 0,
@@ -440,6 +447,10 @@ impl EssenCoderApp {
         let statuses = self.statuses.clone();
         let settings = self.settings.clone();
         let tools_root = essencoder_tools::paths::tools_dir();
+        self.update_check_busy = true;
+        // Yesterday's answers are not today's: the columns say
+        // "checking..." until every tool has been asked again.
+        self.checked = false;
         self.push_log("checking for updates...");
         std::thread::spawn(move || {
             let results =
@@ -626,6 +637,7 @@ impl EssenCoderApp {
                     let count = plans.len();
                     self.plans = plans;
                     self.checked = true;
+                    self.update_check_busy = false;
                     self.push_log(format!("update check finished: {count} tool(s) available"));
                 }
                 WorkerEvent::Progress { bytes } => {
@@ -989,6 +1001,24 @@ mod tests {
             // purpose (epaint asserts they were handled otherwise).
             out.textures_delta.clear();
         }
+    }
+
+    /// The Tools page mid-"Check for updates": the button reads
+    /// "Checking for updates..." (disabled, cycling dots) and every Latest
+    /// column says "checking..." - a click must visibly do something even
+    /// though the GitHub requests answer seconds apart.
+    #[test]
+    fn tools_page_renders_the_update_check_busy_state() {
+        let mut app = EssenCoderApp {
+            update_check_busy: true,
+            ..Default::default()
+        };
+        let ctx = crate::theme::test_context();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let ctx = ui.ctx().clone();
+            app.page(ui, &ctx, Section::Tools);
+        });
+        out.textures_delta.clear();
     }
 
     /// Same, with a source and every option turned on: the pages then show
