@@ -97,17 +97,38 @@ fn mkvtoolnix_release() -> Result<Vec<GhRelease>> {
     let Some((tag, url)) = parse_mkvtoolnix_links(&html) else {
         anyhow::bail!("{page} no longer lists a \"mkvtoolnix-64-bit-<version>.7z\" download");
     };
+    // The page gives no file size, and a plan with size 0 froze the
+    // download bar at 0% (the UI divides by the total - 0.5.0 bug,
+    // roadmap item 57). A HEAD on the derived URL asks the server.
+    let size = head_content_length(&url);
     Ok(vec![GhRelease {
         tag_name: tag.clone(),
         prerelease: false,
         draft: false,
-        // The page gives no file size: the plan UI shows 0, harmless.
         assets: vec![GhAsset {
             name: format!("mkvtoolnix-64-bit-{tag}.7z"),
             browser_download_url: url,
-            size: 0,
+            size: size.unwrap_or(0),
         }],
     }])
+}
+
+/// `Content-Length` of a HEAD response, `None` on any doubt (the caller
+/// degrades to the animated no-total bar). Only ever asked for one file
+/// the app is about to download anyway.
+fn head_content_length(url: &str) -> Option<u64> {
+    let resp = ureq::head(url)
+        .header("User-Agent", USER_AGENT)
+        .call()
+        .ok()?;
+    let value = resp.headers().get("content-length")?.to_str().ok()?;
+    parse_content_length(Some(value.trim()))
+}
+
+/// Pure half of [`head_content_length`]: an absent, unparsable or zero
+/// value is "no size known", never a total to divide a bar by.
+fn parse_content_length(value: Option<&str>) -> Option<u64> {
+    value?.parse::<u64>().ok().filter(|n| *n > 0)
 }
 
 /// Pure half of [`mkvtoolnix_release`]: find `mkvtoolnix-64-bit-<ver>.7z`
@@ -243,6 +264,19 @@ mod tests {
             url,
             "https://mkvtoolnix.download/windows/releases/104.0/mkvtoolnix-64-bit-104.0.7z"
         );
+    }
+
+    #[test]
+    fn content_length_only_counts_a_real_size() {
+        // A HEAD answered with the 24x MB portable archive.
+        assert_eq!(parse_content_length(Some("24222980")), Some(24_222_980));
+        // Absent header, junk, or a zero total: no size known, so the
+        // download bar animates instead of dividing by zero forever.
+        assert_eq!(parse_content_length(None), None);
+        assert_eq!(parse_content_length(Some("")), None);
+        assert_eq!(parse_content_length(Some("n/a")), None);
+        assert_eq!(parse_content_length(Some("0")), None);
+        assert_eq!(parse_content_length(Some("-5")), None);
     }
 
     #[test]

@@ -107,8 +107,10 @@ pub enum Verified {
 impl Verified {
     pub fn label(self) -> &'static str {
         match self {
-            Verified::Pinned => "against the fingerprint shipped with EssenCoder",
-            Verified::Upstream => "against the project's own checksum file",
+            // Read through `Trust::label` ("verified against {…}"): the
+            // wording starts right after "against" (it used to repeat it).
+            Verified::Pinned => "the fingerprint shipped with EssenCoder",
+            Verified::Upstream => "the project's own checksum file",
         }
     }
 }

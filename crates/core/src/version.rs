@@ -38,20 +38,33 @@ pub(crate) fn matches_glob(pattern: &str, name: &str) -> bool {
 }
 
 /// Display-only short form of a release tag: the first `1.2`-style number
-/// in the tag ("FFT3dNeoCL-v1.1" -> "1.1", "v5.1.2" -> "5.1.2"), otherwise
-/// the tag unchanged ("latest", "pgo-build-2026-12-03-2a341eb3a").
+/// in the tag ("FFT3dNeoCL-v1.1" -> "1.1", "v5.1.2" -> "5.1.2", and a
+/// whole leading run: "104.0" -> "104.0", never "4.0"), otherwise the tag
+/// unchanged ("latest", "pgo-build-2026-12-03-2a341eb3a").
 pub fn short_version(tag: &str) -> String {
     let b: Vec<char> = tag.chars().collect();
-    for i in 0..b.len().saturating_sub(2) {
-        if b[i].is_ascii_digit() && b[i + 1] == '.' && b[i + 2].is_ascii_digit() {
+    let mut i = 0;
+    while i < b.len() {
+        if !b[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        // The token starts at a whole run of digits (`104`, not its tail
+        // `4`) - a `digits . digits` match inside a longer number is not
+        // a version boundary.
+        let start = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i + 1 < b.len() && b[i] == '.' && b[i + 1].is_ascii_digit() {
             let mut end = i;
-            while end < b.len() && (b[end].is_ascii_digit() || b[end] == '.') {
+            while end + 1 < b.len() && b[end] == '.' && b[end + 1].is_ascii_digit() {
                 end += 1;
+                while end < b.len() && b[end].is_ascii_digit() {
+                    end += 1;
+                }
             }
-            while end > i && b[end - 1] == '.' {
-                end -= 1;
-            }
-            return b[i..end].iter().collect();
+            return b[start..end].iter().collect();
         }
     }
     tag.to_string()
@@ -128,6 +141,11 @@ mod tests {
         assert_eq!(short_version("v5.1.2"), "5.1.2");
         assert_eq!(short_version("2.3.4"), "2.3.4");
         assert_eq!(short_version("v4.3.1-fgs_hotfix-Essential"), "4.3.1");
+        // Whole leading digit run: MKVToolNix moved to two-part versions
+        // ("104.0"), and the old scanner cut inside the number ("4.0").
+        assert_eq!(short_version("104.0"), "104.0");
+        assert_eq!(short_version("96.0.0"), "96.0.0");
+        assert_eq!(short_version("v10.0"), "10.0");
         // No number: keep the tag verbatim.
         assert_eq!(short_version("latest"), "latest");
         assert_eq!(

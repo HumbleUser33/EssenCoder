@@ -206,6 +206,21 @@ pub fn list_variants(repo: &str, asset_glob: &str) -> Result<Vec<String>> {
     anyhow::bail!("no release asset matches \"{asset_glob}\"")
 }
 
+/// Honest "already up to date" for an installed tool that carries **no**
+/// `.installed.json` - the case of a binary shipped inside the portable
+/// zip (the packager keeps the exe but the app never installed it). Then
+/// the only truth available is the version the probe read from the binary
+/// itself: equal to the release tag's short form means up to date, and no
+/// update may be offered. A version that differs (or is missing) keeps
+/// today's behavior: a plan. The comparison ignores a leading `v`
+/// (`mkvmerge --version` says "v104.0", the page tags it "104.0").
+pub(crate) fn version_matches_tag(version: Option<&str>, tag: &str) -> bool {
+    let Some(version) = version else { return false };
+    let short = essencoder_core::version::short_version(tag);
+    let short = short.trim().trim_start_matches('v');
+    !short.is_empty() && version.trim().trim_start_matches('v') == short
+}
+
 /// Checks every tool against GitHub and returns the applicable plans.
 pub fn plan_updates(
     manifest: &ToolManifest,
@@ -226,12 +241,17 @@ pub fn plan_updates(
                 anyhow::bail!("{}: no release asset matches \"{}\"", id, info.asset_glob);
             };
             let is_installed = status.map(|s| s.installed).unwrap_or(false);
-            if is_installed
-                && installed
-                    .as_ref()
-                    .map(|i| i.tag == release.tag_name)
-                    .unwrap_or(false)
-            {
+            let recorded_match = installed
+                .as_ref()
+                .is_some_and(|i| i.tag == release.tag_name);
+            // No install record to compare the tag against (zip-shipped
+            // binary): fall back to the version the binary reports.
+            let probed_match = installed.is_none()
+                && version_matches_tag(
+                    status.and_then(|s| s.version.as_deref()),
+                    &release.tag_name,
+                );
+            if is_installed && (recorded_match || probed_match) {
                 anyhow::bail!(
                     "{}: already up to date ({})",
                     id,
@@ -431,6 +451,25 @@ mod tests {
         assert_eq!(m.schema_version, MANIFEST_SCHEMA_VERSION);
         assert!(m.tools.contains_key("svt-av1"));
         assert!(m.tools.contains_key("ffmpeg"));
+    }
+
+    #[test]
+    fn zip_shipped_binary_matches_latest_by_probed_version() {
+        // The packaged-zip case (roadmap item 57): no `.installed.json`
+        // next to a zip-shipped exe, so the probe's version is the only
+        // evidence. Real strings: `mkvmerge --version` prints
+        // "mkvmerge v104.0 ('Chimera') 64-bit" -> probe "104.0"; the
+        // download page tags the same release "104.0".
+        assert!(version_matches_tag(Some("104.0"), "104.0"));
+        assert!(version_matches_tag(Some("5.1.2"), "v5.1.2"));
+        assert!(version_matches_tag(Some(" v104.0 "), "104.0"));
+        // A different version must still get its update plan.
+        assert!(!version_matches_tag(Some("94.0.0"), "104.0"));
+        // ffmpeg tags its rolling build "latest": a version proves
+        // nothing there, the plan stays as it was.
+        assert!(!version_matches_tag(Some("8.0.1"), "latest"));
+        // A probe that read nothing keeps the old behavior (a plan).
+        assert!(!version_matches_tag(None, "104.0"));
     }
 
     #[test]

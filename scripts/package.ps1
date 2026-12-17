@@ -112,9 +112,12 @@ if (Test-Path $dup) { Remove-Item $dup -Force }
 # 0.5.0 that is the program writing the final MKV (every track, chapters,
 # the Dolby Vision record). The portable suite's other tools, GUI, locales
 # and docs (~230 MB) never ship - the exe itself is self-contained.
+# `.installed.json` stays with the exe: it is the record that says which
+# release is installed. Deleting it made every first launch of the zip
+# offer an "update" for the newest mkvmerge (0.5.0 bug, roadmap item 57).
 $mtx = Join-Path $appDir "tools\mkvmerge"
 if (Test-Path $mtx) {
-    Get-ChildItem $mtx -Exclude "mkvmerge.exe" | Remove-Item -Recurse -Force
+    Get-ChildItem $mtx -Exclude "mkvmerge.exe", ".installed.json" | Remove-Item -Recurse -Force
     if (-not (Test-Path (Join-Path $mtx "mkvmerge.exe"))) {
         throw "tools\mkvmerge exists but has no mkvmerge.exe"
     }

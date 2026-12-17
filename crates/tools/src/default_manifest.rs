@@ -80,7 +80,7 @@ pub const DEFAULT_MANIFEST_JSON: &str = r#"{
       "version_args": []
     },
     "vship": {
-      "display_name": "VShip (GPU SSIMULACRA2, Auto-Boost scoring)",
+      "display_name": "VShip (GPU SSIMULACRA2, Denoise film analysis)",
       "repo": "codeberg:Line-fr/Vship",
       "binaries": ["libvship.dll"],
       "optional": true,

@@ -48,7 +48,11 @@ impl EssenCoderApp {
                 open_in_explorer(&essencoder_tools::paths::tools_dir());
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label("CPU variant:");
+                // Right-to-left row: the FIRST widget added sits rightmost.
+                // So the combo goes first and its "CPU variant:" title
+                // after it - which reads "CPU variant: [combo]" like every
+                // other labelled control (the 0.5.0 order had the title
+                // to the *right* of the list).
                 let current = self
                     .settings
                     .svt_variant_override
@@ -96,6 +100,7 @@ impl EssenCoderApp {
                     // Pending plans may point at another variant's archive.
                     self.plans.clear();
                 }
+                ui.label("CPU variant:");
             });
         });
         ui.separator();
@@ -256,11 +261,19 @@ impl EssenCoderApp {
                                     // warning orange (see theme's palette test),
                                     // and this table shows both kinds of message
                                     // side by side. The Update button beside it
-                                    // carries the action.
+                                    // carries the action. The size only shows
+                                    // when a source announced one (the HEAD for
+                                    // the MKVToolNix `.7z` can fail - a fake
+                                    // "(0 MB)" is worse than none).
+                                    let size_part = if p.size > 0 {
+                                        format!(" ({} MB)", p.size / 1_000_000)
+                                    } else {
+                                        String::new()
+                                    };
                                     ui.label(format!(
-                                        "{} ({} MB)",
+                                        "{}{}",
                                         essencoder_core::version::short_version(&p.latest_tag),
-                                        p.size / 1_000_000
+                                        size_part
                                     ))
                                     .on_hover_text(format!("release {} - {}", p.latest_tag, what));
                                 }
@@ -278,15 +291,24 @@ impl EssenCoderApp {
 
                             if is_busy {
                                 let total = plan.map(|p| p.size).unwrap_or(0);
-                                let frac = if total > 0 {
-                                    (progress_bytes as f32 / total as f32).min(1.0)
+                                // A known total gives a real fraction; an
+                                // unknown one (HEAD failed on the MKVToolNix
+                                // `.7z`) ANIMATES - a determinate bar stuck
+                                // at 0.0 read as a dead download (0.5.0,
+                                // roadmap item 57). The MB counter is the
+                                // truth either way.
+                                let mut bar = if total > 0 {
+                                    egui::ProgressBar::new(
+                                        (progress_bytes as f32 / total as f32).min(1.0),
+                                    )
                                 } else {
-                                    0.0
+                                    ui.ctx().request_repaint_after(
+                                        std::time::Duration::from_millis(80),
+                                    );
+                                    egui::ProgressBar::new(0.5).animate(true)
                                 };
-                                ui.add(
-                                    egui::ProgressBar::new(frac)
-                                        .text(format!("{:.1} MB", progress_bytes as f64 / 1e6)),
-                                );
+                                bar = bar.text(format!("{:.1} MB", progress_bytes as f64 / 1e6));
+                                ui.add(bar);
                             } else if let Some(p) = plan {
                                 ui.horizontal(|ui| {
                                     let label = if p.action == "update" {
