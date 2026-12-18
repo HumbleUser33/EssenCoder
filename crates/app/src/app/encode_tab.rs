@@ -703,7 +703,14 @@ impl EssenCoderApp {
         // this job runs beside the encoder).
         let ap = &self.encode.audio_pass;
         if ap.running {
-            super::progress_ui::audio_progress_ui(ui, ap.done, ap.total, &ap.label, None);
+            super::progress_ui::audio_progress_ui(
+                ui,
+                ap.done,
+                ap.total,
+                ap.progress,
+                &ap.label,
+                None,
+            );
         }
     }
 

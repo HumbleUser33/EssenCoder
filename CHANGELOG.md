@@ -4,6 +4,12 @@ All notable changes to EssenCoder, newest release first.
 
 ## Unreleased
 
+- **Audio encode with real progress bars**: the FLAC / measure / Opus steps
+  of the Opus audio encode now move continuously with the track's actual
+  position (ffmpeg's live `time=` stats), with the per-track percentages in
+  the label (`1: FLAC 63% · 3: measure 12%`) instead of one jump per step.
+  A track whose container gives no duration keeps the old step bar - never
+  a made-up percentage.
 - **Audio page: a "Dynamics" choice for the Opus re-encode** (MKV jobs):
   **Original** (the default, exactly the sound of every previous release -
   one static gain, the film's own contrast preserved), **Soft** (after the

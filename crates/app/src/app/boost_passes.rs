@@ -278,6 +278,7 @@ fn index_prime(
         cancel: ctx.cancel,
         pids: ctx.pids,
         report: Some(&*ctx.send),
+        progress: None,
     };
     match super::prep::run_prep_tool_lines(
         &mut cmd,

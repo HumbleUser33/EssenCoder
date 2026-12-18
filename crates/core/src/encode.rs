@@ -2399,10 +2399,14 @@ pub fn loudness_measure_af() -> &'static str {
 /// it (`-f null NUL`); its two summaries land on stderr for
 /// [`parse_loudness`]. Track selection uses the absolute ffprobe stream
 /// index, exactly like the mux maps it.
+///
+/// ffmpeg's live stats lines stay ON (only the banner is hidden): they
+/// carry the `time=` position the audio bar turns into a percentage, and
+/// [`parse_loudness`] reads only the `Summary:`/volumedetect blocks, so
+/// the stats lines are noise it never sees.
 pub fn loudness_measure_args(source: &std::path::Path, stream_index: u32) -> Vec<String> {
     vec![
         "-hide_banner".to_string(),
-        "-nostats".to_string(),
         "-i".to_string(),
         source.display().to_string(),
         "-map".to_string(),
@@ -2576,6 +2580,50 @@ pub fn loudness_gain_db(l: &Loudness, target: OpusTarget, never_reduce: bool) ->
         gain_db: gain,
         limit,
     }
+}
+
+/// The position ffmpeg reports on its stats lines: `time=00:01:23.45` ->
+/// `83.45`. ffmpeg rewrites one such line every half
+/// second or so to stderr (they are CR-separated - the line splitter used
+/// here splits CR too), which is what turns a silent child into a real
+/// progress bar: position / total duration = the percentage. `None` for any
+/// other line (including `time=N/A` and a truncated tail).
+pub fn ffmpeg_time_secs(line: &str) -> Option<f64> {
+    let mut rest = line;
+    let after = loop {
+        let (before, tail) = rest.split_once("time=")?;
+        // A word character before `time=` means it is part of a longer word
+        // (`runtime=...` in some tool's text) - not ffmpeg's stats field.
+        if before
+            .chars()
+            .last()
+            .is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
+        {
+            break tail;
+        }
+        rest = tail;
+    };
+    let hms: String = after
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == ':')
+        .collect();
+    if hms.is_empty() {
+        return None; // `time=N/A` and friends
+    }
+    let mut secs = 0.0f64;
+    for p in hms.split(':') {
+        secs = secs * 60.0 + p.parse::<f64>().ok()?;
+    }
+    // The fractional part right after the seconds (`.45`), if present.
+    let frac: String = after[hms.len()..]
+        .chars()
+        .skip(1)
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if !frac.is_empty() && after.as_bytes().get(hms.len()) == Some(&b'.') {
+        secs += frac.parse::<f64>().ok()? / 10f64.powi(frac.len() as i32);
+    }
+    Some(secs)
 }
 
 /// The static gain applied on the way into the encoder. A leading `+` is what
@@ -3910,8 +3958,33 @@ mod tests {
             "{a}"
         );
         assert!(a.ends_with("-f null NUL"), "{a}");
+        // The stats lines must stay: they carry the `time=` position the
+        // audio progress bar reads.
+        assert!(!a.contains("-nostats"), "{a}");
         // No dynamic normalization anywhere in the pipeline any more.
         assert!(!a.contains("loudnorm"), "{a}");
+    }
+
+    #[test]
+    fn ffmpeg_stats_lines_become_positions() {
+        let pos = |s: &str| ffmpeg_time_secs(s).map(|v| (v * 1e6).round() / 1e6);
+        // Real stats line captured from the bundled ffmpeg (CR-separated
+        // stream, each of these is one split line).
+        let line = "frame=    0 fps=0.0 q=0.0 size=  120320KiB time=00:01:23.45 bitrate=11808.0kbits/s speed=8.31x";
+        assert_eq!(pos(line), Some(83.45));
+        assert_eq!(pos("time=01:02:03.00"), Some(3723.0));
+        assert_eq!(pos("time=00:00:00.00"), Some(0.0));
+        // No fraction, and a truncated tail mid-digits still parses.
+        assert_eq!(pos("time=00:10:00"), Some(600.0));
+        assert_eq!(pos("time=00:01:2"), Some(62.0));
+        // `N/A` (no position yet) and plain text are not positions.
+        assert_eq!(ffmpeg_time_secs("time=N/A bitrate=N/A"), None);
+        assert_eq!(ffmpeg_time_secs("size=N/A speed=N/A"), None);
+        assert_eq!(ffmpeg_time_secs(""), None);
+        // A longer word ending in time= (some tool's `runtime=5`) is not
+        // ffmpeg's field - unless a real one follows on the same line.
+        assert_eq!(ffmpeg_time_secs("runtime=12.5"), None);
+        assert_eq!(pos("runtime=12.5 time=00:00:05.00"), Some(5.0));
     }
 
     #[test]

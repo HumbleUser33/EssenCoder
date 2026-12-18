@@ -82,6 +82,10 @@ pub struct Track {
     /// Audio only, Hz.
     pub sample_rate: Option<u32>,
     pub bit_rate_kbps: Option<u64>,
+    /// This stream's own length in seconds when the container reports one
+    /// (Matroska and MP4 do; some MPEG-TS streams do not). The audio pass
+    /// turns ffmpeg's live `time=` positions into a percentage with it.
+    pub duration_secs: Option<f64>,
 }
 
 impl Track {
@@ -412,6 +416,12 @@ fn to_track(s: &RawStream) -> Track {
             .as_deref()
             .and_then(|v| v.parse::<f64>().ok())
             .map(|bps| (bps / 1000.0).round() as u64),
+        // A stream duration of 0 (or unparseable) is no claim at all.
+        duration_secs: s
+            .duration
+            .as_deref()
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|d| *d > 0.0),
     }
 }
 

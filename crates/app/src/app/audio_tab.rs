@@ -433,7 +433,14 @@ fn opus_section_ui(
         );
     });
     if st.running {
-        super::progress_ui::audio_progress_ui(ui, st.done, st.total, &st.label, Some(340.0));
+        super::progress_ui::audio_progress_ui(
+            ui,
+            st.done,
+            st.total,
+            st.progress,
+            &st.label,
+            Some(340.0),
+        );
     } else if let Some(err) = &st.error {
         ui.colored_label(theme::danger(), format!("audio encode failed: {err}"));
     } else if !st.ready.is_empty() {

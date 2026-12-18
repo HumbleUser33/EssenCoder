@@ -98,6 +98,14 @@ pub(crate) struct Prep<'a> {
     /// "Commands run this job" card). `None` for runs that are not part of
     /// an encode job (the Denoise page's auto-fit probe).
     pub report: Option<&'a (dyn Fn(WorkerEvent) + Send + Sync)>,
+    /// Live progress of the child: every ffmpeg-style `time=<position>` stats
+    /// line calls it with the position in seconds (the caller divides by the
+    /// stream's duration - the runner does not know what is being read).
+    /// Set immediately before a run (a `Prep` may serve several children);
+    /// `Some` switches [`run_prep_tool`] from silent capture to line
+    /// streaming, cancel and pid registration unchanged.
+    #[allow(clippy::type_complexity)]
+    pub progress: Option<std::sync::Arc<dyn Fn(f64) + Send + Sync>>,
 }
 
 /// Runs one **silent** preparation tool (`dovi_tool`, `hdr10plus_tool`,
@@ -116,11 +124,28 @@ pub(crate) fn run_prep_tool(
     if let Some(send) = prep.report {
         note_command(send, label, cmd);
     }
-    essencoder_runner::run_capture_cancellable(cmd, prep.cancel, |pid| {
+    let register = |pid: u32| {
         register_pid(prep.pids, prep.cancel, pid, &|p| {
             essencoder_runner::kill_pid(p).is_ok()
         })
-    })
+    };
+    if let Some(prog) = prep.progress.clone() {
+        // A progress listener wants ffmpeg's stats lines: stream them, feed
+        // the positions, and let the same wait/kill path collect the child.
+        // The stats lines carry no other useful output, so nothing else of
+        // the line has to survive (the capture variant never streams).
+        return essencoder_runner::run_capture_cancellable_lines(
+            cmd,
+            prep.cancel,
+            register,
+            move |line| {
+                if let Some(secs) = essencoder_core::encode::ffmpeg_time_secs(&line) {
+                    prog(secs);
+                }
+            },
+        );
+    }
+    essencoder_runner::run_capture_cancellable(cmd, prep.cancel, register)
 }
 
 /// [`run_prep_tool`] that also sees the tool's stderr **lines live**: used
@@ -151,6 +176,36 @@ pub(crate) fn run_prep_tool_lines(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The audio stage's contract end to end: an ffmpeg-style stats line
+    /// written on a real child's stderr reaches the progress hook as
+    /// seconds (this is what switches `run_prep_tool` to line streaming).
+    #[test]
+    fn a_childs_time_line_reaches_the_progress_hook() {
+        use std::sync::Arc;
+        let seen: Arc<Mutex<Vec<f64>>> = Arc::new(Mutex::new(Vec::new()));
+        let hook = {
+            let seen = seen.clone();
+            Arc::new(move |secs: f64| seen.lock().unwrap().push(secs))
+        };
+        let cancel = Cancel::new();
+        let pids: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+        let prep = Prep {
+            cancel: &cancel,
+            pids: &pids,
+            report: None,
+            progress: Some(hook),
+        };
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "echo frame= 0 time=00:01:23.45 speed=1x 1>&2"]);
+        let out = run_prep_tool(&mut cmd, "progress probe", &prep)
+            .unwrap()
+            .expect("not cancelled");
+        assert!(out.status.success(), "cmd echo to stderr failed");
+        let got = seen.lock().unwrap().clone();
+        assert_eq!(got.len(), 1, "one stats line, one position: {got:?}");
+        assert!((got[0] - 83.45).abs() < 1e-6, "got {got:?}");
+    }
 
     #[test]
     fn register_pid_self_kills_when_cancel_arrives_at_registration() {

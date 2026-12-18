@@ -66,15 +66,20 @@ pub(crate) fn grain_progress_ui(ui: &mut egui::Ui, p: EncodeProgress, width: Opt
 
 /// The audio lane's bar: the standalone Opus encode (Audio page) or the
 /// one a video job runs beside the encoder. Steps are the per-track stages
-/// (FLAC / gain / Opus), so the label carries the track.
+/// (FLAC / measure / Opus), so the label carries the track. `progress` is
+/// the pass's live fraction (ffmpeg positions, see `audio_pass`); 0.0
+/// means "not known yet" and the bar falls back to done/total steps.
 pub(crate) fn audio_progress_ui(
     ui: &mut egui::Ui,
     done: usize,
     total: usize,
+    progress: f64,
     label: &str,
     width: Option<f32>,
 ) {
-    let fraction = if total == 0 {
+    let fraction = if progress > 0.0 {
+        (progress as f32).clamp(0.02, 1.0)
+    } else if total == 0 {
         0.05
     } else {
         (done as f32 / total as f32).clamp(0.02, 1.0)

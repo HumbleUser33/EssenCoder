@@ -104,10 +104,12 @@ pub enum WorkerEvent {
     /// The auto fitting ended (Ok = a decision, Err = why not).
     AutofitDone(Result<autofit_pass::AutofitReport, String>),
     /// The Opus audio encode is running (a video job started it, or the
-    /// Audio page bar is already shown): step done/total + what runs.
+    /// Audio page bar is already shown): step done/total, the live
+    /// fraction of the whole pass (0.0 = unknown, step bar) and what runs.
     AudioProgress {
         done: usize,
         total: usize,
+        progress: f64,
         label: String,
     },
     /// A video job started the audio pass itself (the Encode page lane).
@@ -693,8 +695,13 @@ impl EssenCoderApp {
                     self.handle_autofit_progress(done, total, label);
                 }
                 WorkerEvent::AutofitDone(result) => self.handle_autofit_done(result),
-                WorkerEvent::AudioProgress { done, total, label } => {
-                    self.handle_audio_progress(done, total, label);
+                WorkerEvent::AudioProgress {
+                    done,
+                    total,
+                    progress,
+                    label,
+                } => {
+                    self.handle_audio_progress(done, total, progress, label);
                 }
                 WorkerEvent::AudioStarted => self.handle_audio_started(),
                 WorkerEvent::AudioDone(result) => self.handle_audio_done(result),
@@ -1236,6 +1243,7 @@ mod tests {
                 channels: Some(6),
                 sample_rate: Some(48_000),
                 bit_rate_kbps: Some(3891),
+                duration_secs: Some(5803.9),
             }],
             subtitles: vec![
                 Track {
@@ -1326,11 +1334,13 @@ mod tests {
             },
         };
         // Audio pass mid-run: the Audio page bar + the Encode page's
-        // audio lane draw (the page and the job share this state).
+        // audio lane draw (the page and the job share this state). The
+        // label carries the per-track live percentages.
         app.encode.audio_pass.running = true;
         app.encode.audio_pass.done = 2;
         app.encode.audio_pass.total = 6;
-        app.encode.audio_pass.label = "audio track 1 of 2: converting to FLAC".to_string();
+        app.encode.audio_pass.progress = 0.41;
+        app.encode.audio_pass.label = "1: FLAC 63%  4: measure 12%".to_string();
         // Subtitles page in Select mode: the first source subtitle ticked
         // with a delay, and one external file added, so the checkboxes, the
         // delay widget and the file row all draw.

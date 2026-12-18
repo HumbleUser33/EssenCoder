@@ -406,12 +406,18 @@ impl EssenCoderApp {
                             ui,
                             ap.done,
                             ap.total,
+                            ap.progress,
                             &ap.label,
                             Some(width),
                         );
                     } else {
                         super::progress_ui::audio_progress_ui(
-                            ui, ap.done, ap.total, &ap.label, None,
+                            ui,
+                            ap.done,
+                            ap.total,
+                            ap.progress,
+                            &ap.label,
+                            None,
                         );
                     }
                 });

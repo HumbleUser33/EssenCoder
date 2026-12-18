@@ -267,21 +267,23 @@ pub(crate) fn spawn_worker(
                                 // step, which track, what the FLAC cost and
                                 // what removing it freed) are exactly what a
                                 // field report needs afterwards.
-                                let send = |ev: WorkerEvent| {
-                                    match &ev {
-                                        WorkerEvent::EncodeLine(msg) => log_ev.line(msg),
-                                        WorkerEvent::CommandLine(line) => {
-                                            log_ev.line(&format!("command [final pass]: {line}"));
+                                let send: Arc<dyn Fn(WorkerEvent) + Send + Sync> =
+                                    Arc::new(move |ev: WorkerEvent| {
+                                        match &ev {
+                                            WorkerEvent::EncodeLine(msg) => log_ev.line(msg),
+                                            WorkerEvent::CommandLine(line) => {
+                                                log_ev
+                                                    .line(&format!("command [final pass]: {line}"));
+                                            }
+                                            WorkerEvent::JobCommand { label, line } => {
+                                                log_ev.line(&format!("command [{label}]: {line}"));
+                                            }
+                                            _ => {}
                                         }
-                                        WorkerEvent::JobCommand { label, line } => {
-                                            log_ev.line(&format!("command [{label}]: {line}"));
-                                        }
-                                        _ => {}
-                                    }
-                                    tx_ev.send(ev).ok();
-                                    ctx_ev.request_repaint();
-                                };
-                                let result = audio_pass::run(&req, &send);
+                                        tx_ev.send(ev).ok();
+                                        ctx_ev.request_repaint();
+                                    });
+                                let result = audio_pass::run(&req, send.clone());
                                 if let Err(why) = &result {
                                     // Through `send`: the file AND the window
                                     // (a failed audio pass must not be
@@ -470,6 +472,7 @@ pub(crate) fn spawn_worker(
             cancel: &cancel,
             pids: &pid_slot,
             report: Some(&send),
+            progress: None,
         };
         let hdrcache_dir =
             essencoder_core::caches::CacheKind::Metadata.dir(&essencoder_tools::paths::data_dir());

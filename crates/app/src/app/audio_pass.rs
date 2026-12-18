@@ -25,7 +25,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use eframe::egui;
@@ -55,6 +55,9 @@ pub(crate) struct AudioPassTrack {
     pub channels: Option<u32>,
     pub language: Option<String>,
     pub title: Option<String>,
+    /// This track's length in seconds when the probe reported one: the
+    /// denominator of the live percentage (None keeps the step-only bar).
+    pub duration_secs: Option<f64>,
 }
 
 impl AudioPassTrack {
@@ -115,6 +118,11 @@ fn wanted(
             channels: src.channels,
             language: src.language.clone(),
             title: src.title.clone(),
+            // A movie's audio track is as long as the movie: the container
+            // duration is an honest fallback when the stream has none.
+            duration_secs: src
+                .duration_secs
+                .or((info.duration_secs > 0.0).then_some(info.duration_secs)),
         });
     }
     if tracks.is_empty() {
@@ -270,73 +278,161 @@ fn target_words(target: OpusTarget) -> String {
 }
 
 /// The one bar a parallel pass drives: the sum of every track's stages,
-/// with a text naming what each track is doing right now. Cancel is not
+/// with a text naming what each track is doing right now - and a real
+/// percentage inside: every track's running stage reports its position
+/// (ffmpeg's `time=` stats, see `PassProgress::frac`), so the bar follows
+/// the actual encode instead of jumping once per stage. Cancel is not
 /// involved - the children of all tracks share the caller's pid slot.
 struct PassProgress {
-    done: AtomicUsize,
-    total: AtomicUsize,
-    /// (stream index, current step) - the bar's label.
-    lanes: Mutex<Vec<(u32, &'static str)>>,
+    total: usize,
+    lanes: Mutex<Vec<PassLane>>,
+    send: Arc<dyn Fn(WorkerEvent) + Send + Sync>,
+}
+
+/// One track's slice of the bar.
+struct PassLane {
+    idx: u32,
+    step: &'static str,
+    /// The track's length in seconds (None = no live percentage, the
+    /// stage jumps as a whole).
+    duration: Option<f64>,
+    /// 0..1 position inside the running stage; 0.0 while waiting or done.
+    frac: f64,
+    /// Stages this track has finished (their sum over the lanes is the
+    /// honest done - a stage counts when it ENDS).
+    stages: usize,
+}
+
+/// A lane step the bar treats as activity (a running stage, not waiting
+/// and not finished).
+fn lane_active(step: &'static str) -> bool {
+    step != LANE_WAIT && step != LANE_DONE
 }
 
 impl PassProgress {
-    fn new(lanes: Vec<(u32, &'static str)>, total: usize) -> Self {
+    fn new(
+        lanes: Vec<(u32, Option<f64>, &'static str)>,
+        total: usize,
+        send: Arc<dyn Fn(WorkerEvent) + Send + Sync>,
+    ) -> Self {
         Self {
-            done: AtomicUsize::new(0),
-            total: AtomicUsize::new(total),
-            lanes: Mutex::new(lanes),
+            total,
+            lanes: Mutex::new(
+                lanes
+                    .into_iter()
+                    .map(|(idx, duration, step)| PassLane {
+                        idx,
+                        step,
+                        duration,
+                        frac: 0.0,
+                        stages: 0,
+                    })
+                    .collect(),
+            ),
+            send,
         }
     }
 
-    /// `step` is what the track is starting, `counted` whether it is a
-    /// stage the bar knows about: the relay's fallback measurement widens
-    /// the bar by one instead of lying about the progress. A poisoned
-    /// lanes list only costs the label.
-    fn step(
-        &self,
-        send: &(dyn Fn(WorkerEvent) + Send + Sync),
-        stream_index: u32,
-        step: &'static str,
-        counted: bool,
-    ) {
-        if counted {
-            self.done.fetch_add(1, Ordering::Relaxed);
-        }
-        let label = {
-            let mut lanes = self
-                .lanes
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(lane) = lanes.iter_mut().find(|(i, _)| *i == stream_index) {
-                lane.1 = step;
-            }
-            lanes
-                .iter()
-                .map(|(i, s)| format!("{i}: {s}"))
-                .collect::<Vec<_>>()
-                .join("  ")
-        };
-        send(WorkerEvent::AudioProgress {
-            done: self.done.load(Ordering::Relaxed),
-            total: self.total.load(Ordering::Relaxed),
+    /// The event for the bar: done = finished stages (integers stay for
+    /// the fallback readers), progress = finished + the live fractions of
+    /// the running stages, so parallel tracks add up honestly. A poisoned
+    /// lanes list only costs one repaint.
+    fn emit(&self, lanes: &[PassLane]) {
+        let done: usize = lanes.iter().map(|l| l.stages).sum();
+        let live: f64 = lanes
+            .iter()
+            .filter(|l| lane_active(l.step))
+            .map(|l| l.frac)
+            .sum();
+        let label = lanes
+            .iter()
+            .map(|l| {
+                if lane_active(l.step) && l.frac > 0.0 {
+                    format!("{}: {} {:.0}%", l.idx, l.step, l.frac * 100.0)
+                } else {
+                    format!("{}: {}", l.idx, l.step)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("  ");
+        let progress = ((done as f64 + live) / self.total as f64).clamp(0.0, 1.0);
+        (self.send)(WorkerEvent::AudioProgress {
+            done,
+            total: self.total,
             label,
+            progress,
         });
     }
 
-    /// A track finished: its label says so (the stage it ended with was
-    /// already counted by the step that started it).
-    fn finish(&self, send: &(dyn Fn(WorkerEvent) + Send + Sync), stream_index: u32) {
-        self.step(send, stream_index, LANE_DONE, false);
+    /// `step` is what the track is starting; the stage it leaves counts as
+    /// finished right here (its fraction already carried the bar to ~100 %
+    /// of that stage). The relay's extra measurement needs no widening: a
+    /// track walks the same number of counted stages either way.
+    fn step(&self, stream_index: u32, step: &'static str) {
+        let Ok(mut lanes) = self.lanes.lock() else {
+            return;
+        };
+        if let Some(lane) = lanes.iter_mut().find(|l| l.idx == stream_index) {
+            if lane_active(lane.step) {
+                lane.stages += 1;
+            }
+            lane.step = step;
+            lane.frac = 0.0;
+        }
+        self.emit(&lanes);
+    }
+
+    /// Live position of the track's running stage: `secs` read from an
+    /// ffmpeg stats line. Sends only on real movement (ffmpeg reports
+    /// ~2 lines/s per child; four tracks would repaint the window 8x/s
+    /// for nothing).
+    fn frac(&self, stream_index: u32, secs: f64) {
+        let Ok(mut lanes) = self.lanes.lock() else {
+            return;
+        };
+        let Some(lane) = lanes.iter_mut().find(|l| l.idx == stream_index) else {
+            return;
+        };
+        if !lane_active(lane.step) {
+            return; // the child outlived its stage (cancel paths): nothing to place
+        }
+        let Some(dur) = lane.duration.filter(|d| *d > 0.0) else {
+            return; // no known length: this stage moves as a whole
+        };
+        let p = (secs / dur).clamp(0.0, 0.995);
+        if (p - lane.frac).abs() < 0.003 {
+            return;
+        }
+        lane.frac = p;
+        self.emit(&lanes);
+    }
+
+    /// The live-progress hook for the next child of `stream_index`: every
+    /// ffmpeg `time=` position it prints becomes this lane's percentage.
+    /// Set on [`Prep::progress`] right before the child starts (a `Prep`
+    /// serves all stages of the track in turn).
+    fn watch(self: &Arc<Self>, stream_index: u32) -> Option<Arc<dyn Fn(f64) + Send + Sync>> {
+        let me = self.clone();
+        Some(Arc::new(move |secs| me.frac(stream_index, secs)))
+    }
+
+    /// A track finished: its label says so (the stage it ended with is
+    /// counted by the very transition into `done`).
+    fn finish(&self, stream_index: u32) {
+        self.step(stream_index, LANE_DONE);
     }
 }
 
 /// Runs the whole pass (all chosen non-Opus tracks) synchronously: the
 /// tracks cook **in parallel**, each one through [`encode_track`].
 /// Progress goes through `send` as `AudioProgress`; the caller reports
-/// the end (`AudioDone`) so one wrapper covers page and job.
+/// the end (`AudioDone`) so one wrapper covers page and job. The sender
+/// is a shared handle because the live progress of every ffmpeg child
+/// (its `time=` stats lines, see `encode::ffmpeg_time_secs`) reaches the
+/// bar through the same channel.
 pub(crate) fn run(
     req: &AudioPassReq,
-    send: &(dyn Fn(WorkerEvent) + Send + Sync),
+    send: Arc<dyn Fn(WorkerEvent) + Send + Sync>,
 ) -> Result<Vec<OpusTrack>, String> {
     sweep_stale(&req.cache_dir);
     let mut ready: Vec<OpusTrack> = Vec::new();
@@ -368,13 +464,14 @@ pub(crate) fn run(
     }
     // What each track walks: the FLAC copy, the measurement over it (when a
     // gain is wanted), then the Opus encode.
-    let pp = PassProgress::new(
+    let pp = Arc::new(PassProgress::new(
         missing
             .iter()
-            .map(|t| (t.stream_index, LANE_WAIT))
+            .map(|t| (t.stream_index, t.duration_secs, LANE_WAIT))
             .collect(),
         missing.len() * (2 + usize::from(req.opus.normalize)),
-    );
+        send.clone(),
+    ));
     // A track that fails ends the pass, so its siblings must stop at their
     // next checkpoint instead of finishing a whole movie for nothing. This
     // is NOT the user's Cancel (that lives on `req.cancel` and belongs to
@@ -386,6 +483,7 @@ pub(crate) fn run(
     // The workers capture these by reference (`move` closures would take
     // the locals into the first worker).
     let pp = &pp;
+    let send = &send;
     let abort = &abort;
     std::thread::scope(|scope| {
         let mut handles: Vec<std::thread::ScopedJoinHandle<'_, Result<OpusTrack, String>>> =
@@ -401,7 +499,7 @@ pub(crate) fn run(
             if abort.load(Ordering::Relaxed) || req.cancel.is_cancelled() {
                 break;
             }
-            handles.push(scope.spawn(move || encode_track(t, req, pp, send, abort)));
+            handles.push(scope.spawn(move || encode_track(t, req, pp, &**send, abort)));
         }
         for h in handles {
             results.push(
@@ -457,17 +555,20 @@ fn drop_flac(flac: &Path, idx: u32, note: &str, send: &(dyn Fn(WorkerEvent) + Se
 fn encode_track(
     t: &AudioPassTrack,
     req: &AudioPassReq,
-    pp: &PassProgress,
+    pp: &Arc<PassProgress>,
     send: &(dyn Fn(WorkerEvent) + Send + Sync),
     abort: &AtomicBool,
 ) -> Result<OpusTrack, String> {
     let idx = t.stream_index;
-    let prep = Prep {
+    let mut prep = Prep {
         cancel: &req.cancel,
         pids: &req.pids,
         // Every ffmpeg step of this track lands in the Encode page's
         // "Commands run this job" card (it can run inside a video job).
         report: Some(send),
+        // The stage hooks below: set right before each child, so its
+        // ffmpeg `time=` stats drive this track's live percentage.
+        progress: None,
     };
     let stopped = || abort.load(Ordering::Relaxed) || req.cancel.is_cancelled();
     let sig = opuscache::settings_signature(&req.opus, idx);
@@ -479,30 +580,32 @@ fn encode_track(
     // One loudness reading over `input`: stream `0` for the single-stream
     // FLAC, the source's own index when there is no FLAC. `None` is a
     // result, not an error (see the module's policy above).
-    let measure = |input: &Path, stream: u32| -> Result<Option<encode::Loudness>, String> {
-        let mut cmd = Command::new(&req.ffmpeg);
-        cmd.args(encode::loudness_measure_args(input, stream));
-        let out = run_prep_tool(&mut cmd, &format!("audio track {idx}: loudness"), &prep)
-            .map_err(|e| format!("starting the loudness measurement: {e}"))?
-            .ok_or_else(|| {
-                drop_flac(&flac, idx, " on cancel", send);
-                "cancelled".to_string()
-            })?;
-        if !out.status.success() {
-            return Err(format!(
-                "loudness measurement failed on track {idx} ({})",
-                stderr_tail(&out.stderr)
-            ));
-        }
-        Ok(encode::parse_loudness(&String::from_utf8_lossy(
-            &out.stderr,
-        )))
-    };
+    let measure =
+        |input: &Path, stream: u32, prep: &Prep| -> Result<Option<encode::Loudness>, String> {
+            let mut cmd = Command::new(&req.ffmpeg);
+            cmd.args(encode::loudness_measure_args(input, stream));
+            let out = run_prep_tool(&mut cmd, &format!("audio track {idx}: loudness"), prep)
+                .map_err(|e| format!("starting the loudness measurement: {e}"))?
+                .ok_or_else(|| {
+                    drop_flac(&flac, idx, " on cancel", send);
+                    "cancelled".to_string()
+                })?;
+            if !out.status.success() {
+                return Err(format!(
+                    "loudness measurement failed on track {idx} ({})",
+                    stderr_tail(&out.stderr)
+                ));
+            }
+            Ok(encode::parse_loudness(&String::from_utf8_lossy(
+                &out.stderr,
+            )))
+        };
     // 1. FLAC first: ONE decode of the source, a copy with nothing applied
     //    to it - which is what lets the measurement read the exact samples
     //    the encoder will get (see `encode::loudness_measure_af` for why the
     //    measurement cannot ride on this write).
-    pp.step(send, idx, LANE_FLAC, true);
+    pp.step(idx, LANE_FLAC);
+    prep.progress = pp.watch(idx);
     let started = std::time::Instant::now();
     let mut cmd = Command::new(&req.ffmpeg);
     cmd.args(encode::opus_flac_args(&req.source, idx, &flac));
@@ -512,6 +615,9 @@ fn encode_track(
             drop_flac(&flac, idx, " on cancel", send);
             "cancelled".to_string()
         })?;
+    // The child is over: no later tool (the failure context below) may
+    // report positions as if it were this stage.
+    prep.progress = None;
     let flac_ok = out.status.success();
     // Every stage logs its own duration: on a machine where the audio pass
     // runs longer than the video encode, this is what tells which step and
@@ -550,9 +656,12 @@ fn encode_track(
         } else {
             (req.source.as_path(), idx, LANE_MEASURE_SRC)
         };
-        pp.step(send, idx, lane, true);
+        pp.step(idx, lane);
+        prep.progress = pp.watch(idx);
         let started = std::time::Instant::now();
-        match measure(input, stream)? {
+        let reading = measure(input, stream, &prep)?;
+        prep.progress = None;
+        match reading {
             Some(l) => {
                 let plan = encode::loudness_gain_db(&l, req.opus.target, req.opus.never_reduce);
                 gain_db = (plan.gain_db != 0.0).then_some(plan.gain_db);
@@ -613,14 +722,15 @@ fn encode_track(
     // 3. Opus, the one gain and the downmix applied on the way in: from the
     //    FLAC when it exists, straight from the source after a relay.
     if !flac_ok {
-        pp.step(send, idx, LANE_OPUS_DIRECT, true);
-        return run_track_direct(t, req, &prep, send, pp, gain_db, &relay_note);
+        pp.step(idx, LANE_OPUS_DIRECT);
+        prep.progress = pp.watch(idx);
+        return run_track_direct(t, req, &prep, pp, gain_db, &relay_note);
     }
-    pp.step(send, idx, LANE_OPUS, true);
+    pp.step(idx, LANE_OPUS);
+    prep.progress = pp.watch(idx);
     let started = std::time::Instant::now();
     let mut cmd = Command::new(&req.ffmpeg);
-    let enc_args =
-        encode::opus_encode_args(&flac, &staged, &req.opus, t.channels, gain_db);
+    let enc_args = encode::opus_encode_args(&flac, &staged, &req.opus, t.channels, gain_db);
     cmd.args(&enc_args);
     // The FLAC is this child's only input, so it ends with it on every path:
     // a spawn error used to leave a multi-gigabyte file until the next pass.
@@ -650,7 +760,7 @@ fn encode_track(
         "audio: track {idx} Opus written in {:.1} s",
         started.elapsed().as_secs_f64()
     )));
-    pp.finish(send, idx);
+    pp.finish(idx);
     Ok(OpusTrack {
         stream_index: idx,
         path,
@@ -660,14 +770,13 @@ fn encode_track(
 /// The relay of a track whose FLAC write failed: one ffmpeg run from the
 /// source straight into the staged cache file, with the same gain and the
 /// same libopus settings as the normal path - and never a multi-GB
-/// intermediate.
-#[allow(clippy::too_many_arguments)] // the track, its context and the progress plumbing
+/// intermediate. Its progress hook is the caller's `prep` (already
+/// pointing at this track's `Opus (direct)` lane).
 fn run_track_direct(
     t: &AudioPassTrack,
     req: &AudioPassReq,
     prep: &Prep,
-    send: &(dyn Fn(WorkerEvent) + Send + Sync),
-    pp: &PassProgress,
+    pp: &Arc<PassProgress>,
     gain_db: Option<f64>,
     flac_why: &str,
 ) -> Result<OpusTrack, String> {
@@ -701,7 +810,7 @@ fn run_track_direct(
         ))
     };
     let path = committed?;
-    pp.finish(send, idx);
+    pp.finish(idx);
     Ok(OpusTrack {
         stream_index: idx,
         path,
@@ -742,6 +851,10 @@ pub(crate) struct AudioPassState {
     pub running: bool,
     pub done: usize,
     pub total: usize,
+    /// Live fraction 0..1 of the whole pass (sum of the tracks' finished
+    /// stages + their running-stage percentages). 0.0 until the first
+    /// event - the bar then falls back to done/total steps.
+    pub progress: f64,
     pub label: String,
     pub error: Option<String>,
     /// Finished tracks of the last pass (page or job - the mux reads
@@ -856,17 +969,18 @@ impl EssenCoderApp {
         st.running = true;
         st.done = 0;
         st.total = 0;
+        st.progress = 0.0;
         st.label = "starting...".to_string();
         st.ready.clear();
         st.sig = sig;
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let send = |ev: WorkerEvent| {
+            let send: Arc<dyn Fn(WorkerEvent) + Send + Sync> = Arc::new(move |ev| {
                 tx.send(ev).ok();
                 ctx.request_repaint();
-            };
-            let result = run(&req, &send);
+            });
+            let result = run(&req, send.clone());
             *slot.result.lock().unwrap() = Some(result.clone());
             send(WorkerEvent::AudioDone(result));
         });
@@ -889,14 +1003,22 @@ impl EssenCoderApp {
     pub(super) fn handle_audio_started(&mut self) {
         let st = &mut self.encode.audio_pass;
         st.running = true;
+        st.progress = 0.0;
         st.error = None;
     }
 
-    pub(super) fn handle_audio_progress(&mut self, done: usize, total: usize, label: String) {
+    pub(super) fn handle_audio_progress(
+        &mut self,
+        done: usize,
+        total: usize,
+        progress: f64,
+        label: String,
+    ) {
         let st = &mut self.encode.audio_pass;
         st.running = true;
         st.done = done;
         st.total = total;
+        st.progress = progress;
         st.label = label;
     }
 
@@ -991,6 +1113,7 @@ mod tests {
                     channels: Some(6),
                     language: Some("eng".into()),
                     title: Some("DTS-HD MA 768Kbps 17ms".into()),
+                    duration_secs: Some(7234.5),
                     ..Default::default()
                 },
                 Track {
@@ -1045,6 +1168,10 @@ mod tests {
             vec![1, 3]
         );
         assert_eq!(tracks[0].channels, Some(6));
+        // The probe's stream duration feeds the live percentage; a track
+        // without one (and a container duration of 0) has no percentage.
+        assert_eq!(tracks[0].duration_secs, Some(7234.5));
+        assert_eq!(tracks[1].duration_secs, None);
         assert!(!sig.is_empty());
     }
 
@@ -1109,5 +1236,69 @@ mod tests {
         let m = opus_mounts(&settings(&[1, 3], true), None, &fin);
         assert_eq!(m.len(), 2);
         assert_eq!(m[0].language, None);
+    }
+
+    /// The bar is honest: `done` counts finished stages, `progress` adds
+    /// the live percentages of the running stages (tracks cooking side by
+    /// side add up), and a track with no known duration contributes
+    /// nothing until its stage ends.
+    #[test]
+    fn the_pass_bar_adds_live_fractions_across_tracks() {
+        type BarEvent = (usize, usize, f64, String); // done, total, progress, label
+        let events: Arc<Mutex<Vec<BarEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = {
+            let events = events.clone();
+            move |ev: WorkerEvent| {
+                if let WorkerEvent::AudioProgress {
+                    done,
+                    total,
+                    progress,
+                    label,
+                } = ev
+                {
+                    events.lock().unwrap().push((done, total, progress, label));
+                }
+            }
+        };
+        let pp = Arc::new(PassProgress::new(
+            vec![(1, Some(100.0), LANE_WAIT), (2, None, LANE_WAIT)],
+            4, // two stages per track
+            Arc::new(sink),
+        ));
+        // Track 1 at half its FLAC: 0.5 stage of 4 live, nothing done.
+        pp.step(1, LANE_FLAC);
+        pp.frac(1, 50.0);
+        {
+            let last = events.lock().unwrap().last().unwrap().clone();
+            assert_eq!((last.0, last.1), (0, 4), "{last:?}");
+            assert!((last.2 - 0.125).abs() < 1e-9, "{last:?}");
+            assert!(last.3.contains("1: FLAC 50%"), "{}", last.3);
+        }
+        // The FLAC ends, the measure runs a quarter of its way.
+        pp.step(1, LANE_MEASURE);
+        pp.frac(1, 25.0);
+        {
+            let last = events.lock().unwrap().last().unwrap().clone();
+            assert_eq!((last.0, last.1), (1, 4), "{last:?}");
+            assert!((last.2 - (1.0 + 0.25) / 4.0).abs() < 1e-9, "{last:?}");
+        }
+        // Track 2 starts (track 1's running measure still counts live) and
+        // positions are ignored for it: no known length, no fake percent.
+        pp.step(2, LANE_FLAC);
+        let before = events.lock().unwrap().len();
+        pp.frac(2, 80.0);
+        {
+            let e = events.lock().unwrap();
+            assert_eq!(e.len(), before, "no length: the hook emits nothing");
+            let last = e.last().unwrap();
+            assert_eq!((last.0, last.1), (1, 4), "{last:?}");
+            assert!((last.2 - (1.0 + 0.25) / 4.0).abs() < 1e-9, "{last:?}");
+        }
+        // It finishes anyway: a stage counts when it ends.
+        pp.finish(2);
+        {
+            let last = events.lock().unwrap().last().unwrap().clone();
+            assert_eq!((last.0, last.1), (2, 4), "{last:?}");
+        }
     }
 }

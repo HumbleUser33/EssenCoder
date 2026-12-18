@@ -772,6 +772,7 @@ pub(crate) fn run(
         // The Denoise page probe is not an encode job: its commands stay out
         // of the Encode page's history (the probe reports on its own bar).
         report: None,
+        progress: None,
     };
     let ffmpeg = req.ffmpeg.as_path();
     let vspipe = req.vspipe.as_path();
