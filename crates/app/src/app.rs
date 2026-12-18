@@ -1319,6 +1319,9 @@ mod tests {
             }],
             opus: essencoder_core::encode::OpusSettings {
                 reencode: true,
+                // A non-default dynamics mode: the combo renders with a
+                // chosen value (and the Balanced line exercises its help).
+                dynamics: essencoder_core::encode::OpusDynamics::Balanced,
                 ..Default::default()
             },
         };

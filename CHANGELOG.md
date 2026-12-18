@@ -2,6 +2,18 @@
 
 All notable changes to EssenCoder, newest release first.
 
+## Unreleased
+
+- **Audio page: a "Dynamics" choice for the Opus re-encode** (MKV jobs):
+  **Original** (the default, exactly the sound of every previous release -
+  one static gain, the film's own contrast preserved), **Soft** (after the
+  gain, a gentle compressor pulls sustained loud passages down a few dB -
+  dialogue does not move and a fast hit keeps its punch) and **Balanced**
+  (StaxRip-style leveling: dialogue and action brought toward each other
+  around the volume target). Applies with Normalize on; neither new mode
+  adds a pass over the audio, 5.1 stays 5.1, and cached tracks are
+  untouched - the modes only re-encode when actually chosen.
+
 ## 0.6.1 - 2026-12-17
 
 - **Tools page: the "Check for updates" button now reacts the moment you click

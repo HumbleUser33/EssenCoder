@@ -6,8 +6,8 @@
 
 use eframe::egui;
 use essencoder_core::encode::{
-    delay_from_name, AudioMode, AudioTrack, Container, OpusDownmix, OpusRateMode, OpusTarget,
-    OpusTune,
+    delay_from_name, AudioMode, AudioTrack, Container, OpusDownmix, OpusDynamics, OpusRateMode,
+    OpusTarget, OpusTune,
 };
 
 use super::EssenCoderApp;
@@ -347,6 +347,44 @@ fn opus_section_ui(
                         "A track already louder than the target is left alone (gain 0).\n\
                          Off: the target applies both ways, so a hot track comes down to it.\n\
                          Either way, a track nothing could be measured on is encoded as it is.",
+                    );
+                ui.end_row();
+                ui.label("Dynamics");
+                egui::ComboBox::from_id_salt("opus_dynamics_combo")
+                    .selected_text(o.dynamics.label())
+                    .show_ui(ui, |ui| {
+                        for (value, help) in [
+                            (
+                                OpusDynamics::Original,
+                                "one static gain moves the whole track, so the film's own\n\
+                                 contrast survives: whispers stay quiet, action stays huge.\n\
+                                 The sound of every EssenCoder encode before this option.",
+                            ),
+                            (
+                                OpusDynamics::Soft,
+                                "after the gain, a gentle compressor pulls sustained loud\n\
+                                 passages down a few dB: dialogue does not move, the 30 ms\n\
+                                 attack keeps a fast hit's punch. Good for evening listening\n\
+                                 without riding the volume. 5.1 stays 5.1 (measured).",
+                            ),
+                            (
+                                OpusDynamics::Balanced,
+                                "StaxRip-style leveling: ffmpeg's loudnorm in its live mode\n\
+                                 brings dialogue and action toward each other around the\n\
+                                 target (loudness range squeezed to 11 LU; a film sits near\n\
+                                 18). The contrast clearly drops - that is the point. One\n\
+                                 pass, no extra time, 5.1 stays 5.1 (measured).",
+                            ),
+                        ] {
+                            ui.selectable_value(&mut o.dynamics, value, value.label())
+                                .on_hover_text(help);
+                        }
+                    })
+                    .response
+                    .on_hover_text(
+                        "How the loud/quiet contrast is treated. Applies with Normalize on\n\
+                         (with it off the track keeps the source sound exactly). Neither\n\
+                         Soft nor Balanced adds a pass: both ride the Opus encode.",
                     );
                 ui.end_row();
             }

@@ -639,6 +639,89 @@ impl OpusTarget {
     }
 }
 
+/// How the dynamic range of a re-encoded track is treated (0.7 ask: a
+/// static gain moves the whole track, so a movie's 18 LU contrast - quiet
+/// dialogue, huge action - survives normalization exactly as the mix has
+/// it, which is tiring on a normal evening). Three levels, all decided
+/// before the encode; measured with the bundled ffmpeg (2026-12-18):
+///
+/// | mode | synthetic film (15 s quiet + 15 s loud) |
+/// |---|---|
+/// | baseline | I -5.8 LUFS, max -2.0 dBFS |
+/// | Soft | I -15.9 (the loud part eased ~10 dB, quiet part untouched), max -3.1 |
+/// | Balanced | I -20.0 exactly, max -6.8, the contrast levelled |
+///
+/// Soft is a single `acompressor` pass and keeps the static gain (so it
+/// only ever pulls DOWN, the ceiling rules of [`loudness_gain_db`] still
+/// apply, and quiet material - below the threshold - is bit-for-bit the
+/// gain result). Balanced is ffmpeg's `loudnorm` in its dynamic mode
+/// (`linear=false`, no measured values): it replaces the static gain and
+/// aims at the target with a live compressor, StaxRip's two-pass effect
+/// in one pass and without its slow measurement. Both ride the encode;
+/// neither adds a pass over the audio (the loudness measurement that logs
+/// the track runs anyway when Normalize is on).
+///
+/// Multichannel was measured, not assumed: `acompressor` keeps a 5.1
+/// stream 5.1 at its rate, and `loudnorm` does too (it does process at
+/// 192 kHz internally - Opus resamples to 48 k anyway, so nothing is
+/// changed downstream).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OpusDynamics {
+    /// One static gain, the film's own contrast preserved (the behavior of
+    /// every EssenCoder release before this option).
+    #[default]
+    Original,
+    /// After the gain, a gentle compressor: sustained loud passages come
+    /// down a few dB, quiet ones do not move, transients keep their punch
+    /// (30 ms attack). The threshold is linear 0.126, which is -18 dBFS
+    /// (the bundled build takes a linear value here, NOT the `-18dB` text
+    /// other ffmpeg docs show).
+    Soft,
+    /// ffmpeg's `loudnorm` in dynamic mode: dialogue and action meet in the
+    /// middle around the [`OpusSettings::target`]. Clearly flattens the
+    /// mix (the filter's LRA target is set to 11 LU - gentler than its
+    /// default 7, and a film naturally sits near 18); this is the
+    /// StaxRip-style balance.
+    Balanced,
+}
+
+impl OpusDynamics {
+    /// The UI label of the Audio page's "Dynamics" combo.
+    pub fn label(self) -> &'static str {
+        match self {
+            OpusDynamics::Original => "Original (keep the film's contrast)",
+            OpusDynamics::Soft => "Soft (ease the loudest passages)",
+            OpusDynamics::Balanced => "Balanced (level everything)",
+        }
+    }
+
+    /// The `acompressor` filter string of [`OpusDynamics::Soft`] (option
+    /// names and value types checked against the bundled
+    /// `ffmpeg -h filter=acompressor`: threshold linear 0.000976..1,
+    /// attack/release in ms). RMS detection (the filter default) is what
+    /// makes it ride sustained loudness while a fast hit still gets
+    /// through the 30 ms attack - a night mode, not a squasher.
+    fn soft_af() -> &'static str {
+        "acompressor=threshold=0.126:ratio=3:attack=30:release=350"
+    }
+
+    /// The `loudnorm` filter string of [`OpusDynamics::Balanced`]: the
+    /// target's LUFS (the Peak target has none - dynamic mode must aim at
+    /// a loudness number, so it falls back to -20 and still chases the
+    /// full-scale peak aim as its TP ceiling), LRA 11 LU, `linear=false`
+    /// forces the live-compressor mode that needs no measured values
+    /// (without measured_* ffmpeg could still fall back to linear).
+    fn balanced_af(target: OpusTarget) -> String {
+        let i = target.lufs().unwrap_or(-20.0);
+        let tp = if target == OpusTarget::Peak {
+            PEAK_TARGET_DBTP
+        } else {
+            TRUE_PEAK_CEIL_DBTP
+        };
+        format!("loudnorm=I={i}:TP={tp}:LRA=11:linear=false")
+    }
+}
+
 /// The output true peak never goes above this (dBTP). A lossy encoder can
 /// overshoot the samples it is given (an Opus file measured +1.7 dBFS of
 /// sample peak from a chain that only reached 0), so the gain stops 1 dB
@@ -706,6 +789,10 @@ pub struct OpusSettings {
     /// [`parse_loudness`]), and a user who wants the target applied exactly
     /// both ways can turn this off.
     pub never_reduce: bool,
+    /// How the loud/quiet contrast is treated on the way in (see
+    /// [`OpusDynamics`]). Applies only while `normalize` is on - the same
+    /// gate as the target: normalize off keeps the source sound exactly.
+    pub dynamics: OpusDynamics,
 }
 
 /// The on-disk shape of [`OpusSettings`]: every key optional, plus the keys
@@ -732,6 +819,10 @@ struct OpusSettingsRepr {
     phase_inversion: bool,
     target: Option<OpusTarget>,
     never_reduce: Option<bool>,
+    /// Absent in every file written before the option existed - and the
+    /// enum default (`Original`) is exactly what those files did.
+    #[serde(default)]
+    dynamics: OpusDynamics,
     /// v0.3.13's "Volume measure" choice, gone from the UI with the
     /// `loudnorm` pipeline it described.
     measure: Option<LegacyMeasure>,
@@ -762,6 +853,7 @@ impl From<OpusSettingsRepr> for OpusSettings {
                 OpusTarget::default()
             }),
             never_reduce: r.never_reduce.unwrap_or(true),
+            dynamics: r.dynamics,
         }
     }
 }
@@ -784,6 +876,7 @@ impl Default for OpusSettings {
             phase_inversion: true,
             target: OpusTarget::default(),
             never_reduce: true,
+            dynamics: OpusDynamics::default(),
         }
     }
 }
@@ -2494,15 +2587,37 @@ fn volume_af(gain_db: f64) -> String {
 }
 
 /// The filters of the encode (the Opus step and the direct fallback): the
-/// static gain when there is one to apply, then the `-ac` downmix. A gain of
-/// exactly 0 dB leaves the `-af` out entirely, so an untouched track shows no
-/// filter in the command at all.
-fn audio_filter_args(gain_db: Option<f64>, downmix: OpusDownmix) -> Vec<String> {
-    let mut args = Vec::new();
-    if let Some(db) = gain_db.filter(|v| *v != 0.0) {
-        args.extend(["-af".to_string(), volume_af(db)]);
+/// volume handling first, then the `-ac` downmix. The volume handling is
+/// one of the three [`OpusDynamics`] modes - `Original` is the static gain
+/// alone (and a gain of exactly 0 dB leaves the `-af` out entirely, so an
+/// untouched track shows no filter in the command at all), `Soft` stacks
+/// the gentle compressor after that gain, `Balanced` replaces the gain
+/// with `loudnorm`'s dynamic mode. Dynamics applies only while `normalize`
+/// is on: with normalize off the caller passes no gain and no filter chain
+/// is built, the source sound stays exactly as it is.
+fn audio_filter_args(gain_db: Option<f64>, s: &OpusSettings) -> Vec<String> {
+    let mut af: Vec<String> = Vec::new();
+    if s.normalize {
+        match s.dynamics {
+            OpusDynamics::Original => {
+                if let Some(db) = gain_db.filter(|v| *v != 0.0) {
+                    af.push(volume_af(db));
+                }
+            }
+            OpusDynamics::Soft => {
+                if let Some(db) = gain_db.filter(|v| *v != 0.0) {
+                    af.push(volume_af(db));
+                }
+                af.push(OpusDynamics::soft_af().to_string());
+            }
+            OpusDynamics::Balanced => af.push(OpusDynamics::balanced_af(s.target)),
+        }
     }
-    match downmix {
+    let mut args = Vec::new();
+    if !af.is_empty() {
+        args.extend(["-af".to_string(), af.join(",")]);
+    }
+    match s.downmix {
         OpusDownmix::Original => {}
         OpusDownmix::Mono => args.extend(["-ac".to_string(), "1".to_string()]),
         OpusDownmix::Stereo => args.extend(["-ac".to_string(), "2".to_string()]),
@@ -2625,7 +2740,7 @@ pub fn opus_encode_args(
         "-i".to_string(),
         flac.display().to_string(),
     ];
-    args.extend(audio_filter_args(gain_db, s.downmix));
+    args.extend(audio_filter_args(gain_db, s));
     args.extend(libopus_args(s, eff_channels));
     // Explicit muxer: the caller writes into a staged cache name
     // (`opus-<hash>.opus.tmp-<pid>`) whose extension ffmpeg cannot guess.
@@ -2661,7 +2776,7 @@ pub fn opus_direct_args(
         "-map".to_string(),
         format!("0:{stream_index}"),
     ];
-    args.extend(audio_filter_args(gain_db, s.downmix));
+    args.extend(audio_filter_args(gain_db, s));
     args.extend(libopus_args(s, eff_channels));
     // Same staged-cache-name rule as the Opus step: explicit muxer.
     args.extend(["-f".to_string(), "opus".to_string()]);
@@ -4015,6 +4130,91 @@ mod tests {
         let g = loudness_gain_db(&edge, OpusTarget::Lufs17, true);
         assert_eq!(g.gain_db, 1.1);
         assert_eq!(g.limit, GainLimit::TruePeak);
+    }
+
+    #[test]
+    fn dynamics_soft_stacks_the_compressor_after_the_gain() {
+        let p = std::path::Path::new;
+        let s = OpusSettings {
+            dynamics: OpusDynamics::Soft,
+            ..Default::default()
+        };
+        // Gain first, then the compressor (it only ever pulls DOWN, so the
+        // true-peak ceiling the gain respected still holds at the output).
+        let a = opus_encode_args(p("a.flac"), p("a.opus"), &s, Some(2), Some(4.0)).join(" ");
+        assert!(
+            a.contains(
+                "-af volume=+4.0dB,acompressor=threshold=0.126:ratio=3:attack=30:release=350"
+            ),
+            "{a}"
+        );
+        // A track kept at its own volume (gain 0 / unmeasurable) still gets
+        // the compressor: there is contrast to ease even without a gain.
+        let a = opus_encode_args(p("a.flac"), p("a.opus"), &s, Some(2), None).join(" ");
+        assert!(a.contains("-af acompressor="), "{a}");
+        assert!(!a.contains("volume="), "{a}");
+        // Normalize off: the source sound stays exact - no filter at all,
+        // the same gate the volume target has.
+        let off = OpusSettings {
+            dynamics: OpusDynamics::Soft,
+            normalize: false,
+            ..Default::default()
+        };
+        let a = opus_encode_args(p("a.flac"), p("a.opus"), &off, Some(2), Some(4.0)).join(" ");
+        assert!(!a.contains("-af"), "{a}");
+    }
+
+    #[test]
+    fn dynamics_balanced_replaces_the_gain_with_dynamic_loudnorm() {
+        let p = std::path::Path::new;
+        let s = OpusSettings {
+            dynamics: OpusDynamics::Balanced,
+            target: OpusTarget::Lufs24,
+            ..Default::default()
+        };
+        // The measured static gain is NOT applied on top: loudnorm's live
+        // mode aims at the target itself, and `linear=false` is what forces
+        // that mode (without it ffmpeg keeps the option to fall back to a
+        // linear gain, i.e. exactly what Balanced means to avoid).
+        let a = opus_encode_args(p("a.flac"), p("a.opus"), &s, Some(2), Some(4.0)).join(" ");
+        assert!(
+            a.contains("-af loudnorm=I=-24:TP=-1:LRA=11:linear=false"),
+            "{a}"
+        );
+        assert!(!a.contains("volume="), "{a}");
+        assert!(!a.contains("measured"), "{a}");
+        // The Peak target has no LUFS to aim at: the aim falls back to -20
+        // and the TP ceiling becomes full scale (the filter's own range).
+        let peak = OpusSettings {
+            dynamics: OpusDynamics::Balanced,
+            target: OpusTarget::Peak,
+            ..Default::default()
+        };
+        let a = opus_encode_args(p("a.flac"), p("a.opus"), &peak, Some(2), None).join(" ");
+        assert!(a.contains("loudnorm=I=-20:TP=0:LRA=11:linear=false"), "{a}");
+        // The FLAC-refused fallback mirrors it (the direct path, from the
+        // source in one ffmpeg run).
+        let a = opus_direct_args(p("a.mkv"), 1, Some(4.0), &s, Some(2), p("o.opus")).join(" ");
+        assert!(
+            a.contains("loudnorm=I=-24:TP=-1:LRA=11:linear=false"),
+            "{a}"
+        );
+        assert!(!a.contains("volume="), "{a}");
+    }
+
+    #[test]
+    fn dynamics_default_is_original_for_every_older_file() {
+        // Every settings/profile/job file written before the option has no
+        // key - and no key means exactly what those files did.
+        let old = r#"{"reencode": true, "bitrate_kbps": 250, "target": "Lufs24"}"#;
+        let s: OpusSettings = serde_json::from_str(old).unwrap();
+        assert_eq!(s.dynamics, OpusDynamics::Original);
+        // Original adds no filter: the command is the one from before.
+        let p = std::path::Path::new;
+        let a = opus_encode_args(p("a.flac"), p("a.opus"), &s, Some(2), Some(4.0)).join(" ");
+        assert!(a.contains("-af volume=+4.0dB"), "{a}");
+        assert!(!a.contains("acompressor"), "{a}");
+        assert!(!a.contains("loudnorm"), "{a}");
     }
 
     #[test]

@@ -444,7 +444,10 @@ fn drop_flac(flac: &Path, idx: u32, note: &str, send: &(dyn Fn(WorkerEvent) + Se
 
 /// One track all the way to the cache: the FLAC copy of the source (no
 /// filter on it), the loudness measurement over that copy, the Opus encode
-/// with the one static gain it produced. Every step is a fresh, cancellable
+/// with the one static gain it produced - or the dynamics filters the user
+/// chose instead (Soft stacks a compressor after the gain, Balanced hands
+/// the level to `loudnorm`'s dynamic mode; see `encode::OpusDynamics`).
+/// Every step is a fresh, cancellable
 /// child. A FLAC write that dies relays the track to one direct run instead
 /// (the 2026-12-13 field report); its measurement then reads the source.
 ///
@@ -587,6 +590,21 @@ fn encode_track(
                 )));
             }
         }
+        // What the dynamics mode will actually do to this track (the
+        // filters live in opus_encode_args; this line is the promise the
+        // job log keeps, and the e2e anchor).
+        match req.opus.dynamics {
+            encode::OpusDynamics::Original => {}
+            encode::OpusDynamics::Soft => send(WorkerEvent::EncodeLine(format!(
+                "audio: track {} dynamics 'soft': a gentle compressor after the gain eases sustained loud passages (threshold -18 dBFS, ratio 3:1) - quiet parts untouched, contrast reduced",
+                t.words()
+            ))),
+            encode::OpusDynamics::Balanced => send(WorkerEvent::EncodeLine(format!(
+                "audio: track {} dynamics 'balanced': loudnorm dynamic mode to {} replaces the static gain - dialogue and action levelled in one pass, contrast clearly reduced",
+                t.words(),
+                target_words(req.opus.target)
+            ))),
+        }
     }
     if stopped() {
         drop_flac(&flac, idx, " on cancel", send);
@@ -601,9 +619,9 @@ fn encode_track(
     pp.step(send, idx, LANE_OPUS, true);
     let started = std::time::Instant::now();
     let mut cmd = Command::new(&req.ffmpeg);
-    cmd.args(encode::opus_encode_args(
-        &flac, &staged, &req.opus, t.channels, gain_db,
-    ));
+    let enc_args =
+        encode::opus_encode_args(&flac, &staged, &req.opus, t.channels, gain_db);
+    cmd.args(&enc_args);
     // The FLAC is this child's only input, so it ends with it on every path:
     // a spawn error used to leave a multi-gigabyte file until the next pass.
     let out = match run_prep_tool(&mut cmd, &format!("audio track {idx}: Opus"), &prep) {

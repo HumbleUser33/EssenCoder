@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::encode::OpusSettings;
+use crate::encode::{OpusDynamics, OpusSettings};
 use crate::hdrcache::{fnv1a64, stamp_of, stamp_path};
 
 /// The encode side of the cache key: everything the finished `.opus`
@@ -35,8 +35,13 @@ use crate::hdrcache::{fnv1a64, stamp_of, stamp_path};
 /// it. The volume target and `never_reduce` ARE in the key (they change the
 /// sound); the version bump means every movie is encoded once more with the
 /// new method, then the cache replays as before.
+///
+/// The `dynamics` mode is in the key ONLY when it is not the default
+/// (`Original`): a default-mode key must stay byte-identical to the ones
+/// written before the option existed, or every cached movie would re-encode
+/// for an option its user never touched (the item 45 pattern).
 pub fn settings_signature(s: &OpusSettings, stream_index: u32) -> String {
-    format!(
+    let mut sig = format!(
         "opus-v2;idx={stream_index};br={};mode={:?};tune={:?};frame={};loss={};downmix={:?};norm={};phase={};target={:?};floor={}",
         s.bitrate_kbps,
         s.mode,
@@ -48,7 +53,11 @@ pub fn settings_signature(s: &OpusSettings, stream_index: u32) -> String {
         s.phase_inversion,
         s.target,
         s.never_reduce
-    )
+    );
+    if s.dynamics != OpusDynamics::default() {
+        sig.push_str(&format!(";dyn={:?}", s.dynamics));
+    }
+    sig
 }
 
 /// Data file name: source + signature. A collision cannot serve a wrong
@@ -328,6 +337,39 @@ mod tests {
         assert_eq!(
             std::fs::read(lookup(&f.cache, &f.source, &f.ffmpeg, &peak_sig).unwrap()).unwrap(),
             b"opus peak"
+        );
+    }
+
+    #[test]
+    fn dynamics_only_moves_the_key_when_a_mode_is_chosen() {
+        // The shipped default (`Original`) must keep the key byte-identical
+        // to the ones written before the option existed, or every cached
+        // movie would re-encode for a feature its user never touched.
+        let f = fixture("dynamics");
+        let default = settings_signature(&settings(), 1);
+        assert!(!default.contains("dyn"), "{default}");
+        let mut soft = settings();
+        soft.dynamics = crate::encode::OpusDynamics::Soft;
+        let soft_sig = settings_signature(&soft, 1);
+        assert!(soft_sig.contains(";dyn=Soft"), "{soft_sig}");
+        let mut balanced = settings();
+        balanced.dynamics = crate::encode::OpusDynamics::Balanced;
+        let bal_sig = settings_signature(&balanced, 1);
+        assert!(bal_sig.contains(";dyn=Balanced"), "{bal_sig}");
+        assert_ne!(soft_sig, default);
+        assert_ne!(bal_sig, default);
+        assert_ne!(soft_sig, bal_sig);
+        // And the split is real, not just words: the modes keep their own
+        // files side by side.
+        produce(&f, &default, b"opus original");
+        produce(&f, &soft_sig, b"opus soft");
+        assert_eq!(
+            std::fs::read(lookup(&f.cache, &f.source, &f.ffmpeg, &default).unwrap()).unwrap(),
+            b"opus original"
+        );
+        assert_eq!(
+            std::fs::read(lookup(&f.cache, &f.source, &f.ffmpeg, &soft_sig).unwrap()).unwrap(),
+            b"opus soft"
         );
     }
 

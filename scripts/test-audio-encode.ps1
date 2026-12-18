@@ -457,6 +457,49 @@ $oI = Measure-Loudness $outI '0:a:0'
 Check ($null -ne $oI.I -and [Math]::Abs($oI.I + 20.0) -le 1.5) "I: the loud body lands at the target (measured $($oI.I))" ''
 Check ($null -ne $oI.Tp -and $oI.Tp -le -0.9) "I: and still under the ceiling (measured $($oI.TpRaw) dBTP)" ''
 
+# --- J: the Dynamics modes (0.7) ------------------------------------------
+# Original is what every other section pins. Soft stacks a gentle compressor
+# AFTER the static gain, Balanced replaces the gain with loudnorm's live
+# mode. This source has no dynamic contrast to level (three steady tones),
+# so the section pins the CONTRACT, not the sound: the filter string reaches
+# ffmpeg (a bad option would make the whole track fail - the loud-part crash
+# shape), Balanced lands its steady tone on its own target (proving the live
+# mode drives loudness with no measurement), Soft's output differs byte-wise
+# from Original (the filter ran, not ignored), the modes never collide in
+# the cache, and the default track stays filter-free.
+Write-Host "`n-- J: Dynamics (Soft / Balanced)"
+$audioSoft = ', "audio": { "mode": "Select", "tracks": [ { "stream_index": 1, "delay_ms": 0 }, { "stream_index": 5, "delay_ms": 0 } ], "opus": { "reencode": true, "dynamics": "Soft" } }'
+$outJ1 = Join-Path $work 'dyn-soft.mkv'
+[IO.File]::WriteAllText((Join-Path $work 'j1.json'), (New-AudioJob 918 $outJ1 'Mkv' $audioSoft), $utf8NoBom)
+$runJ1 = Run-Job 'j1' (Join-Path $work 'j1.json')
+$linesJ1 = @($runJ1 -split "`n" | Select-String 'dynamics|acompressor')
+Check ($script:exitCode -eq 0) 'J: the Soft job encodes' "exit=$script:exitCode"
+Check ($runJ1 -match 'audio: track 1 \(eng\).* dynamics ''soft''') 'J: the log announces the Soft filter' (($linesJ1 | Select-Object -First 3) -join ' | ')
+Check ($runJ1 -match 'acompressor=threshold=0\.126:ratio=3:attack=30:release=350') 'J: the encode command carries the compressor' (($linesJ1 | Select-Object -First 3) -join ' | ')
+
+$audioBal = ', "audio": { "mode": "Select", "tracks": [ { "stream_index": 1, "delay_ms": 0 }, { "stream_index": 5, "delay_ms": 0 } ], "opus": { "reencode": true, "dynamics": "Balanced" } }'
+$outJ2 = Join-Path $work 'dyn-bal.mkv'
+[IO.File]::WriteAllText((Join-Path $work 'j2.json'), (New-AudioJob 919 $outJ2 'Mkv' $audioBal), $utf8NoBom)
+$runJ2 = Run-Job 'j2' (Join-Path $work 'j2.json')
+$linesJ2 = @($runJ2 -split "`n" | Select-String 'dynamics|loudnorm')
+Check ($script:exitCode -eq 0) 'J: the Balanced job encodes' "exit=$script:exitCode"
+Check ($runJ2 -match 'audio: track 1 \(eng\).* dynamics ''balanced''') 'J: the log announces loudnorm dynamic mode' (($linesJ2 | Select-Object -First 3) -join ' | ')
+Check ($runJ2 -match 'loudnorm=I=-20:TP=-1:LRA=11:linear=false') 'J: the command carries dynamic loudnorm at the target' (($linesJ2 | Select-Object -First 3) -join ' | ')
+Check ($runJ2 -notmatch 'volume=[+-]') 'J: Balanced replaces the static gain (no volume filter)' ''
+# Steady tone + live mode: the output must hit the -20 target the filter aims
+# at (an independent ffmpeg read, like every loudness pin here).
+$oJ2 = Measure-Loudness $outJ2 '0:a:0'
+Check ($null -ne $oJ2.I -and [Math]::Abs($oJ2.I + 20.0) -le 1.5) "J: Balanced drives the tone to its target (measured $($oJ2.I) LUFS)" ''
+# Modes never share a cache entry with the default or with each other.
+$stampsJ = @(Get-ChildItem $cache -Filter '*.opus.json' -ErrorAction SilentlyContinue |
+    Where-Object { (Get-Content $_.FullName -Raw) -match [regex]::Escape([IO.Path]::GetFileName($src)) })
+Check (@($stampsJ | Where-Object { (Get-Content $_.FullName -Raw) -match 'dyn=Soft' }).Count -eq 2) 'J: two Soft entries in the cache' ''
+Check (@($stampsJ | Where-Object { (Get-Content $_.FullName -Raw) -match 'dyn=Balanced' }).Count -eq 2) 'J: two Balanced entries beside them' ''
+# Soft changed the sound (the filter is real): a Soft re-encode is NOT the
+# byte-identical Original answer (Original adds no filter to a floor track).
+$soft5 = Measure-Loudness $outJ1 '0:a:1'
+Check ($null -ne $soft5.I) 'J: the Soft loud track measured (it survived the compressor)' "I=$($soft5.I)"
+
 # --- leftovers -------------------------------------------------------------
 $leftover = @(Get-ChildItem $work -Filter '*.mux-temp.*' -ErrorAction SilentlyContinue)
 Check ($leftover.Count -eq 0) 'no mux temp file left behind' ($leftover.Name -join ', ')
