@@ -424,7 +424,9 @@ fn tracks_card(ui: &mut egui::Ui, title: &str, tracks: &[Track], fate: &str) {
 /// The chapter list, as a card (it sat outside every card up to 0.5.0,
 /// a bare collapse among raised blocks). Now it can share a row with the
 /// subtitle tracks, which is why the titles truncate: the card may be half
-/// the page wide.
+/// the page wide. It grows as tall as its list (0.6.2 field report: an
+/// inner 220 px scroll area made the card stop short next to the full
+/// subtitle list) - the page's own scroll is the one that reaches the end.
 fn chapters_card(ui: &mut egui::Ui, info: &VideoInfo) {
     if info.chapters.is_empty() {
         return;
@@ -434,26 +436,21 @@ fn chapters_card(ui: &mut egui::Ui, info: &VideoInfo) {
             ui.strong("Chapters");
             ui.weak(format!("{}", info.chapters.len()));
         });
-        egui::ScrollArea::vertical()
-            .id_salt("chapters_scroll")
-            .max_height(220.0)
-            .show(ui, |ui| {
-                for (i, chapter) in info.chapters.iter().enumerate() {
-                    ui.horizontal(|ui| {
-                        ui.monospace(format!("{:>2}", i + 1));
-                        ui.monospace(fmt_secs(chapter.start_secs));
-                        ui.add(
-                            egui::Label::new(
-                                chapter
-                                    .title
-                                    .clone()
-                                    .unwrap_or_else(|| "(untitled)".to_string()),
-                            )
-                            .truncate(),
-                        );
-                    });
-                }
+        for (i, chapter) in info.chapters.iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.monospace(format!("{:>2}", i + 1));
+                ui.monospace(fmt_secs(chapter.start_secs));
+                ui.add(
+                    egui::Label::new(
+                        chapter
+                            .title
+                            .clone()
+                            .unwrap_or_else(|| "(untitled)".to_string()),
+                    )
+                    .truncate(),
+                );
             });
+        }
     });
 }
 

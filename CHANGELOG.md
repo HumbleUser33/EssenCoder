@@ -4,6 +4,9 @@ All notable changes to EssenCoder, newest release first.
 
 ## Unreleased
 
+- **Video page: the Chapters block is no longer a small scroll box** - it
+  grows as tall as the chapter list, like the Subtitle tracks card beside
+  it (the page's own scroll reaches the end).
 - **Audio encode with real progress bars**: the FLAC / measure / Opus steps
   of the Opus audio encode now move continuously with the track's actual
   position (ffmpeg's live `time=` stats), with the per-track percentages in
