@@ -2,7 +2,7 @@
 
 All notable changes to EssenCoder, newest release first.
 
-## Unreleased
+## 0.6.2 - 2026-12-18
 
 - **Video page: the Chapters block is no longer a small scroll box** - it
   grows as tall as the chapter list, like the Subtitle tracks card beside
