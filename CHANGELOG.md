@@ -2,7 +2,7 @@
 
 All notable changes to EssenCoder, newest release first.
 
-## Unreleased
+## 0.6.5 - 2026-12-19
 
 - **The grain analysis now starts beside the fast pass, not just beside the
   scoring.** With the Grain page option on ("Overlap analysis", Auto-Boost +
