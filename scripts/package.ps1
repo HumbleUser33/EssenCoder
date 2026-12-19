@@ -43,7 +43,11 @@ Write-Host "packaging $appName (tools: $ToolsDir)"
 # ---- 2. release build -------------------------------------------------------
 if (-not $SkipBuild) {
     Push-Location $root
-    cargo build --release -p essencoder
+    # cmd /c wrapper on purpose: with $ErrorActionPreference Stop, a bare
+    # native call turns cargo's normal "Compiling" stderr into a terminating
+    # NativeCommandError for any caller that pipes 2>&1 (the trap that bit
+    # test-boost/test-grain - same fix).
+    cmd /c "cargo build --release -p essencoder 2>&1"
     $code = $LASTEXITCODE
     Pop-Location
     if ($code -ne 0) { throw "cargo build --release failed" }
@@ -105,6 +109,11 @@ if ($LASTEXITCODE -ge 8) { throw "robocopy failed with code $LASTEXITCODE" }
 # tools\svt-av1\SvtAv1EncApp.exe, so the duplicate goes.
 $dup = Join-Path $appDir "tools\svt-av1-companion\SvtAv1EncApp.exe"
 if (Test-Path $dup) { Remove-Item $dup -Force }
+# tools\vship is a pre-0.6.6 leftover: the app dropped VShip (its last user
+# was the Denoise detail probe) and the manifest has no entry for it, so the
+# folder must not ride along into the zip - ~30 MB of dead weight.
+$dead = Join-Path $appDir "tools\vship"
+if (Test-Path $dead) { Remove-Item $dead -Recurse -Force }
 # mkvmerge: the app only ever runs tools\mkvmerge\mkvmerge.exe, and since
 # 0.5.0 that is the program writing the final MKV (every track, chapters,
 # the Dolby Vision record). The portable suite's other tools, GUI, locales
