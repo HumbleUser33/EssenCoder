@@ -6,7 +6,7 @@
 
 use std::path::Path;
 
-pub const DEFAULT_MANIFEST_JSON: &str = r#"{
+pub(crate) const DEFAULT_MANIFEST_JSON: &str = r#"{
   "schema_version": 1,
   "tools": {
     "svt-av1": {

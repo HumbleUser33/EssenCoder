@@ -98,7 +98,7 @@ pub fn analysis_signature(
 /// different formula means a different analysis (v2.1 replaced the mean +
 /// 15th percentile with medians and moved the correction to a dB
 /// difference). An old entry simply misses and is recomputed.
-pub const ALGO_VERSION: &str = "boost-v2.1";
+pub(crate) const ALGO_VERSION: &str = "boost-v2.1";
 
 /// Everything Auto-Boost's zone maths needs after the two analysis passes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

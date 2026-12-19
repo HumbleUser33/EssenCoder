@@ -43,7 +43,7 @@ struct PinFile {
 const EMBEDDED: &str = include_str!("../pinned-assets.json");
 
 #[derive(Debug, Default)]
-pub struct Pins {
+pub(crate) struct Pins {
     inner: BTreeMap<String, BTreeMap<String, BTreeMap<String, String>>>,
 }
 
@@ -70,7 +70,13 @@ impl Pins {
             .get(asset)
             .map(String::as_str)
     }
+}
 
+/// The shipped table's readers used only by the pins tests (the "no orphan
+/// pin" and coverage checks) - `entries` mirrors what
+/// `scripts/pin-tool-hashes.ps1` writes, the tests are the oracle.
+#[cfg(test)]
+impl Pins {
     /// Tool ids the table speaks about (the "no orphan pin" test).
     pub fn tool_ids(&self) -> impl Iterator<Item = &str> {
         self.inner.keys().map(String::as_str)
@@ -118,7 +124,7 @@ impl Verified {
 /// An expected-and-got pair that did not match, and where the expectation
 /// came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Mismatch {
+pub(crate) struct Mismatch {
     pub source: &'static str,
     pub expected: String,
     pub got: String,
@@ -126,7 +132,7 @@ pub struct Mismatch {
 
 /// The outcome of comparing what arrived with what this build trusts.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Decision {
+pub(crate) enum Decision {
     Accepted(Verified),
     Mismatch(Mismatch),
     /// No pin, no upstream checksum: only the user can vouch for it.
@@ -157,7 +163,7 @@ impl std::error::Error for UnknownFingerprint {}
 /// The decision, pure so every branch is unit-tested. The order is the
 /// security property: the value an attacker cannot change wins, and a
 /// mismatch is never overridden.
-pub fn judge(pinned: Option<&str>, upstream: Option<&str>, got: &str) -> Decision {
+pub(crate) fn judge(pinned: Option<&str>, upstream: Option<&str>, got: &str) -> Decision {
     if let Some(expected) = pinned {
         return if expected.eq_ignore_ascii_case(got) {
             Decision::Accepted(Verified::Pinned)
@@ -185,7 +191,7 @@ pub fn judge(pinned: Option<&str>, upstream: Option<&str>, got: &str) -> Decisio
 
 /// Pick the asset of the same release that can vouch for `chosen`: the
 /// `<chosen>.sha256` sibling if present, else a `checksums.sha256` summary.
-pub fn pick_checksum_asset(asset_names: &[String], chosen: &str) -> Option<String> {
+pub(crate) fn pick_checksum_asset(asset_names: &[String], chosen: &str) -> Option<String> {
     let sibling = format!("{chosen}.sha256").to_lowercase();
     let mut summary = None;
     for name in asset_names {
@@ -204,7 +210,7 @@ pub fn pick_checksum_asset(asset_names: &[String], chosen: &str) -> Option<Strin
 /// `<64 hex>  <file>` lines (`sha256sum` layout, matched on the last
 /// component of the name), or - for a sibling `X.sha256` holding nothing
 /// else - the single bare hash.
-pub fn parse_checksums(text: &str, asset: &str) -> Option<String> {
+pub(crate) fn parse_checksums(text: &str, asset: &str) -> Option<String> {
     let want = asset
         .rsplit(['/', '\\'])
         .next()

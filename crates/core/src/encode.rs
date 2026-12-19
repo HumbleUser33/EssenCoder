@@ -728,13 +728,13 @@ impl OpusDynamics {
 /// sample peak from a chain that only reached 0), so the gain stops 1 dB
 /// short of full scale; [`PEAK_TARGET_DBTP`] is the one target that does not
 /// keep that room, because reaching full scale IS its point.
-pub const TRUE_PEAK_CEIL_DBTP: f64 = -1.0;
+pub(crate) const TRUE_PEAK_CEIL_DBTP: f64 = -1.0;
 /// The true peak [`OpusTarget::Peak`] aims at (StaxRip's full-scale aim).
-pub const PEAK_TARGET_DBTP: f64 = 0.0;
+pub(crate) const PEAK_TARGET_DBTP: f64 = 0.0;
 /// A gain is never larger than this (a track reading 30 dB below target is a
 /// measurement to distrust, not +30 dB to apply) nor a reduction deeper -
 /// both limits only ever show up in the log as the reason.
-pub const MAX_GAIN_DB: f64 = 20.0;
+pub(crate) const MAX_GAIN_DB: f64 = 20.0;
 
 fn default_true() -> bool {
     true
@@ -1024,7 +1024,7 @@ impl Default for EncodeSettings {
 }
 
 /// The CRF a fresh install starts at (see `EncodeSettings::default`).
-pub fn default_crf() -> f64 {
+pub(crate) fn default_crf() -> f64 {
     28.0
 }
 
@@ -1291,7 +1291,8 @@ pub fn parse_dovi_profile_info(text: &str) -> Option<u8> {
 /// is what produced the wrong colors in the first attempt. Kept for the
 /// day a pixel remap (libdovi) joins `tools/`, where this becomes half
 /// the job.
-pub fn dovi_p5_to_p81_edit_json() -> String {
+#[allow(dead_code)] // no caller until the remap ships (unit-tested meanwhile)
+pub(crate) fn dovi_p5_to_p81_edit_json() -> String {
     "{\n    \"mode\": 3\n}".to_string()
 }
 
@@ -1299,7 +1300,8 @@ pub fn dovi_p5_to_p81_edit_json() -> String {
 /// output (BT.2020 primaries, PQ transfer, bt2020nc matrix, source's
 /// range). Only correct together with pixel-remapped P5 input - see
 /// [`dovi_p5_to_p81_edit_json`] for why the pipeline does not use it.
-pub fn dovi_p81_color_meta(range: Option<u8>) -> ColorMeta {
+#[allow(dead_code)] // no caller until the remap ships (unit-tested meanwhile)
+pub(crate) fn dovi_p81_color_meta(range: Option<u8>) -> ColorMeta {
     ColorMeta {
         primaries: Some(9),
         transfer: Some(16),
@@ -2354,7 +2356,7 @@ fn opus_effective_channels(s: &OpusSettings, source_channels: Option<u32>) -> u3
 /// standardizes on for 5.1, scaled down where it would only bloat the
 /// file). An unknown channel count assumes stereo: a smaller file beats
 /// an over-sized guess.
-pub fn opus_bitrate_kbps(s: &OpusSettings, channels: Option<u32>) -> u32 {
+pub(crate) fn opus_bitrate_kbps(s: &OpusSettings, channels: Option<u32>) -> u32 {
     if s.bitrate_kbps > 0 {
         return s.bitrate_kbps;
     }

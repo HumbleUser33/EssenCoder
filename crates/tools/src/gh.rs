@@ -9,7 +9,7 @@ use serde::Deserialize;
 const USER_AGENT: &str = concat!("EssenCoder/", env!("CARGO_PKG_VERSION"));
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct GhRelease {
+pub(crate) struct GhRelease {
     pub tag_name: String,
     #[serde(default)]
     pub prerelease: bool,
@@ -21,7 +21,7 @@ pub struct GhRelease {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct GhAsset {
+pub(crate) struct GhAsset {
     pub name: String,
     pub browser_download_url: String,
     #[serde(default)]
@@ -32,7 +32,7 @@ pub struct GhAsset {
 /// A `codeberg:` prefix on `repo` queries Codeberg instead (its Gitea
 /// API serves the same JSON shape); VShip moved off GitHub. A `web:`
 /// prefix scrapes the project's download page (see [`web_release`]).
-pub fn list_releases(repo: &str) -> Result<Vec<GhRelease>> {
+pub(crate) fn list_releases(repo: &str) -> Result<Vec<GhRelease>> {
     if repo.starts_with("web:") {
         return web_release(repo);
     }
@@ -189,7 +189,7 @@ fn cmp_version_parts(a: &[u64], b: &[u64]) -> std::cmp::Ordering {
 /// The asset of the same release that can vouch for `chosen` (its name and
 /// download URL), decided by [`crate::pins::pick_checksum_asset`]: the
 /// `<chosen>.sha256` sibling, else a `checksums.sha256` summary.
-pub fn checksum_source(assets: &[GhAsset], chosen: &str) -> Option<(String, String)> {
+pub(crate) fn checksum_source(assets: &[GhAsset], chosen: &str) -> Option<(String, String)> {
     let names: Vec<String> = assets.iter().map(|a| a.name.clone()).collect();
     let picked = crate::pins::pick_checksum_asset(&names, chosen)?;
     assets
@@ -201,7 +201,7 @@ pub fn checksum_source(assets: &[GhAsset], chosen: &str) -> Option<(String, Stri
 /// A small side-car file (a checksum) into memory. Anything over `max_bytes`
 /// is refused: this is called with a URL from a release API, and a huge
 /// "checksum file" must not be able to make the app allocate wildly.
-pub fn download_bytes(url: &str, max_bytes: u64) -> Result<Vec<u8>> {
+pub(crate) fn download_bytes(url: &str, max_bytes: u64) -> Result<Vec<u8>> {
     let mut resp = ureq::get(url)
         .header("User-Agent", USER_AGENT)
         .call()
@@ -224,7 +224,7 @@ pub fn download_bytes(url: &str, max_bytes: u64) -> Result<Vec<u8>> {
 /// Download `url` to `dest`, streaming (release archives are ~100 MB).
 /// Calls `on_progress(bytes_downloaded)` roughly per chunk.
 /// Returns the number of bytes written.
-pub fn download(url: &str, dest: &Path, on_progress: &mut dyn FnMut(u64)) -> Result<u64> {
+pub(crate) fn download(url: &str, dest: &Path, on_progress: &mut dyn FnMut(u64)) -> Result<u64> {
     let mut resp = ureq::get(url)
         .header("User-Agent", USER_AGENT)
         .call()

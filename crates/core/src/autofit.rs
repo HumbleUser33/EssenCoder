@@ -63,7 +63,7 @@ pub fn parse_signalstats(text: &str) -> Vec<FrameLuma> {
 }
 
 /// The brightness quintiles the 5 probe frames are picked at.
-pub const QUINTILES: [f64; 5] = [0.1, 0.3, 0.5, 0.7, 0.9];
+pub(crate) const QUINTILES: [f64; 5] = [0.1, 0.3, 0.5, 0.7, 0.9];
 
 /// Picks one frame per brightness quintile: the frame whose luma is
 /// closest to the quantile value, at least `min_gap` frames away from
@@ -466,7 +466,7 @@ pub fn png_shrink_pct(off: &[u64], filtered: &[u64]) -> Option<f64> {
 
 /// Average PNG shrink of the full-plane sigma-2 probe against unfiltered
 /// (% of the complexity the filter removes): the bench's grain meter.
-pub fn grain_shrink_pct(m: &ProbeMeasurements) -> f64 {
+pub(crate) fn grain_shrink_pct(m: &ProbeMeasurements) -> f64 {
     png_shrink_pct(&m.png_off, &m.png_probe).unwrap_or_default()
 }
 
@@ -484,9 +484,9 @@ fn mean(v: &[f64]) -> Option<f64> {
 /// "no filter at all" (Hope) measures 8.0, the gentlest one wanted
 /// (Endgame) 10.6 - and a wrong clean guess is only a wrong default
 /// button now, the pictures show every strength.
-pub const CLEAN_SHRINK_PCT: f64 = 8.5;
+pub(crate) const CLEAN_SHRINK_PCT: f64 = 8.5;
 /// The bench's free temporal upgrade across three titles.
-pub const AUTO_BT: i32 = 5;
+pub(crate) const AUTO_BT: i32 = 5;
 /// At this grain-meter reading the film is not just grainy but VERY
 /// noisy: the probe also measures the ladder's top rung (sigma 6), so the
 /// comparison pictures cover every strength worth offering there. The
@@ -498,7 +498,7 @@ pub const NOISY_EXTEND_PCT: f64 = 30.0;
 /// property; Auto-Boost scores cap every plane at 60 dB (upstream's
 /// `min(score, 60)`, `boost::XPSNR_PLANE_CAP`) - the probe shows the same
 /// cap instead of a hole in the ladder.
-pub const XPSNR_DB_CAP: f64 = 60.0;
+pub(crate) const XPSNR_DB_CAP: f64 = 60.0;
 
 /// One measured rung of the sigma ladder: what this strength costs and
 /// what it saves (the size + XPSNR columns behind the comparison
@@ -721,7 +721,7 @@ pub const SAMPLE_H: u32 = 270;
 /// The mid-luma band (8-bit) a sample window should sit in: grain only
 /// reads on the eye's working range - near black crushes it, blown
 /// highlights hide it. Matches the brightness picks' middle quintile.
-pub const GRAIN_LUMA_BAND: (u64, u64) = (40, 200);
+pub(crate) const GRAIN_LUMA_BAND: (u64, u64) = (40, 200);
 
 /// Which probe frame the samples come from: the MIDDLE brightness pick.
 /// The picks run dark to bright (10/30/50/70/90 % luma); film grain

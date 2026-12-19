@@ -139,7 +139,7 @@ impl CacheKind {
 /// FNV-1a 64-bit of a text as 16 hex digits: turns a generated script or a
 /// command line into a stable cache-key part. Not a security primitive - a
 /// cache hit is only trusted after the stamps matched the real files.
-pub fn hash_hex(text: &str) -> String {
+pub(crate) fn hash_hex(text: &str) -> String {
     format!("{:016x}", crate::hdrcache::fnv1a64(text.as_bytes()))
 }
 

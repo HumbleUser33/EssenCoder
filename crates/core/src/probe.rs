@@ -186,7 +186,7 @@ impl MasteringDisplay {
     /// inside 0..1 and luminances inside 1..10000 cd/m², min < max.
     /// Implausible blocks are dropped so the probe can read a deeper
     /// frame instead of shipping garbage to the encoder.
-    pub fn is_plausible(&self) -> bool {
+    pub(crate) fn is_plausible(&self) -> bool {
         let coords = [
             self.r_x, self.r_y, self.g_x, self.g_y, self.b_x, self.b_y, self.wp_x, self.wp_y,
         ];
