@@ -166,7 +166,10 @@ impl EssenCoderApp {
                                     !self.encode.autofit.running,
                                     theme::primary_button(
                                         format!("{} Use this strength", theme::icon::CHECK),
-                                        true,
+                                        // The same flag as add_enabled: egui does not
+                                        // dim an explicitly-filled button, so passing
+                                        // `true` here left it amber while unclickable.
+                                        !self.encode.autofit.running,
                                     ),
                                 )
                                 .on_hover_text(

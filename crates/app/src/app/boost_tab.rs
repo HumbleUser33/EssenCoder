@@ -179,11 +179,10 @@ impl EssenCoderApp {
                                      unaffected. Each worker re-decodes the source, so they\n\
                                      share the cores and their memory budget is split; the cap\n\
                                      is 8 because past that decoding and RAM stop paying off.\n\
-                                     With FFT3D denoise on, auto uses 1: measured, a second
-                                       worker gains nothing\\n\\
-                                     while each one eats ~2 GB of OpenCL buffers at 4K. A manual\n\
-                                     count is honoured (VRAM permitting) - some sessions do\n\
-                                     keep scaling.",
+                                     With FFT3D denoise on, auto uses 1: measured, a second\n\
+                                     worker gains nothing while each one eats ~2 GB of OpenCL\n\
+                                     buffers at 4K. A manual count is honoured (VRAM\n\
+                                     permitting) - some sessions do keep scaling.",
                                 );
                             let gpu_denoise = self.encode.settings.filters.denoise.enabled;
                             egui::ComboBox::from_id_salt("boost_jobs_combo")
