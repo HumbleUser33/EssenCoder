@@ -344,10 +344,17 @@ fn hdr_card(ui: &mut egui::Ui, info: &VideoInfo) {
             }
         });
         if let Some(p) = hdr.dovi_profile {
+            // The compatibility id is the container's own claim: 0 = the
+            // base layer is NOT readable as plain HDR10 (profiles 5, 7.0) -
+            // saying "readable" there would contradict the P5 note below.
             let line = match hdr.dovi_bl_compatibility {
-                Some(c) => format!(
+                Some(c) if c >= 1 => format!(
                     "Dolby Vision profile {p}: the base layer is readable by a plain HDR10 \
                      player (compatibility id {c})"
+                ),
+                Some(c) => format!(
+                    "Dolby Vision profile {p}: the base layer is NOT readable as plain HDR10 - \
+                     a Dolby Vision player is needed (compatibility id {c})"
                 ),
                 None => format!("Dolby Vision profile {p}"),
             };
