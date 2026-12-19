@@ -486,33 +486,7 @@ mod tests {
         v
     }
 
-    /// A unique temp folder per call (deleted when the test ends - a test
-    /// fixture, not a user file).
-    struct TmpDir(std::path::PathBuf);
-    impl TmpDir {
-        fn new(name: &str) -> Self {
-            let p = std::env::temp_dir().join(format!(
-                "essencoder-ivf-{name}-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
-            std::fs::create_dir_all(&p).unwrap();
-            Self(p)
-        }
-        fn file(&self, name: &str, bytes: &[u8]) -> std::path::PathBuf {
-            let path = self.0.join(name);
-            std::fs::write(&path, bytes).unwrap();
-            path
-        }
-    }
-    impl Drop for TmpDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::testtmp::TmpDir;
 
     fn scenes_of(payloads: &[Vec<u8>]) -> IvfScenes {
         let refs: Vec<&[u8]> = payloads.iter().map(|p| p.as_slice()).collect();

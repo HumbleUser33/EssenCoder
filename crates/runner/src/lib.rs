@@ -87,6 +87,8 @@ impl Default for Cancel {
 /// click - a later stage, another thread - sees it raised too.
 #[cfg(windows)]
 struct CancelEvent(windows::Win32::Foundation::HANDLE);
+// SAFETY: a Win32 event handle is process-wide - any thread may wait
+// it or fire it - and the stored value is never mutated after creation.
 #[cfg(windows)]
 unsafe impl Send for CancelEvent {}
 #[cfg(windows)]
@@ -611,6 +613,8 @@ impl JobGuard {
                     let _ = JOB.set(JobHandle(handle));
                 } else {
                     // Failed to configure: close and run without job.
+                    // SAFETY: the handle was created above and closed
+                    // nowhere else - the global JOB never took it.
                     unsafe {
                         let _ = windows::Win32::Foundation::CloseHandle(handle);
                     }
@@ -671,10 +675,12 @@ pub fn dedicated_gpu_free_mib() -> Option<u64> {
             unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }.ok()?;
         let mut best: Option<(u64, u64)> = None;
         for i in 0.. {
-            // EnumAdapters1 errors past the last adapter.
+            // SAFETY: a COM call on a live factory; the documented
+            // failure past the last adapter is what ends the loop.
             let Ok(adapter) = (unsafe { factory.EnumAdapters1(i) }) else {
                 break;
             };
+            // SAFETY: COM call on the live adapter from the line above.
             let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
                 continue;
             };
@@ -689,6 +695,8 @@ pub fn dedicated_gpu_free_mib() -> Option<u64> {
                 continue; // pre-Windows 10: no budget info
             };
             let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            // SAFETY: `info` is a default-initialized struct of the
+            // exact type the API fills through the &mut reference.
             let q = unsafe {
                 adapter3.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info)
             };
@@ -785,6 +793,8 @@ pub fn local_time_of_day() -> Option<(u32, u32, u32)> {
     #[cfg(windows)]
     {
         use windows::Win32::System::SystemInformation::GetLocalTime;
+        // SAFETY: takes no arguments and returns a value struct; the
+        // fields are read immediately, never trusted as handles.
         let st = unsafe { GetLocalTime() };
         Some((
             u32::from(st.wHour),
@@ -809,6 +819,8 @@ pub fn set_system_awake(awake: bool) {
         use windows::Win32::System::Power::{
             SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED,
         };
+        // SAFETY: only plain ES_* flag values go in; the return
+        // (the previous state) is documented as nothing to uphold here.
         unsafe {
             if awake {
                 SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);

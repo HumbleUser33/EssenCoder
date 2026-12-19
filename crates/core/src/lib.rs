@@ -24,6 +24,8 @@ pub mod probe;
 pub mod profiles;
 pub mod progress;
 pub mod settings;
+#[cfg(test)]
+mod testtmp;
 pub mod version;
 pub mod y4m;
 
