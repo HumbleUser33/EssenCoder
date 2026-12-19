@@ -889,8 +889,11 @@ pub(crate) fn spawn_worker(
                 None
             } else if settings.grain.mode == GrainMode::Table {
                 send(WorkerEvent::EncodeLine(
-                    "grain table (auto): no denoiser in the pipeline, so the encoder adds \
-                     its own grain (--film-grain -1)"
+                    // Pinned by scripts/test-grain.ps1 (checks 'no FFT3D
+                    // denoise in the pipeline'): the full explanation stays.
+                    "grain table (auto): no FFT3D denoise in the pipeline - the encoder \
+                     analyses the frames it encodes (--film-grain -1); the external \
+                     pre-analysis only earns its keep when a denoiser removes grain"
                         .to_string(),
                 ));
                 None

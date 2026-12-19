@@ -2,6 +2,65 @@
 
 All notable changes to EssenCoder, newest release first.
 
+## 0.7.0 - 2026-12-19
+
+The "ultra clean" release: a full read of every screen, every help text
+and the whole code base, with encoding behaviour frozen - the same
+movie settings produce the same command lines as 0.6.7.
+
+- **Stale and wrong claims corrected, page by page** (checked against
+  the code, and against the bundled tools where they differed): the
+  Audio page attributed the track delay to ffmpeg when mkvmerge applies
+  it since 0.5.0, described the old Opus order and a complexity rule
+  that does not exist; the Subtitles page still promised SRT
+  conversion; the Video page could claim HDR10-player compatibility for
+  a Dolby Vision profile that means exactly the opposite; the Denoise
+  page still named the renamed button "Apply"; unsourced claims ("a
+  preset above 10 drops weak scenes", "raise the workers on many-core
+  CPUs") are gone; help texts no longer point at documentation files
+  the portable zip does not ship, and no longer show literal
+  `\n` or markdown that egui drew as-is.
+- **Every control now says what it does.** The Tools row for ffmpeg
+  stopped claiming the MKV mux (mkvmerge does that since 0.5.0 - old
+  installs get a one-time label fix that never touches a row you
+  renamed); "update check finished: 0 tool(s) available" now says the
+  truth (every tool is up to date); the scene-cut progress bar
+  describes the pipe feed the detector really uses. The controls that
+  had no hover help while every neighbour did got one: the whole
+  Denoise grid, the AV1 page's rate-control row, the Resize and Crop
+  fields, the Audio frame-size and downmix, and a dozen buttons.
+- **Help texts condensed, one word per thing.** Same facts, fewer
+  words (~4 % of the long texts, the Auto-Boost page alone by 15 %):
+  "the fast pass", "the final encode", "the source", "The authors'
+  default" - every measured number that justifies a default stayed.
+- **Safer destructive clicks and one Cancel.** Deleting a cache now
+  asks twice, like deleting a profile (one cache holds tens of minutes
+  of analysis); the Encode page no longer shows a dead red Cancel
+  during a queue run; the disabled Muxing arrows explain why they are
+  disabled; a refused "Encode" click names its reason on the page
+  instead of only in the collapsed log; a failed queue save or a
+  failed job's reason stays visible instead of flashing once.
+- **Closing the window now asks about every long job.** Until now the
+  red-X guard covered encodes and queue jobs; a separate audio encode
+  or film analysis died silently. The dialog names the work that is
+  running, and "Quit anyway" stops all of it.
+- **Honest logs.** Auto-Boost announces 1/4 to 4/4; a job that ends
+  "Done WITH WARNING" writes that warning (and the kept video's path)
+  into app.log too; mux failures print a readable exit code instead of
+  a debug struct.
+- **Crash and orphan windows closed in the worker threads** (invisible
+  when nothing happens): a missing grain tool is now a logged skip
+  instead of a rare panic that took the whole app with it; children
+  spawned between a Cancel click and their start are now caught and
+  killed; stderr cuts no longer panic on non-ASCII text.
+- **The internals got the same review as the texts** (behaviour
+  frozen): the 5 500-line command builder is now seven domain files,
+  the encode worker's final assembly its own file, five copies of the
+  "last lines of stderr" logic became one, shared widgets (progress
+  lanes, pan sliders, muted hint text) appear across the pages, and
+  the crates' public surface was narrowed to what the app really
+  calls. 416 unit tests, and the full 16-script end-to-end suite re-run.
+
 ## 0.6.7 - 2026-12-19
 
 - **Opening a movie now builds its source index right away, in the
