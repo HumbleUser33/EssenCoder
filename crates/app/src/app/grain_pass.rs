@@ -182,6 +182,13 @@ pub(crate) fn grain_table_pass(g: &mut GrainPass) -> Option<PathBuf> {
                     ));
                     let mut scd_cmd = std::process::Command::new(scd);
                     scd_cmd.args(fgt::scd_args(g.source, &cfg));
+                    // The tool only writes its per-frame line to a terminal
+                    // unless this env var asks for it (see SCD_PROGRESS_ENV):
+                    // without it a movie-long run is a frozen bar and reads
+                    // as a hang (the 2026-12-18 field report: 2 h 51 with no
+                    // output on a 30 GB movie that actually finishes in ~1 h
+                    // when the machine is free).
+                    scd_cmd.env(fgt::SCD_PROGRESS_ENV, "1");
                     super::prep::note_command(g.send, "grain: scene cuts", &scd_cmd);
                     let r = (|| -> std::io::Result<bool> {
                         let mut child = essencoder_runner::StreamedChild::spawn(&mut scd_cmd)?;
@@ -192,13 +199,50 @@ pub(crate) fn grain_table_pass(g: &mut GrainPass) -> Option<PathBuf> {
                             let _ = child.kill();
                             return Ok(false);
                         }
-                        // Silent on a pipe (measured v1.0.0); drained so
-                        // a chatty or failing run cannot fill the buffer.
+                        // Progress lines drive this stage's bar here; the
+                        // rest is drained so a chatty or failing run cannot
+                        // fill the pipe buffer.
                         let mut out_err = child.take_stderr();
                         let status = std::thread::scope(|s| {
                             if let Some(err) = out_err.take() {
+                                let send = g.send;
+                                let grain_lane = g.grain_lane;
                                 s.spawn(move || {
-                                    essencoder_core::lineio::for_each_line(err, |_| {})
+                                    let mut counted_logged = false;
+                                    essencoder_core::lineio::for_each_line(err, |l| {
+                                        let Some((done, total, fps)) = fgt::scd_progress_line(l)
+                                        else {
+                                            return;
+                                        };
+                                        // One log line when the tool leaves
+                                        // its silent index phase: the job
+                                        // log then proves how long the index
+                                        // took and what the tool's own speed
+                                        // estimate is (e2e pins this line).
+                                        if !counted_logged {
+                                            if let Some(tot) = total {
+                                                counted_logged = true;
+                                                (send)(WorkerEvent::EncodeLine(format!(
+                                                    "scene-cut detection: frame counting started \
+                                                     ({tot} frames to read)"
+                                                )));
+                                            }
+                                        }
+                                        let p = essencoder_core::progress::EncodeProgress {
+                                            frames_done: done,
+                                            frames_total: total.unwrap_or(0),
+                                            fps,
+                                            is_analysis: true,
+                                            stage: essencoder_core::progress::ProgressStage::
+                                                GrainScenes,
+                                            ..Default::default()
+                                        };
+                                        (send)(if grain_lane {
+                                            WorkerEvent::GrainProgress(p)
+                                        } else {
+                                            WorkerEvent::EncodeProgress(p)
+                                        });
+                                    });
                                 });
                             }
                             child.wait()
@@ -526,40 +570,100 @@ pub(crate) fn grain_table_pass(g: &mut GrainPass) -> Option<PathBuf> {
     let mut pumped = essencoder_core::y4m::Pumped::default();
     let mut feed_error: Option<String> = None;
     let mut err_text = String::new();
+    // A feed that never delivers a single frame is the failure users
+    // experience as a frozen 0% (the 2026-12-18 field report): until now
+    // the producer's stderr was drained into the void, so the log showed
+    // nothing. Count the pumped frames where they are counted, keep the
+    // feed's last stderr lines, and let a watchdog say so when frame 0
+    // never arrives - a slow middle frame is normal, no frame at all is
+    // the anomaly.
+    let fed = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let feed_tail: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<String>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+    let feed_children_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let status = std::thread::scope(|scope| {
         let counter = match (feed_stdout.take(), fg_stdin.take()) {
-            (Some(out), Some(stdin)) => Some(scope.spawn(move || {
-                let mut out = out;
-                let mut stdin = stdin;
-                essencoder_core::y4m::pump_frames(&mut out, &mut stdin, |n| {
-                    let secs = began.elapsed().as_secs_f64().max(0.05);
-                    let p = essencoder_core::progress::EncodeProgress {
-                        frames_done: n,
-                        frames_total: feed_total,
-                        fps: n as f64 / secs,
-                        kbps: 0.0,
-                        size_mb: 0.0,
-                        is_analysis: true,
-                        stage: essencoder_core::progress::ProgressStage::GrainTable,
-                        first_run: false,
-                    };
-                    (send)(if grain_lane {
-                        WorkerEvent::GrainProgress(p)
-                    } else {
-                        WorkerEvent::EncodeProgress(p)
-                    });
-                })
+            (Some(out), Some(stdin)) => Some(scope.spawn({
+                let fed = fed.clone();
+                move || {
+                    let mut out = out;
+                    let mut stdin = stdin;
+                    essencoder_core::y4m::pump_frames(&mut out, &mut stdin, |n| {
+                        fed.store(n, std::sync::atomic::Ordering::Relaxed);
+                        let secs = began.elapsed().as_secs_f64().max(0.05);
+                        let p = essencoder_core::progress::EncodeProgress {
+                            frames_done: n,
+                            frames_total: feed_total,
+                            fps: n as f64 / secs,
+                            kbps: 0.0,
+                            size_mb: 0.0,
+                            is_analysis: true,
+                            stage: essencoder_core::progress::ProgressStage::GrainTable,
+                            first_run: false,
+                        };
+                        (send)(if grain_lane {
+                            WorkerEvent::GrainProgress(p)
+                        } else {
+                            WorkerEvent::EncodeProgress(p)
+                        });
+                    })
+                }
             })),
             _ => None,
         };
         // Producer stderr: chatter (and errors the tool itself reports
-        // better), drained only so a full pipe buffer cannot stall it.
+        // better), drained so a full pipe buffer cannot stall it, and
+        // kept in a small ring so the watchdog can quote it.
         if let Some(prod) = producer.as_mut() {
             if let Some(err) = prod.take_stderr() {
+                let tail = feed_tail.clone();
                 scope.spawn(move || {
-                    essencoder_core::lineio::for_each_line(err, |_| {});
+                    essencoder_core::lineio::for_each_line(err, |l| {
+                        let trimmed = l.trim();
+                        if trimmed.is_empty() {
+                            return;
+                        }
+                        let mut q = tail.lock().unwrap_or_else(|p| p.into_inner());
+                        q.push_back(trimmed.to_string());
+                        while q.len() > 12 {
+                            q.pop_front();
+                        }
+                    });
                 });
             }
+        }
+        if use_pipe {
+            let fed = fed.clone();
+            let tail = feed_tail.clone();
+            let done = feed_children_done.clone();
+            let send_watch = g.send;
+            scope.spawn(move || {
+                const QUIET_LIMIT: std::time::Duration = std::time::Duration::from_secs(180);
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    let live = fed.load(std::sync::atomic::Ordering::Relaxed);
+                    let over = done.load(std::sync::atomic::Ordering::Relaxed);
+                    if live > 0 || over || began.elapsed() >= QUIET_LIMIT {
+                        if live == 0 && !over {
+                            let q = tail.lock().unwrap_or_else(|p| p.into_inner());
+                            let why = if q.is_empty() {
+                                "the feed process printed nothing".to_string()
+                            } else {
+                                let last: Vec<&str> =
+                                    q.iter().rev().take(4).map(String::as_str).collect();
+                                format!("last feed output: {}", last.join(" | "))
+                            };
+                            (send_watch)(WorkerEvent::EncodeLine(format!(
+                                "grain feed: no frame after {} s - the analysis is stuck before \
+                                 frame 0 ({why}) - Cancel drops the grain and starts the encode \
+                                 without it",
+                                QUIET_LIMIT.as_secs()
+                            )));
+                        }
+                        return;
+                    }
+                }
+            });
         }
         if let Some(out) = feed_stdout_unused.take() {
             scope.spawn(move || {
@@ -575,6 +679,9 @@ pub(crate) fn grain_table_pass(g: &mut GrainPass) -> Option<PathBuf> {
             });
         }
         let status = child.wait();
+        // The children are gone: the watchdog must not warn on a fast
+        // failed run, it watches the live pipe only.
+        feed_children_done.store(true, std::sync::atomic::Ordering::Relaxed);
         if let Some(counter) = counter {
             match counter.join() {
                 Ok(Ok(p)) => pumped = p,

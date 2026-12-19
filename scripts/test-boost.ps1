@@ -58,9 +58,12 @@ Log ""
 # ---------------------------------------------------------------------------
 # Build first: a Test-Path check alone happily runs a binary from BEFORE
 # the last code change (measured 2026-12-17: a scene-cache feature e2e
-# "failed" six ways against a pre-feature exe).
-cargo build --manifest-path (Join-Path $root 'Cargo.toml') 2>&1 |
-    ForEach-Object { if ($_ -is [string] -and $_ -notmatch '^\s*$') { Log "  cargo: $_" } }
+# "failed" six ways against a pre-feature exe). The redirect runs INSIDE
+# cmd: with $ErrorActionPreference = 'Stop' a PowerShell-side 2>&1 turns
+# cargo's normal "Compiling" stderr lines into terminating errors, which
+# killed this suite the first time cargo really had to build (2026-12-19).
+cmd /c "cargo build --manifest-path `"$root\Cargo.toml`" 2>&1" |
+    ForEach-Object { if ($_ -notmatch '^\s*$') { Log "  cargo: $_" } }
 Check ($LASTEXITCODE -eq 0) 'cargo build ok (the suite runs current code)' "exit=$LASTEXITCODE"
 Check (Test-Path $exe) 'EssenCoder.exe built' $exe
 Check (Test-Path $ffmpeg) 'ffmpeg present' $ffmpeg
@@ -522,6 +525,11 @@ if (-not (Test-Path $fgExe) -or -not (Test-Path $dvClip)) {
     $sceneFiles = @(Get-ChildItem $grainCacheDir -Filter 'scenes-*.cfg' -ErrorAction SilentlyContinue)
     Check ($sceneFiles.Count -eq 1) 'scene-cut list cached by the overlap run' "$($sceneFiles.Count) files"
     Check ($encOvl -match 'detecting scene cuts') 'the cold overlap run detected the scene cuts'
+    # SVT_SCD_PROGRESS wiring proof: the tool's own frame line reached the
+    # app and was logged once (before the fix the detector emitted NOTHING
+    # on a pipe - the movie-scale "frozen 0%" the 2026-12-18 report was
+    # about). The line also records the frame total the tool itself sees.
+    Check ($encOvl -match 'scene-cut detection: frame counting started') 'the detector frame counter reached the log (SVT_SCD_PROGRESS)'
     Remove-Item (Join-Path $grainCacheDir 'fgtable-*') -Force -ErrorAction SilentlyContinue
     $outSc = Join-Path $work 'ovl-scene.webm'
     $jobScFile = Join-Path $work 'ovl-scene.job.json'

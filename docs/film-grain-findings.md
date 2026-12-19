@@ -193,6 +193,34 @@ Key facts the implementation relies on:
     bundled v4.3.1-fast, `--film-grain -1` at preset 8 prints nothing - so
     the Grain page keeps that amber warning on the Manual mode alone.
 
+12. **Scene-cut detection timing and the `SVT_SCD_PROGRESS` switch
+    (2026-12-18/19 field report).** A 3 h 4K DV P5 WEB-DL (30 GB,
+    266 165 frames) job ran the detector under the scoring overlap for
+    2 h 51 with zero output; the user cancelled and the job failed - the
+    bar showed a frozen "0 / 266 165 frames" (the app's own feed counter,
+    not the tool's: on a redirected pipe the tool prints nothing). Run by
+    hand on the same machine (`SVT_SCD_PROGRESS=1`), the same file takes
+    ~4 min of silent FFMS2 open + index, then the analysis runs at
+    77 fps: **about 1 h total, no hang** - under two saturated scoring
+    workers plus below-normal priority it simply crawls, invisibly. Path
+    length was checked and ruled out (163 chars; a >260 path fails
+    `FFMS2: Cannot open` in 0.06 s, not after hours). Found in
+    `svt_scd_tool.c` (Essential-v4.3.1): `scd_progress_enabled()` reads
+    the env var `SVT_SCD_PROGRESS` (any value except 0/false/off) BEFORE
+    falling back to `isatty(stderr)`, and the monitor thread renders
+    `[#####-----] 1234/266165  45.60 fps  elapsed 01:23  eta 05:31` to
+    stderr flushed every 500 ms. The app now sets the variable, parses
+    the line (`fgtable::scd_progress_line`, CR-split like the encoder
+    progress) and the grain lane shows the real frames/fps/ETA; before
+    the first line it sweeps with an explicit "opening and indexing the
+    source" label. Side fix from the same report: the grain analysis feed
+    (vspipe/ffmpeg producer) used to drain its stderr into the void, so a
+    stall at frame 0 left no trace - the last lines are now kept and a
+    watchdog logs `grain feed: no frame after 180 s ...` naming them.
+    Consequence for the user: the scene-cut list is cached per source
+    once it completes, so the cost is one pass per movie (item 10 of the
+    overlap notes in AGENTS.md, roadmap item 57).
+
 App behavior: `GrainMode::Table` runs SCD + FG before the final pass when
 the pipeline denoises (otherwise the encoder analyses itself, item 11),
 passes `--fgs-table <temp>` (never `--film-grain`), removes the temps with

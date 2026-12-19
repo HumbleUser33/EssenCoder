@@ -2,6 +2,30 @@
 
 All notable changes to EssenCoder, newest release first.
 
+## Unreleased
+
+- **Scene-cut detection shows real progress (the "frozen 0%" mystery solved).**
+  The grain analysis's first phase (detecting scene cuts) reads the whole movie
+  file, and the detector tool prints nothing while it runs - on a 3 h 4K film
+  that silence lasts minutes during indexing and about an hour while counting,
+  so a healthy job looked stuck (a user cancelled one after 2 h 51). The app now
+  turns on the tool's hidden progress switch (`SVT_SCD_PROGRESS`), reads its
+  counter, and the grain bar shows real frames, speed and ETA; until the first
+  count arrives the bar says plainly "opening and indexing the source". A log
+  line marks the moment counting starts, so the log now proves how long each
+  phase took.
+- **A grain feed that never delivers a frame says so.** If the analysis gets
+  stuck before its very first frame, after 3 minutes the log states it and
+  quotes the feed's last error lines (they used to be thrown away) - instead
+  of a silent 0%.
+- **Honest log line when the final pass waits on the grain analysis**: after
+  the Auto-Boost scoring finishes, if the grain scan is still running, the job
+  log now says "final pass: waiting for the grain analysis" rather than being
+  quiet about the wait.
+- **Tools page: the "CPU variant" list loads on first open** - it used to stay
+  empty ("(auto)" only) until a full "Check for updates" had been run.
+- Fixed a typo in the Auto-Boost "Scoring workers" tooltip ("auto auto").
+
 ## 0.6.2 - 2026-12-18
 
 - **Video page: the Chapters block is no longer a small scroll box** - it

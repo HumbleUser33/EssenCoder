@@ -33,16 +33,18 @@ pub(crate) fn fmt_secs(total: f64) -> String {
 /// the audio lane's green (theme::lane_grain).
 pub(crate) fn grain_progress_ui(ui: &mut egui::Ui, p: EncodeProgress, width: Option<f32>) {
     let (total, done) = (p.frames_total, p.frames_done);
-    if p.stage == essencoder_core::progress::ProgressStage::GrainScenes {
-        // Scene-cut detection reads the whole source and SvtScdEssential
-        // reports nothing on a pipe (measured v1.0.0): sweep so the lane
-        // visibly works, and say which phase this is - the frame-counted
-        // analysis bar starts after it.
+    if p.stage == essencoder_core::progress::ProgressStage::GrainScenes && total == 0 {
+        // Scene-cut detection is still inside the FFMS2 open + index: it
+        // prints nothing before frame counting begins (measured: minutes
+        // on a 30 GB file even when it runs well), so sweep - and say
+        // which phase this is. From the tool's first progress line on
+        // (`SVT_SCD_PROGRESS`, `fgtable::scd_progress_line`) this same
+        // lane renders the real counter below.
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(90));
         let frac = (ui.input(|i| i.time) as f32 % 1.5) / 1.5;
         let mut bar = egui::ProgressBar::new(frac)
-            .text("grain analysis - detecting scene cuts")
+            .text("grain analysis - scene cuts: opening and indexing the source")
             .fill(theme::lane_grain());
         if let Some(w) = width {
             bar = bar.desired_width(w);
@@ -161,10 +163,18 @@ pub(crate) fn progress_text(p: &EncodeProgress, total: u64, done: u64) -> String
         return "analyzing grain table (pre-analysis) - reading every frame, please wait"
             .to_string();
     }
+    if p.stage == essencoder_core::progress::ProgressStage::GrainScenes && total == 0 {
+        // The detector is still opening and indexing the source file:
+        // the tool reports nothing before frame counting begins
+        // (measured: minutes on a 30 GB movie even when it runs well).
+        return "detecting scene cuts - opening and indexing the source (the counter starts after)"
+            .to_string();
+    }
     let stage_label = match p.stage {
         essencoder_core::progress::ProgressStage::FastPass => " (fast pass)",
         essencoder_core::progress::ProgressStage::Scoring => " (scoring)",
         essencoder_core::progress::ProgressStage::GrainTable => " (grain table)",
+        essencoder_core::progress::ProgressStage::GrainScenes => " (scene cuts)",
         _ => "",
     };
     let total_text = if total > 0 {
@@ -286,6 +296,24 @@ mod tests {
         );
         assert!(t.starts_with("analyzing grain table"), "{t}");
         assert!(!t.contains('/'), "{t}");
+        assert!(!t.contains("ETA"), "{t}");
+        // Scene cuts: real counts once SVT_SCD_PROGRESS drives them...
+        let mut running =
+            essencoder_core::progress::stage_start(266165, ProgressStage::GrainScenes);
+        running.frames_done = 4067;
+        running.fps = 77.58;
+        let t = progress_text(&running, 266165, 4067);
+        assert!(
+            t.starts_with("analyzing (scene cuts) 4067 / 266165 frames"),
+            "{t}"
+        );
+        // ... and an honest indexing line before the tool's first one.
+        let t = progress_text(
+            &essencoder_core::progress::stage_start(0, ProgressStage::GrainScenes),
+            0,
+            0,
+        );
+        assert!(t.starts_with("detecting scene cuts - opening"), "{t}");
         assert!(!t.contains("ETA"), "{t}");
     }
 

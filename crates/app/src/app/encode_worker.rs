@@ -690,6 +690,11 @@ pub(crate) fn spawn_worker(
             };
             let boost_outcome = if overlap_grain {
                 let mut joined: Option<(Option<PathBuf>, Vec<PathBuf>)> = None;
+                // Set by the grain thread as its last act: the join below
+                // logs an honest waiting line only when the analysis
+                // really is still running (the field case: scoring ends,
+                // grain crawls on, and everything looked frozen).
+                let grain_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let outcome = std::thread::scope(|s| {
                     let mut handle: Option<
                         std::thread::ScopedJoinHandle<'_, (Option<PathBuf>, Vec<PathBuf>)>,
@@ -736,6 +741,7 @@ pub(crate) fn spawn_worker(
                                 grain_lane: true,
                                 send: &send,
                             });
+                            grain_done.store(true, std::sync::atomic::Ordering::Relaxed);
                             (table, grain_temps)
                         }));
                     };
@@ -750,6 +756,16 @@ pub(crate) fn spawn_worker(
                         }
                     }
                     if let Some(h) = handle.take() {
+                        if !grain_done.load(std::sync::atomic::Ordering::Relaxed) {
+                            // The scoring is done and the encode waits on
+                            // the grain: say so (this is exactly where a
+                            // starved scene-cut detection used to hang the
+                            // job with no explanation in the log).
+                            send(WorkerEvent::EncodeLine(
+                                "final pass: waiting for the grain analysis to finish (the encode starts right after)"
+                                    .to_string(),
+                            ));
+                        }
                         match h.join() {
                             Ok(pair) => joined = Some(pair),
                             Err(_) => send(WorkerEvent::EncodeLine(

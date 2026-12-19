@@ -90,6 +90,12 @@ Log ""
 # 0. Prerequisites + source. Real footage only: the analyser reports
 #    "0 frame(s) produced grain parameters" on synthetic noise.
 # ---------------------------------------------------------------------------
+# Build first (same trap test-boost documents: Test-Path alone can run a
+# binary from before the last code change; redirect inside cmd so cargo's
+# stderr does not trip $ErrorActionPreference).
+cmd /c "cargo build --manifest-path `"$root\Cargo.toml`" 2>&1" |
+    ForEach-Object { if ($_ -notmatch '^\s*$') { Log "  cargo: $_" } }
+Check ($LASTEXITCODE -eq 0) 'cargo build ok (the suite runs current code)' "exit=$LASTEXITCODE"
 Check (Test-Path $exe) 'EssenCoder.exe built' $exe
 Check (Test-Path $ffmpeg) 'ffmpeg present' $ffmpeg
 $fg = Join-Path $root 'target\debug\tools\svt-av1-companion\SvtFgEssential.exe'
@@ -447,13 +453,19 @@ $size7 = (Get-Item $out7 -ErrorAction SilentlyContinue).Length
 # 64 bytes: with FFT3D in the pipeline the encode is not reproducible frame
 # to frame (OpenCL), so only the order of magnitude can be pinned.
 Check ([math]::Abs($size7 - $size2) -le [math]::Max(1024, 0.15 * $size2)) 'cached encode matches the fresh one' "cached=$size7 fresh=$size2"
-# A different multiplier produces a different table: must re-analyse.
+# A different multiplier produces a different table: the grain analysis
+# must re-run. What must NOT re-run is the scene-cut detection (0.6.1):
+# its list is cached per source, independent of the multiplier. So pin
+# the EXACT table-cache line here - the loose 'reusing the cached' also
+# matched the cached scene-cut list line and cried "cache hit" wrongly.
 $out7b = Join-Path $work 'fgs-auto-mult.webm'
 $job7b = $job7.Replace('"fgs_multiplier": 1.0', '"fgs_multiplier": 0.8').Replace((& $esc $out7), (& $esc $out7b))
 $r = Run-Job 'fgs-auto-mult' $job7b
 Check ($r.code -eq 0 -and $r.text -match 'FINAL ok=true') 'multiplier-0.8 encode ok' "exit=$($r.code)"
-Check ($r.text -notmatch 'reusing the cached') 'multiplier change did not hit the cache'
-Check ($r.text -match 'detecting scene cuts') 'multiplier change re-ran the analysis'
+Check ($r.text -notmatch 'reusing the cached film-grain analysis') 'multiplier change did not hit the table cache'
+Check ($r.text -match 'reusing the cached scene-cut list') 'multiplier change reused the cached scene-cut list'
+Check ($r.text -match '--multiplier 0.8') 're-analysis ran with the new multiplier'
+Check ($r.text -match 'grain table ready') 'multiplier change re-ran the grain analysis'
 # Diff mode never uses the cache: re-run the section-3 job on a new output.
 $out7c = Join-Path $work 'fgs-diff-again.webm'
 $job7c = $job3.Replace((& $esc $out3), (& $esc $out7c))

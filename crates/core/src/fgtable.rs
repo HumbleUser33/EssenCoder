@@ -50,6 +50,57 @@ pub fn scd_args(input: &Path, cfg_out: &Path) -> Vec<String> {
     vec![input.display().to_string(), cfg_out.display().to_string()]
 }
 
+/// Environment variable that forces `SvtScdEssential`'s per-frame
+/// progress onto stderr. The tool prints it only on a terminal unless
+/// this is set (read before the tty check in `svt_scd_tool.c` of
+/// Essential-v4.3.1: any value except 0/false/off, one line flushed to
+/// stderr every 500 ms). Inside the app stderr is a pipe, so without it
+/// a movie-long detection run shows nothing and reads as a hang.
+pub const SCD_PROGRESS_ENV: &str = "SVT_SCD_PROGRESS";
+
+/// Parses one `SvtScdEssential` progress line (measured v1.0.0):
+///
+/// ```text
+/// [#####-----] 1234/266165  45.60 fps  elapsed 01:23  eta 05:31
+/// ```
+///
+/// The speed is literally `-- fps` until the first frame lands (then
+/// 0.0), and the total is `?` when the reader does not know the frame
+/// count (never for FFMS2 file input). Returns `(frames_done, total,
+/// fps)`, or None for every other line.
+pub fn scd_progress_line(line: &str) -> Option<(u64, Option<u64>, f64)> {
+    let mut done: Option<u64> = None;
+    let mut total: Option<u64> = None;
+    for token in line.split_whitespace() {
+        let Some((head, tail)) = token.split_once('/') else {
+            continue;
+        };
+        let Ok(frames) = head.parse::<u64>() else {
+            continue;
+        };
+        done = Some(frames);
+        total = match tail {
+            "?" => None,
+            other => other.parse::<u64>().ok(),
+        };
+        break;
+    }
+    let done = done?;
+    // The speed sits in the token right before the " fps" unit; `--`
+    // (or anything unparsable) reads as 0.0 = "no speed yet".
+    let fps = line
+        .split_once(" fps")
+        .map(|(before, _)| {
+            before
+                .split_whitespace()
+                .next_back()
+                .and_then(|v| v.parse::<f64>().ok())
+                .unwrap_or(0.0)
+        })
+        .unwrap_or(0.0);
+    Some((done, total, fps))
+}
+
 /// `SvtFgEssential` automatic estimation (`--strength -1`). `source` is
 /// the file or `-` (y4m on stdin); `keyframes` is a `SvtScdEssential`
 /// config file so estimation resets on scene cuts (recommended).
@@ -160,6 +211,41 @@ mod tests {
     #[test]
     fn scd_uses_positional_arguments() {
         assert_eq!(scd_args(&p("in.mkv"), &p("out.cfg")), ["in.mkv", "out.cfg"]);
+    }
+
+    #[test]
+    fn parses_scd_progress_lines() {
+        // Real terminal capture (30 GB movie, 2026-12-19): bar + frames + speed.
+        let (done, total, fps) =
+            scd_progress_line("[------------] 4067/266165  77.58 fps  elapsed 00:52  eta 56:18")
+                .unwrap();
+        assert_eq!((done, total, fps), (4067, Some(266165), 77.58));
+        // A late line with a filled bar keeps the same shape.
+        let (done, total, fps) =
+            scd_progress_line("[#####-----] 1234/266165  45.60 fps  elapsed 01:23  eta 05:31")
+                .unwrap();
+        assert_eq!((done, total, fps), (1234, Some(266165), 45.60));
+        // Before the first frame the speed is literally "--" -> 0.0.
+        let (done, total, fps) =
+            scd_progress_line("0/266165  -- fps  elapsed 00:00  eta --:--").unwrap();
+        assert_eq!((done, total, fps), (0, Some(266165), 0.0));
+        // A reader without a known total prints "?" (never FFMS2 files).
+        let (done, total, fps) =
+            scd_progress_line("7/?  12.00 fps  elapsed 00:01  eta --:--").unwrap();
+        assert_eq!((done, total), (7, None));
+        assert!((fps - 12.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn scd_progress_ignores_other_lines() {
+        assert!(scd_progress_line("").is_none());
+        assert!(scd_progress_line("FFMS2: Cannot open C:/x/film.mp4: nope").is_none());
+        // The grain tool's summary carries " fps" but no frame fraction.
+        assert!(scd_progress_line(
+            "FFMS2: Initialized video source - 1280x720, 96 frames, 23.98 fps"
+        )
+        .is_none());
+        assert!(scd_progress_line("ForceKeyFrames=100,200,300").is_none());
     }
 
     #[test]
