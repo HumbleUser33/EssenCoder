@@ -64,6 +64,16 @@ just not in the docs.
 3. Consider enabling the progress line by default even on a non-tty
    stderr (it costs one flushed line per 500 ms, and anything that wants
    it clean can set `SVT_SCD_PROGRESS=0`).
+4. **Reuse an existing FFMS2 index when present** — `FFMS_InitIndex` +
+   `FFMS_ReadIndex` before falling back to `CreateIndexer` +
+   `DoIndexing2`. Right now a file the user (or another tool) already
+   indexed is scanned from scratch every run: in file-input mode the tool
+   decodes the whole movie twice (once to index, once to analyze), and a
+   front end cannot share the cost across runs. A one-time
+   `--ffindex <path>` flag (or honoring `<source>.ffindex` next to the
+   file, with the usual rebuild-on-mismatch check) would remove the
+   silent phase entirely on the second and later runs — it is the one
+   movie-scale cost in the pipeline that no caller can cache for you.
 
 Thanks for the tool — the `--keyframes` handoff into `SvtFgEssential`
 works well, and the progress line itself is exactly the right shape.
