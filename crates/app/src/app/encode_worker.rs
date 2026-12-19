@@ -301,10 +301,12 @@ pub(crate) fn spawn_worker(
                         }
                     }
                     (None, audio) if audio.opus.reencode && audio.mode == AudioMode::Select => {
+                        // One statement of the fact here; the warning that
+                        // rides with the finished job (audio_why) carries
+                        // what it cost. Both in the same second used to
+                        // say the same sentence twice, in two tenses.
                         send(WorkerEvent::EncodeLine(
-                            "audio: ffmpeg not found - the Opus encode is skipped, the \
-                             chosen tracks will be copied"
-                                .to_string(),
+                            "audio: ffmpeg not found - the Opus encode is skipped".to_string(),
                         ));
                         audio_why = Some(
                             "the Opus encode could not start (ffmpeg not found) - tracks \
@@ -433,9 +435,9 @@ pub(crate) fn spawn_worker(
                 "HDR source without plausible mastering-display / content-light metadata: encoding without the HDR10 static flags".to_string(),
             ));
         }
-        // MKV container: the encoder writes a temporary WebM; ffmpeg then
-        // copy-muxes it (plus the source's audio/subtitle tracks) into the
-        // final .mkv. Direct WebM output needs no second step.
+        // MKV container: the encoder writes a temporary WebM; mkvmerge then
+        // assembles the final .mkv from it (plus the source's audio and
+        // subtitle tracks). Direct WebM output needs no second step.
         let mux_target = (settings.container == Container::Mkv).then(|| output.clone());
         let encode_out = mux_target
             .as_ref()
@@ -791,7 +793,7 @@ pub(crate) fn spawn_worker(
                     // Keep the full-resolution list: build_encode_args_with_zones_cfg
                     // sends long ones through the encoder's `-c` config file
                     // (the CLI value buffer is 2048 bytes, ZONES_ARG_MAX_CHARS).
-                    log.line(&format!("auto-boost: applying {} zones", zones.len()));
+                    log.line(&format!("Auto-Boost 4/4: applying {} zones", zones.len()));
                     settings.zones = zones;
                 }
                 Err(why) => {
@@ -875,7 +877,8 @@ pub(crate) fn spawn_worker(
                 None
             } else if settings.grain.mode == GrainMode::Table {
                 send(WorkerEvent::EncodeLine(
-                    "grain table (auto): no FFT3D denoise in the pipeline - the encoder analyses the frames it encodes (--film-grain -1); the external pre-analysis only earns its keep when a denoiser removes grain"
+                    "grain table (auto): no denoiser in the pipeline, so the encoder adds \
+                     its own grain (--film-grain -1)"
                         .to_string(),
                 ));
                 None
@@ -1137,8 +1140,8 @@ pub(crate) fn spawn_worker(
                         format!("VapourSynth could not read the filtered source: {detail}");
                     if err.contains("failed to construct index") {
                         why.push_str(
-                            " - hint: delete the .lwi file next to the source, make sure no \
-                                 other encode is still writing that file, then try again",
+                            " - hint: clear the Source index cache on the Tools page, make \
+                             sure no other encode is still running, then try again",
                         );
                     }
                     clean_dyn_temps(&dyn_temps);
@@ -1221,7 +1224,7 @@ pub(crate) fn spawn_worker(
                 let _ = vp.kill();
                 let _ = vp.wait();
             }
-            fail("encoder has no stderr?".to_string(), &output);
+            fail("the encoder closed without a message".to_string(), &output);
             return;
         };
         // The parser sees every status line, but the UI only gets an
@@ -1600,7 +1603,15 @@ pub(crate) fn spawn_worker(
                             }
                             let mstatus = mc.wait();
                             pid_slot.lock().unwrap().clear();
-                            log.line(&format!("mux exited: {mstatus:?}"));
+                            // Readable exit code, not the Debug struct:
+                            // this line lands in the user's job log.
+                            log.line(&format!(
+                                "mux exited: {}",
+                                match &mstatus {
+                                    Ok(s) => s.to_string(),
+                                    Err(err) => err.to_string(),
+                                }
+                            ));
                             match mstatus {
                                 Ok(s) if s.success() => {
                                     let _ = std::fs::remove_file(&encode_out);
@@ -1638,8 +1649,8 @@ pub(crate) fn spawn_worker(
                         encode_out.clone()
                     };
                     why = format!(
-                        "mux failed ({w}) - the finished video is kept at {}, \
-                         mux its audio later or re-encode once the cause is fixed",
+                        "mux failed ({w}) - the finished video is kept at {} (video \
+                         only); fix the cause above and start the job again",
                         kept.display()
                     );
                     log.line(&why);

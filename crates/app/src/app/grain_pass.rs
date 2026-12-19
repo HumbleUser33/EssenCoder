@@ -248,14 +248,16 @@ pub(crate) fn grain_table_pass(g: &mut GrainPass) -> Option<PathBuf> {
                                 return None;
                             }
                             line(
-                                "scene-cut detection failed - estimating without the keyframe list"
+                                "scene-cut detection failed - the grain table will estimate \
+                                 the cuts itself"
                                     .to_string(),
                             );
                             None
                         }
                         Err(err) => {
                             line(format!(
-                                "scene-cut detection failed ({err}) - estimating without the keyframe list"
+                                "scene-cut detection failed ({err}) - the grain table will \
+                                 estimate the cuts itself"
                             ));
                             None
                         }
@@ -264,7 +266,8 @@ pub(crate) fn grain_table_pass(g: &mut GrainPass) -> Option<PathBuf> {
             }
             None => {
                 line(
-                    "SvtScdEssential is not installed - estimating without the keyframe list"
+                    "SvtScdEssential is not installed - the grain table will estimate the \
+                     cuts itself"
                         .to_string(),
                 );
                 None
@@ -289,7 +292,11 @@ pub(crate) fn grain_table_pass(g: &mut GrainPass) -> Option<PathBuf> {
                 return None;
             }
             None => {
-                line("grain table (difference): select the original grainy video first - encoding without the table".to_string());
+                line(
+                    "grain table (difference): pick the original grainy video on the Grain page - \
+              encoding without the table"
+                        .to_string(),
+                );
                 return None;
             }
         }
@@ -348,7 +355,8 @@ pub(crate) fn grain_table_pass(g: &mut GrainPass) -> Option<PathBuf> {
             Ok(o) if o.status.success() && out.is_file() => {}
             Ok(o) => {
                 line(format!(
-                    "conversion failed ({}) - encoding without the table",
+                    "grain table (difference): creating the denoised copy failed ({}) - \
+                     encoding without the table",
                     String::from_utf8_lossy(&o.stderr)
                         .lines()
                         .last()
@@ -358,7 +366,8 @@ pub(crate) fn grain_table_pass(g: &mut GrainPass) -> Option<PathBuf> {
             }
             Err(err) => {
                 line(format!(
-                    "conversion failed ({err}) - encoding without the table"
+                    "grain table (difference): creating the denoised copy failed ({err}) - \
+                     encoding without the table"
                 ));
                 return None;
             }

@@ -41,9 +41,11 @@ impl EssenCoderApp {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.label(
-                    "A profile stores every setting of the Crop, Denoise, Resize, AV1, Grain and \
-                     Auto-Boost pages. It does not store the source file, the output name, or the \
-                     Auto-Boost zones of a given video.",
+                    "A profile stores the settings of the Audio, Subtitles, Crop, Denoise, \
+                     Resize, AV1, Grain, Auto-Boost and Muxing pages - audio choices included, \
+                     so a shared profile also changes which tracks another movie's file keeps. \
+                     It never stores the source file, the output name, or the Auto-Boost zones \
+                     of a given video.",
                 );
                 ui.add_space(6.0);
 
@@ -92,7 +94,7 @@ impl EssenCoderApp {
                     }
                 };
                 if entries.is_empty() {
-                    ui.weak("no profile yet - set up a look, then Save above.");
+                    ui.weak("No profile yet - set your settings, then Save above.");
                 }
                 for (name, summary) in entries {
                     theme::card(ui, |ui| {
@@ -146,7 +148,7 @@ impl EssenCoderApp {
                 ui.add_space(12.0);
                 ui.separator();
                 ui.horizontal(|ui| {
-                    ui.label("Back to the application defaults (everything off)");
+                    ui.label("Back to the application defaults");
                     if self.profiles.pending_reset {
                         if ui
                             .add(egui::Button::new(
@@ -161,7 +163,11 @@ impl EssenCoderApp {
                         }
                     } else if ui
                         .button("Reset all settings")
-                        .on_hover_text("Turns every filter, grain and Auto-Boost option off")
+                        .on_hover_text(
+                            "Restores the shipped defaults on every settings page: container, \
+                             CRF, speed, filters, audio, subtitles, muxing, grain and \
+                             Auto-Boost. The source file and the output name are kept.",
+                        )
                         .clicked()
                     {
                         self.profiles.pending_reset = true;

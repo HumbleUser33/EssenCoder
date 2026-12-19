@@ -183,7 +183,7 @@ pub(crate) fn wait_for_prewarm(
     if slot.done() || slot.source() != source {
         return true;
     }
-    note("waiting for the source-index pre-warm to finish...".to_string());
+    note("waiting for the source index to finish building in the background...".to_string());
     slot.wait_until_done(cancel)
 }
 

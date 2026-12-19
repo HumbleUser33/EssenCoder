@@ -434,7 +434,7 @@ fn run_fast_pass_single(
             let _ = vp.kill();
             let _ = vp.wait();
         }
-        return Err("fast-pass encoder has no stderr?".to_string());
+        return Err("the fast-pass encoder closed without a message".to_string());
     };
     let mut last_emit = Instant::now();
     // Last parsed status line: emitted un-throttled when the stage ends,
@@ -637,7 +637,9 @@ fn run_fast_pass_segments(
             let _ = vp.wait();
             kill_fastpass_pipes(&mut pipes);
             ctx.pids.lock().unwrap().clear();
-            return Err(format!("fast-pass segment {i} encoder has no stderr?"));
+            return Err(format!(
+                "the fast-pass segment {i} encoder closed without a message"
+            ));
         };
         let slots = Arc::clone(&slots);
         let last_emit = Arc::clone(&last_emit);
@@ -875,7 +877,7 @@ fn run_metrics_single(
     let Some(stderr) = child.take_stderr() else {
         let _ = child.kill();
         let _ = child.wait();
-        return Err("vspipe has no stderr?".to_string());
+        return Err("vspipe closed without a message".to_string());
     };
     let stage_start = Instant::now();
     // Progress source. vspipe's stderr "Frame: n/m" lines are block
