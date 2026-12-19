@@ -223,20 +223,13 @@ impl EssenCoderApp {
                     let view_w_px = tex_w.min(max_w_px).max(16);
                     let view_h_px = tex_h.min(max_h_px).max(16);
                     let (wide, tall) = (view_w_px < tex_w, view_h_px < tex_h);
-                    ui.add_enabled_ui(wide, |ui| {
-                        ui.add(
-                            egui::Slider::new(&mut self.encode.crop.pan_x, 0.0..=1.0)
-                                .text("Pan left/right")
-                                .show_value(false),
-                        );
-                    });
-                    ui.add_enabled_ui(tall, |ui| {
-                        ui.add(
-                            egui::Slider::new(&mut self.encode.crop.pan_y, 0.0..=1.0)
-                                .text("Pan up/down")
-                                .show_value(false),
-                        );
-                    });
+                    theme::pan_sliders(
+                        ui,
+                        &mut self.encode.crop.pan_x,
+                        &mut self.encode.crop.pan_y,
+                        wide,
+                        tall,
+                    );
                     let view_size = egui::vec2(view_w_px as f32 / ppp, view_h_px as f32 / ppp);
                     let (rect, resp) =
                         ui.allocate_exact_size(view_size, egui::Sense::click_and_drag());

@@ -400,6 +400,45 @@ pub fn hint(ui: &mut egui::Ui, text: impl Into<egui::RichText>) {
     ui.add(egui::Label::new(text.into().weak().small()).wrap_mode(egui::TextWrapMode::Wrap));
 }
 
+/// The two 1:1-view pan sliders (Crop preview, Denoise strength picker):
+/// disabled on an axis whose picture already fits, no value shown - the
+/// position is not a number the user needs to read. Returns whether a
+/// slider moved, so a page can react (start rendering full-frame masters).
+pub fn pan_sliders(
+    ui: &mut egui::Ui,
+    pan_x: &mut f32,
+    pan_y: &mut f32,
+    wide: bool,
+    tall: bool,
+) -> bool {
+    let mut changed = false;
+    ui.add_enabled_ui(wide, |ui| {
+        if ui
+            .add(
+                egui::Slider::new(pan_x, 0.0..=1.0)
+                    .text("Pan left/right")
+                    .show_value(false),
+            )
+            .changed()
+        {
+            changed = true;
+        }
+    });
+    ui.add_enabled_ui(tall, |ui| {
+        if ui
+            .add(
+                egui::Slider::new(pan_y, 0.0..=1.0)
+                    .text("Pan up/down")
+                    .show_value(false),
+            )
+            .changed()
+        {
+            changed = true;
+        }
+    });
+    changed
+}
+
 /// The sidebar's background: one step deeper than the page, so the two read
 /// as separate areas without a line between them.
 pub fn sidebar_fill() -> egui::Color32 {

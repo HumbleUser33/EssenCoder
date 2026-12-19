@@ -335,32 +335,11 @@ impl EssenCoderApp {
                                     .as_ref()
                                     .filter(|m| m.key == samples.paths[0]);
                                 let masters_running = st.masters_busy;
-                                ui.add_enabled_ui(mw > iw, |ui| {
-                                    if ui
-                                        .add(
-                                            egui::Slider::new(&mut pan_x, 0.0..=1.0)
-                                                .text("Pan left/right")
-                                                .show_value(false),
-                                        )
-                                        .changed()
-                                    {
-                                        new_pan = Some((pan_x, pan_y));
-                                        want_masters = true;
-                                    }
-                                });
-                                ui.add_enabled_ui(mh > ih, |ui| {
-                                    if ui
-                                        .add(
-                                            egui::Slider::new(&mut pan_y, 0.0..=1.0)
-                                                .text("Pan up/down")
-                                                .show_value(false),
-                                        )
-                                        .changed()
-                                    {
-                                        new_pan = Some((pan_x, pan_y));
-                                        want_masters = true;
-                                    }
-                                });
+                                if theme::pan_sliders(ui, &mut pan_x, &mut pan_y, mw > iw, mh > ih)
+                                {
+                                    new_pan = Some((pan_x, pan_y));
+                                    want_masters = true;
+                                }
                                 ui.horizontal(|ui| {
                                     if ui
                                         .button("Back to the grain region")
