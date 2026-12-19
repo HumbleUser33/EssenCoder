@@ -434,30 +434,10 @@ fn parse_frames(stdout: &str) -> Option<u64> {
     })
 }
 
+/// Last four non-empty lines of a failed `vspipe --info`, one row for the
+/// `INDEX failed:` machine line.
 fn stderr_tail(stderr: &[u8]) -> String {
-    let text = String::from_utf8_lossy(stderr);
-    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-    let tail = lines
-        .iter()
-        .rev()
-        .take(4)
-        .copied()
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect::<Vec<_>>()
-        .join(" | ");
-    if tail.len() > 300 {
-        // Cut on a character boundary (a vspipe error can carry non-ASCII;
-        // slicing mid-character panics under panic=abort).
-        let mut cut = tail.len() - 300;
-        while !tail.is_char_boundary(cut) {
-            cut += 1;
-        }
-        format!("...{}", &tail[cut..])
-    } else {
-        tail
-    }
+    super::errtail::stderr_tail(stderr, 4, 300)
 }
 
 /// The headless `--index-prewarm` entry: the same run as the GUI thread,

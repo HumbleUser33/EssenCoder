@@ -10,6 +10,7 @@ mod crop_tab;
 mod denoise_tab;
 mod encode_tab;
 mod encode_worker;
+mod errtail;
 mod grain_pass;
 mod grain_tab;
 mod hdr_extract;

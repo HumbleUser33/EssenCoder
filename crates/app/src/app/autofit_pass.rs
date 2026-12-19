@@ -113,19 +113,7 @@ fn stderr_tail(stderr: &[u8]) -> String {
             low.contains("error") || low.contains("traceback") || low.contains("failed")
         })
         .unwrap_or(0);
-    let tail = lines[start..].join(" | ");
-    const MAX: usize = 400;
-    if tail.len() > MAX {
-        // Cut on a character boundary: a Python traceback can carry non-ASCII,
-        // and slicing mid-character panics (in a worker under panic=abort).
-        let mut cut = tail.len() - MAX;
-        while !tail.is_char_boundary(cut) {
-            cut += 1;
-        }
-        format!("...{}", &tail[cut..])
-    } else {
-        tail
-    }
+    super::errtail::clamp_tail(&lines[start..].join(" | "), 400)
 }
 
 /// Which tool to blame when the probe PNG step produced nothing: the

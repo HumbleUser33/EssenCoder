@@ -181,20 +181,7 @@ impl AudioSlot {
 /// only that; the stream/size context sat above it), so the whole tail
 /// goes into the log now.
 fn stderr_tail(stderr: &[u8]) -> String {
-    let text = String::from_utf8_lossy(stderr);
-    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-    let start = lines.len().saturating_sub(10);
-    let tail = lines[start..].join(" | ");
-    const MAX: usize = 1000;
-    if tail.len() > MAX {
-        let mut cut = tail.len() - MAX;
-        while !tail.is_char_boundary(cut) {
-            cut += 1;
-        }
-        format!("...{}", &tail[cut..])
-    } else {
-        tail
-    }
+    super::errtail::stderr_tail(stderr, 10, 1000)
 }
 
 /// What the field can say about an audio write failure the moment it
