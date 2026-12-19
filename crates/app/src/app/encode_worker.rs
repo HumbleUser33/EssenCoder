@@ -722,29 +722,41 @@ pub(crate) fn spawn_worker(
                                 .as_ref()
                                 .map(|p| p.with_file_name("ffmpeg.exe"))
                                 .filter(|p| p.is_file());
-                            let table = grain_table_pass(&mut GrainPass {
-                                svt_fg: svt_fg
-                                    .as_ref()
-                                    .expect("the overlap option requires SvtFgEssential"),
-                                svt_scd: svt_scd.as_deref(),
-                                ffmpeg: ffmpeg.as_deref(),
-                                pipeline: pipeline
-                                    .as_ref()
-                                    .map(|(e, v)| (e.as_path(), v.as_path())),
-                                filters: &settings.filters,
-                                crop_vf: crop_arg.as_deref(),
-                                source: &source,
-                                grain: &settings.grain,
-                                frame_count,
-                                dims: dims.unwrap_or((0, 0)),
-                                encode_out: &encode_out,
-                                dyn_temps: &mut grain_temps,
-                                cancel: &cancel,
-                                pids: &grain_slot,
-                                low_priority: true,
-                                grain_lane: true,
-                                send: &send,
-                            });
+                            // The overlap is only chosen when SvtFgEssential
+                            // is present (see overlap_grain), so this is the
+                            // same invariant as before - but a missing tool
+                            // drops just the grain now, never the encode
+                            // (a panic here would abort the whole app).
+                            let table = match svt_fg.as_deref() {
+                                None => {
+                                    send(WorkerEvent::EncodeLine(
+                                        "grain table: skipped, SvtFgEssential was not found"
+                                            .to_string(),
+                                    ));
+                                    None
+                                }
+                                Some(fg) => grain_table_pass(&mut GrainPass {
+                                    svt_fg: fg,
+                                    svt_scd: svt_scd.as_deref(),
+                                    ffmpeg: ffmpeg.as_deref(),
+                                    pipeline: pipeline
+                                        .as_ref()
+                                        .map(|(e, v)| (e.as_path(), v.as_path())),
+                                    filters: &settings.filters,
+                                    crop_vf: crop_arg.as_deref(),
+                                    source: &source,
+                                    grain: &settings.grain,
+                                    frame_count,
+                                    dims: dims.unwrap_or((0, 0)),
+                                    encode_out: &encode_out,
+                                    dyn_temps: &mut grain_temps,
+                                    cancel: &cancel,
+                                    pids: &grain_slot,
+                                    low_priority: true,
+                                    grain_lane: true,
+                                    send: &send,
+                                }),
+                            };
                             grain_done.store(true, std::sync::atomic::Ordering::Relaxed);
                             (table, grain_temps)
                         }));
@@ -1166,7 +1178,7 @@ pub(crate) fn spawn_worker(
             note_command(&send, "final pass feed", &vs_cmd);
             match essencoder_runner::StreamedChild::spawn(&mut vs_cmd) {
                 Ok(mut vp) => {
-                    pid_slot.lock().unwrap().push(vp.pid());
+                    super::prep::register_child(&pid_slot, &cancel, vp.pid());
                     if let Some(err) = vp.take_stderr() {
                         let tx2 = tx.clone();
                         let ctx2 = ctx.clone();
@@ -1208,7 +1220,7 @@ pub(crate) fn spawn_worker(
                 return;
             }
         };
-        pid_slot.lock().unwrap().push(child.pid());
+        super::prep::register_child(&pid_slot, &cancel, child.pid());
 
         // Drain stdout into the void (the bitstream goes to the file).
         if let Some(stdout) = child.take_stdout() {
@@ -1576,7 +1588,7 @@ pub(crate) fn spawn_worker(
                     note_command(&send, "mux", &mux_cmd);
                     match essencoder_runner::StreamedChild::spawn(&mut mux_cmd) {
                         Ok(mut mc) => {
-                            pid_slot.lock().unwrap().push(mc.pid());
+                            super::prep::register_child(&pid_slot, &cancel, mc.pid());
                             if let Some(stdout) = mc.take_stdout() {
                                 std::thread::spawn(move || {
                                     let mut sink = Vec::new();

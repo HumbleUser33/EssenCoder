@@ -88,6 +88,18 @@ pub(crate) fn register_pid(
     cancel.is_cancelled() && kill(pid)
 }
 
+/// [`register_pid`] with the standard kill (Windows TerminateProcess), for
+/// the boost/encode workers that spawn a child and register it in one step.
+/// Without it a worker's raw `pids.lock().push(..)` would leave the spawn-vs-
+/// click gap open and a child started just as Cancel drained the list would
+/// survive. The caller's own end-of-pass kill + `is_cancelled` check still
+/// reaps it; this only closes the window where it could run unsupervised.
+pub(crate) fn register_child(pids: &Mutex<Vec<u32>>, cancel: &Cancel, pid: u32) {
+    register_pid(pids, cancel, pid, &|p| {
+        essencoder_runner::kill_pid(p).is_ok()
+    });
+}
+
 /// The two pieces every silent preparation tool needs to be cancellable:
 /// the flag a Cancel click raises and the pid list the kill walk drains.
 /// Bundled so the prep helpers keep a short signature.

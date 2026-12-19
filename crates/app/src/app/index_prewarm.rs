@@ -448,7 +448,13 @@ fn stderr_tail(stderr: &[u8]) -> String {
         .collect::<Vec<_>>()
         .join(" | ");
     if tail.len() > 300 {
-        format!("...{}", &tail[tail.len() - 300..])
+        // Cut on a character boundary (a vspipe error can carry non-ASCII;
+        // slicing mid-character panics under panic=abort).
+        let mut cut = tail.len() - 300;
+        while !tail.is_char_boundary(cut) {
+            cut += 1;
+        }
+        format!("...{}", &tail[cut..])
     } else {
         tail
     }

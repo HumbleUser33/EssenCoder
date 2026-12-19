@@ -116,7 +116,13 @@ fn stderr_tail(stderr: &[u8]) -> String {
     let tail = lines[start..].join(" | ");
     const MAX: usize = 400;
     if tail.len() > MAX {
-        format!("...{}", &tail[tail.len() - MAX..])
+        // Cut on a character boundary: a Python traceback can carry non-ASCII,
+        // and slicing mid-character panics (in a worker under panic=abort).
+        let mut cut = tail.len() - MAX;
+        while !tail.is_char_boundary(cut) {
+            cut += 1;
+        }
+        format!("...{}", &tail[cut..])
     } else {
         tail
     }

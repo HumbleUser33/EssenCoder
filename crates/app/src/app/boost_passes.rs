@@ -360,7 +360,7 @@ fn run_fast_pass_single(
         super::prep::note_command(&*ctx.send, "fast pass feed", &vs_cmd);
         let mut vp = essencoder_runner::StreamedChild::spawn(&mut vs_cmd)
             .map_err(|e| format!("could not start vspipe for the fast pass: {e}"))?;
-        ctx.pids.lock().unwrap().push(vp.pid());
+        super::prep::register_child(ctx.pids, ctx.cancel, vp.pid());
         if let Some(err) = vp.take_stderr() {
             let send = Arc::clone(&ctx.send);
             std::thread::spawn(move || {
@@ -418,7 +418,7 @@ fn run_fast_pass_single(
                 return Err(format!("could not start the encoder: {err}"));
             }
         };
-    ctx.pids.lock().unwrap().push(child.pid());
+    super::prep::register_child(ctx.pids, ctx.cancel, child.pid());
 
     if let Some(stdout) = child.take_stdout() {
         std::thread::spawn(move || {
@@ -571,7 +571,7 @@ fn run_fast_pass_segments(
                 ));
             }
         };
-        ctx.pids.lock().unwrap().push(vp.pid());
+        super::prep::register_child(ctx.pids, ctx.cancel, vp.pid());
         if let Some(err) = vp.take_stderr() {
             let send = Arc::clone(&ctx.send);
             let buf = Arc::clone(&err_bufs[i]);
@@ -622,7 +622,7 @@ fn run_fast_pass_segments(
                 ));
             }
         };
-        ctx.pids.lock().unwrap().push(enc.pid());
+        super::prep::register_child(ctx.pids, ctx.cancel, enc.pid());
         if let Some(stdout) = enc.take_stdout() {
             std::thread::spawn(move || {
                 let mut sink = Vec::new();
@@ -873,7 +873,7 @@ fn run_metrics_single(
     super::prep::note_command(&*ctx.send, "scoring", &cmd);
     let mut child = essencoder_runner::StreamedChild::spawn(&mut cmd)
         .map_err(|e| format!("could not start vspipe for the metrics pass: {e}"))?;
-    ctx.pids.lock().unwrap().push(child.pid());
+    super::prep::register_child(ctx.pids, ctx.cancel, child.pid());
     let Some(stderr) = child.take_stderr() else {
         let _ = child.kill();
         let _ = child.wait();
@@ -1008,7 +1008,7 @@ fn run_metrics_parallel(
         super::prep::note_command(&*ctx.send, "scoring worker", &cmd);
         match essencoder_runner::StreamedChild::spawn(&mut cmd) {
             Ok(child) => {
-                ctx.pids.lock().unwrap().push(child.pid());
+                super::prep::register_child(ctx.pids, ctx.cancel, child.pid());
                 children.push(child);
             }
             Err(e) => {
