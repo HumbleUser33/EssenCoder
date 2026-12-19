@@ -308,11 +308,11 @@ fn video_card(ui: &mut egui::Ui, info: &VideoInfo) {
                     info.pix_fmt
                 ))
                 .on_hover_text(
-                    "\"siting\" is where the chroma sample sits for the pixels it\n\
-                                     covers - a label, not a resampling: nothing in the encode moves\n\
-                                     it. AV1 has the same idea (`chroma_sample_position`) and\n\
-                                     SVT-AV1 leaves it \"unknown\", so the output file will not\n\
-                                     repeat what the source says. Harmless for progressive video.",
+                    "\"siting\" is where the chroma sample sits for the pixels it covers -\n\
+                                     a label, not a resampling: nothing in the encode moves it.\n\
+                                     AV1 has the same idea (chroma_sample_position), and SVT-AV1 leaves\n\
+                                     it \"unknown\", so the output file will not repeat what the source\n\
+                                     says. Harmless for progressive video.",
                 );
                 ui.label(
                     info.field_order

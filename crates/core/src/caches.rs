@@ -114,7 +114,7 @@ impl CacheKind {
             }
             CacheKind::Grain => {
                 "delete every cached film-grain analysis and scene-cut list (they will be \
-                 re-analysed on the next encode that needs them)"
+                 analyzed again on the next encode that needs them)"
             }
             CacheKind::Boost => {
                 "delete every cached Auto-Boost analysis (the next encode of that \

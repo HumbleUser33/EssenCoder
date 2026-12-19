@@ -207,7 +207,7 @@ impl EssenCoderApp {
                     ui.horizontal(|ui| {
                         ui.label(theme::title("Zones"));
                         ui.label(format!(
-                            "{} zones - applied to the final pass",
+                            "{} zones - applied to the final encode",
                             self.encode.settings.zones.len()
                         ));
                     });

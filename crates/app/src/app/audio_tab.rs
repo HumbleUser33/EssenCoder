@@ -231,7 +231,7 @@ fn opus_section_ui(
                         (
                             "Automatic",
                             OpusTune::Auto,
-                            "faithful to the input (the codec's \"audio\" application)",
+                            "faithful to the source (the codec's \"audio\" application)",
                         ),
                         (
                             "Music",
@@ -292,7 +292,7 @@ fn opus_section_ui(
                 .on_hover_text(
                     "One static gain per track, measured over the WHOLE track: the\n\
                      loudness moves to the target and the dynamic range stays as it is\n\
-                     (a measured 18.9 LU film stays 18.9 LU - ffmpeg's `loudnorm`, the\n\
+                     (a measured 18.9 LU film stays 18.9 LU - ffmpeg's loudnorm, the\n\
                      method used up to v0.3.13, squeezed the same film to 10.6 LU).\n\
                      Off keeps the source volume exactly.",
                 );

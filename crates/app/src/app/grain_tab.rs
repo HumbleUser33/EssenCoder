@@ -221,16 +221,14 @@ impl EssenCoderApp {
                                         "run beside the fast pass and scoring",
                                     )
                                     .on_hover_text(
-                                        "Runs the grain analysis at the same time as the\n\
-                                         whole Auto-Boost analysis (fast pass and\n\
-                                         scoring) instead of after it: the job ends\n\
-                                         earlier and the analysis gets its own progress\n\
-                                         bar. Needs Auto-Boost enabled and FFT3D on\n\
-                                         (with no denoiser the analysis does not run at\n\
-                                         all); on a resume with cached scores the\n\
-                                         analysis stays sequential. With \"parallel fast\n\
-                                         pass\" also on, several more processes run at\n\
-                                         once - the grain ones stay at low priority.",
+                                        "Runs the grain analysis beside the Auto-Boost fast\n\
+                                         pass and scoring instead of after it: the job ends\n\
+                                         earlier and the analysis gets its own progress bar.\n\
+                                         Needs Auto-Boost on and FFT3D on (with no denoiser\n\
+                                         the analysis does not run at all); a resume on\n\
+                                         cached scores stays sequential. With \"parallel fast\n\
+                                         pass\" also on, more processes run at once - the\n\
+                                         grain ones keep below-normal priority.",
                                     );
                                     if !self.encode.settings.boost.enabled {
                                         ui.label(

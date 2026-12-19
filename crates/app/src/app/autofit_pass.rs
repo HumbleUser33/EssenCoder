@@ -739,8 +739,8 @@ fn png_round(
         let size = size.map_err(|why| {
             if why.starts_with("timed out") {
                 format!(
-                    "{why} - the NVIDIA driver is stuck in the state described by \
-                     docs/fft3dneocl-diagnostic.md: try again after the PC has idled \
+                    "{why} - the graphics driver is stuck in the known FFT3D stall: \
+                     try again after the PC has idled \
                      a while, or reboot"
                 )
             } else {

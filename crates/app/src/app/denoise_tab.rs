@@ -79,10 +79,10 @@ impl EssenCoderApp {
                                 ),
                             )
                             .on_hover_text(
-                                "samples the film's brightness, runs the FFT3D strengths on 5\n\
-                                 frames and shows one 1:1 picture per strength so YOU pick -\n\
-                                 takes about 2 minutes, cached per film and crop; your pick\n\
-                                 is remembered for this film (re-analysis is one click)",
+                                "Samples the film's brightness, runs the FFT3D strengths on 5\n\
+                                 frames and shows one 1:1 picture per strength so YOU pick.\n\
+                                 About 2 minutes, cached per film and crop; your pick is\n\
+                                 remembered - re-analysis is one click.",
                             )
                             .clicked()
                         {
@@ -151,15 +151,12 @@ impl EssenCoderApp {
                             ))
                             .on_hover_text(
                                 "PNG size saved: how much smaller the test frames are as\n\
-                                 lossless PNGs after the filter - the bytes an encoder\n\
-                                 would have to describe (a bitrate proxy, measured).\n\
-                                 XPSNR: how far the filtered frame sits from the\n\
-                                 unfiltered one, in dB. Higher = closer. It is NOT a\n\
-                                 quality score and has no good threshold: measured on\n\
-                                 judged films, Ghostbusters (looked bad) scored 41.3 dB\n\
-                                 and Endgame (looked good) 41.1 dB at the same strength.\n\
-                                 On a grainy film every denoise lowers it - the eye\n\
-                                 decides, the numbers only decorate.",
+                                 lossless PNGs after the filter - the bytes an encoder would\n\
+                                 have to describe (a bitrate proxy). XPSNR: how far the\n\
+                                 filtered frame sits from the unfiltered one, in dB (higher\n\
+                                 = closer). Neither ranks films: measured on judged films,\n\
+                                 Ghostbusters (looked bad) scored 41.3 dB and Endgame\n\
+                                 (looked good) 41.1 at the same strength. The eye decides.",
                             );
                         }
                         ui.horizontal(|ui| {
@@ -175,10 +172,10 @@ impl EssenCoderApp {
                                     ),
                                 )
                                 .on_hover_text(
-                                    "writes the strength selected on the pictures below\n\
+                                    "Writes the strength selected on the pictures below\n\
                                      (luma-only FFT3D with bt 5; Reference = the denoiser\n\
                                      off) and remembers it for this film - the next\n\
-                                     analysis of this movie opens on your pick",
+                                     analysis of this movie opens on your pick.",
                                 )
                                 .clicked()
                             {

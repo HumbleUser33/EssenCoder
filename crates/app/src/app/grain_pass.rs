@@ -232,7 +232,7 @@ pub(crate) fn grain_table_pass(g: &mut GrainPass) -> Option<PathBuf> {
                             };
                             if kept.is_some() {
                                 line(
-                                    "grain table: scene-cut list cached (re-analyses skip the detection pass)"
+                                    "grain table: scene-cut list cached (a re-analysis skips the detection pass)"
                                         .to_string(),
                                 );
                             }

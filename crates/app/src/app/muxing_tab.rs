@@ -319,11 +319,10 @@ impl EssenCoderApp {
                 }
                 ui.add_space(4.0);
                 ui.weak(
-                    "source = the value already in the file (mkvmerge copies it). default = the \
-                     track\na player picks by itself; forced = a subtitle shown even with \
-                     subtitles off. The order\nonly moves audio and subtitle tracks - the video \
-                     stays first, that is where players\nlook for it. A name or language typed \
-                     here wins over the Opus track's inherited one.",
+                    "source = keep what the file already says (mkvmerge copies it). default = the \
+                     track a player picks by itself. forced = a subtitle shown even with \
+                     subtitles off. Only audio and subtitle tracks move - the video stays first. \
+                     A name or language typed here wins over the one an Opus track inherited.",
                 );
             });
         // The language popup gets the keyboard on the frame it opens (the

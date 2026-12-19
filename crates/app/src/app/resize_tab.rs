@@ -76,12 +76,13 @@ impl EssenCoderApp {
                     ui.add_space(6.0);
                     ui.separator();
                     ui.label("Order").on_hover_text(
-                        "With the GPU denoiser (FFT3D) the order is the single biggest\n\
-                         speed lever: FFT3D's time and VRAM scale with the pixels it\n\
-                         receives. Measured on 4K -> 1080p (RTX 4080 SUPER, 2026-12-07):\n\
-                         ~30 fps vs ~111 fps, and ~2.1 GB vs ~0.5 GB of VRAM per pass.\n\
-                         Full-res denoise keeps more detail; denoising the coded\n\
-                         resolution is usually good enough and much cheaper.",
+                        "With FFT3D (the GPU denoiser) the order is the biggest\n\
+                         speed lever: its time and VRAM scale with the pixels it\n\
+                         receives. Measured 4K -> 1080p: ~30 fps and ~2.1 GB of\n\
+                         VRAM per pass denoised at full resolution, ~111 fps and\n\
+                         ~0.5 GB after the resize. Full-res denoise keeps more\n\
+                         detail; denoising the coded resolution is usually good\n\
+                         enough.",
                     );
                     egui::ComboBox::from_id_salt("filter_order_combo")
                         .selected_text(match f.order {
