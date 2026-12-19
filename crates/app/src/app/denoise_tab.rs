@@ -31,8 +31,10 @@ pub(super) fn vs_status(ui: &mut egui::Ui) {
     } else {
         ui.colored_label(
             theme::danger(),
-            "VapourSynth not found - run scripts\\install-vapoursynth.ps1 once \
-             (downloads Python + VapourSynth + LSMASH into tools/).",
+            "VapourSynth not found - the bundle in tools/ is missing or broken. The \
+             portable package ships it; from source: run \
+             scripts\\install-vapoursynth.ps1 once (Python + VapourSynth + LSMAS into \
+             tools/).",
         );
     }
 }
@@ -60,7 +62,7 @@ impl EssenCoderApp {
                 // ---- Auto FFT3D fitting (the bench-validated probe) -----
                 theme::card(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(theme::title("Auto FFT3D (analyse the film)"));
+                        ui.label(theme::title("Auto FFT3D (Analyze the film)"));
                         ui.weak("- picks the settings from a few test frames, no encode needed");
                     });
                     let st = &self.encode.autofit;
@@ -289,7 +291,8 @@ impl EssenCoderApp {
                                     match d.ladder.iter().find(|p| (p.sigma - sigma).abs() < 0.05) {
                                         Some(p) => format!(
                                             "FFT3D luma-only sigma {:.1} - the test frames' PNG \
-                                             size drops {:.1}%{} (what Apply writes)",
+                                             size drops {:.1}%{} (what \"Use this strength\" \
+                                             writes)",
                                             p.sigma,
                                             p.shrink_pct,
                                             p.qual.map_or_else(
@@ -301,7 +304,8 @@ impl EssenCoderApp {
                                             ),
                                         ),
                                         None => format!(
-                                            "FFT3D luma-only sigma {sigma:.1} (what Apply writes)"
+                                            "FFT3D luma-only sigma {sigma:.1} (what \"Use this \
+                                             strength\" writes)"
                                         ),
                                     }
                                 };

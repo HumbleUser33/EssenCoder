@@ -11,10 +11,9 @@ use super::EssenCoderApp;
 use crate::theme;
 
 /// The extensions the file dialog offers: subtitle formats the bundled
-/// mkvmerge v104 reads (mkvtoolnix's supported-input-formats list).
-const SUB_EXTENSIONS: [&str; 10] = [
-    "srt", "ass", "ssa", "sub", "idx", "sup", "vtt", "usf", "ttml", "dfxp",
-];
+/// mkvmerge v104 reads (measured with `--identify`: `.ttml`/`.dfxp` are
+/// rejected - "file type not supported" - so they are not offered).
+const SUB_EXTENSIONS: [&str; 8] = ["srt", "ass", "ssa", "sub", "idx", "sup", "vtt", "usf"];
 
 /// Subtitle desyncs run wider than audio ones (a re-rip of a fan
 /// translation can be off by seconds): a wider range than the Audio
@@ -114,9 +113,9 @@ impl EssenCoderApp {
                 ui.label(theme::title("External subtitle files"));
                 ui.weak(
                     "Always added, after the source's tracks, in list order. mkvmerge reads \
-                     them itself\n(SRT/ASS/SSA, VobSub .idx, Blu-ray .sup, WebVTT, ...) - \
-                     text formats become SRT inside\nthe MKV. For a VobSub .idx/.sub pair, \
-                     pick the .idx file.",
+                     them itself (SRT, ASS/SSA, VobSub .idx, Blu-ray .sup, WebVTT...) and \
+                     keeps each one in its own format inside the MKV. For a VobSub .idx/.sub \
+                     pair, pick the .idx file.",
                 );
                 if ui
                     .button("Add subtitle files...")
@@ -154,7 +153,7 @@ impl EssenCoderApp {
                             ui.colored_label(theme::warning(), "file not found")
                                 .on_hover_text(
                                     "This file will be skipped by the mux (the log says so) - \
-                                     it exists again, or remove the row.",
+                                     restore it, or remove the row.",
                                 );
                         }
                         if ui.button("Remove").clicked() {

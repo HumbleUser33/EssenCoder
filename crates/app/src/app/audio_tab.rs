@@ -48,12 +48,12 @@ impl EssenCoderApp {
                 if a.mode == AudioMode::Select && a.opus.reencode {
                     ui.label(
                         "Chosen tracks are re-encoded to Opus (the settings below) before \
-                         the mux. Subtitles always pass into the MKV.",
+                         the mux. Subtitles are chosen on the Subtitles page.",
                     );
                 } else {
                     ui.label(
-                        "Tracks are copied as-is, never re-encoded. Subtitles always pass \
-                         into the MKV.",
+                        "Tracks are copied as-is, never re-encoded. Subtitles are chosen on \
+                         the Subtitles page.",
                     );
                 }
                 ui.label("Mode");
@@ -115,9 +115,9 @@ impl EssenCoderApp {
                             )
                             .on_hover_text(
                                 "Shift this track. Positive = the sound plays later than the \
-                                 picture.\nThe mux applies it with ffmpeg -itsoffset \
-                                 (timestamps shifted; the stream itself is copied, or the \
-                                 finished .opus file is mounted with this offset).",
+                                 picture.\nThe mux applies it with mkvmerge --sync - never a \
+                                 re-encode (a finished .opus file mounts with the same \
+                                 shift).",
                             );
                         }
                     });
@@ -158,11 +158,11 @@ fn opus_section_ui(
     ui.separator();
     ui.checkbox(&mut a.opus.reencode, "Encode chosen tracks to Opus")
         .on_hover_text(
-            "The StaxRip method: measure loudness on the source, convert to FLAC, then\n\
-         encode with ffmpeg's libopus (the encoder StaxRip itself migrated to).\n\
-         Finished tracks are cached (data/opuscache) - re-encoding the same movie\n\
-         with another video profile reuses them; clear them on the Tools page.\n\
-         Tracks that already are Opus are copied, never re-encoded.",
+            "The StaxRip method: a bit-exact FLAC copy first, the loudness measured over\n\
+             that whole copy, then ffmpeg's libopus applies one static gain on the way in.\n\
+             Finished tracks are cached (data/opuscache) - re-encoding the same movie\n\
+             with another video profile reuses them; clear them on the Tools page.\n\
+             Tracks that already are Opus are copied, never re-encoded.",
         );
     if !a.opus.reencode {
         return;
@@ -182,9 +182,9 @@ fn opus_section_ui(
                         .suffix(" kbps"),
                 )
                 .on_hover_text(
-                    "0 = automatic by channel count: mono 96, stereo 160, 5.1 and above \
-                     250 kbps.\nAny other value forces that bitrate on every re-encoded \
-                     track.",
+                    "0 = automatic by the track's channel count AFTER Downmix: mono 96, \
+                     stereo 160, 5.1 and above 250 kbps.\nAny other value forces that \
+                     bitrate on every re-encoded track.",
                 );
                 ui.weak("0 = auto (mono 96 / stereo 160 / 5.1 250)");
             });
@@ -249,7 +249,7 @@ fn opus_section_ui(
                     }
                 });
             ui.end_row();
-            ui.label("Framesize");
+            ui.label("Frame size");
             egui::ComboBox::from_id_salt("opus_frame_combo")
                 .selected_text(format!("{} ms", o.frame_ms))
                 .show_ui(ui, |ui| {
@@ -410,10 +410,11 @@ fn opus_section_ui(
                     !st.running,
                 ))
                 .on_hover_text(
-                    "Runs the encode for the chosen tracks right away (FLAC -> gain \
-                     -> Opus),\nbeside whatever else you do on the pages. Already cached \
-                     tracks are reused.\nA video encode started afterwards uses these \
-                     files - or runs the same pass\nitself if you never click this button.",
+                    "Runs the encode for the chosen tracks right away (FLAC copy -> measure \
+                     ->\nOpus with the gain), beside whatever else you do on the pages. \
+                     Already cached\ntracks are reused.\nA video encode started afterwards \
+                     uses these files - or runs the same pass\nitself if you never click this \
+                     button.",
                 )
                 .clicked()
             {
@@ -428,7 +429,7 @@ fn opus_section_ui(
         // the page about them - one quiet line beside the action they
         // describe, wrapping with the window.
         ui.weak(
-            "libopus has no complexity below 10 (\"best\", StaxRip's default) - and a \
+            "libopus' complexity is fixed at 10 (\"best\") - nothing to tune there. And a \
              44.1 kHz track becomes 48 kHz, the codec's rate.",
         );
     });

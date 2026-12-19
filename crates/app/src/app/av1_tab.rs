@@ -89,9 +89,9 @@ impl EssenCoderApp {
                         ui.label("Tune").on_hover_text(
                             "--tune: \"optimize the encoding process for different\n\
                                  desired outcomes\" (encoder's own words). PSNR is the\n\
-                                 encoder's default and what the Essential author uses for\n\
-                                 video; the other targets shift internal decisions toward\n\
-                                 that metric. Change only if you know why.",
+                                 encoder's default; the other targets shift internal\n\
+                                 decisions toward that metric. Change only if you know\n\
+                                 why.",
                         );
                         egui::ComboBox::from_id_salt("tune_combo")
                             .selected_text(self.encode.settings.tune.label())
@@ -106,7 +106,11 @@ impl EssenCoderApp {
                             });
                         ui.end_row();
 
-                        ui.label("Container");
+                        ui.label("Container").on_hover_text(
+                            "MKV carries the audio and subtitle tracks (mkvmerge \
+                                 assembles it). WebM is written by the encoder alone and \
+                                 holds video only - no audio, no subtitles.",
+                        );
                         let prev_container = self.encode.settings.container;
                         egui::ComboBox::from_id_salt("container_combo")
                             .selected_text(self.encode.settings.container.label())
@@ -235,11 +239,11 @@ impl EssenCoderApp {
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new(
-                            "Everything the app sets for you is what the Essential author \
-                             recommends - only add something here when you know why. What you \
-                             type is passed to the encoder last, and the encoder keeps the last \
-                             value it sees, so a custom option overrides the app's own (for \
-                             instance \"--crf 26\" here wins over the CRF slider).",
+                            "The app's own defaults are its tuned trade-off (see the Speed \
+                             hover) - only add something here when you know why. What you \
+                             type is passed to the encoder last, and the encoder keeps the \
+                             last value it sees, so a custom option overrides the app's own \
+                             (for instance \"--crf 26\" here wins over the CRF slider).",
                         )
                         .weak()
                         .small(),

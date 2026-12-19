@@ -32,7 +32,7 @@ fn available_cores() -> usize {
 fn scoring_jobs_label(jobs: u32, cores: usize, gpu_denoise: bool) -> String {
     match jobs {
         0 if gpu_denoise => format!(
-            "auto ({} - no measured gain past 1 with FFT3D, raise on many-core CPUs)",
+            "auto ({} - measured, no gain past 1 with FFT3D)",
             essencoder_core::boost::GPU_SCORING_AUTO_WORKERS
         ),
         0 => format!(
@@ -78,7 +78,7 @@ impl EssenCoderApp {
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut self.encode.settings.boost.enabled, "enabled")
                         .on_hover_text(
-                            "Analyses the (filtered) source once in a fast pass, then\n\
+                            "Analyzes the (filtered) source once in a fast pass, then\n\
                              re-weights quality per scene with CRF zones so dark or busy\n\
                              scenes are neither over- nor under-coded. The analysis runs\n\
                              on the denoised/filtered version, exactly what is encoded.",
@@ -116,12 +116,12 @@ impl EssenCoderApp {
                         .spacing([16.0, 6.0])
                         .show(ui, |ui| {
                             ui.label("Fast pass preset").on_hover_text(
-                                "The first analysis encode (scene detection + per-scene scores).\n\
-                                 It does not affect final quality - it only sets how fast the\n\
-                                 analysis runs. Author's default: preset 10 (what the upstream\n\
-                                 Auto-Boost script sends). Lower presets analyse a little\n\
-                                 better for a lot more time; a preset above 10 risks dropping\n\
-                                 the weakest scenes.",
+                                "The first analysis encode (scene detection + per-frame\n\
+                                 scores): its scores set the zones, and the final picture is\n\
+                                 only shaped through them. Preset 10 is what the authors'\n\
+                                 script sends. Every preset runs at its own speed and makes\n\
+                                 slightly different scores, so each one keeps its own analysis\n\
+                                 cache; lower presets cost a lot of time for almost nothing.",
                             );
                             egui::ComboBox::from_id_salt("boost_fast_preset_combo")
                                 .selected_text(format!(
@@ -148,13 +148,11 @@ impl EssenCoderApp {
                                 .on_hover_text(
                                     "How many frames the scoring stage measures with XPSNR.\n\
                                      Every frame is the default (upstream v2.1's choice, and\n\
-                                     the measured one: scoring 1 in 3 kept every scene's\n\
-                                     median shift under 0.2 dB but moved a few scenes' CRF\n\
-                                     correction by up to 1 CRF across a rounding line). 1 in\n\
-                                     2 / 1 in 3 stay available: only the scoring stage pays,\n\
-                                     the final encode is unaffected. Applies to new analysis\n\
-                                     runs (a resumed job keeps the step of its existing\n\
-                                     scores).",
+                                     the measured one: scoring 1 in 3 moved a few scenes'\n\
+                                     correction by up to 1 CRF across a rounding line).\n\
+                                     Only the scoring stage pays - the final encode is\n\
+                                     unaffected. Applies to new analysis runs (a resumed job\n\
+                                     keeps the step of its existing scores).",
                                 );
                             egui::ComboBox::from_id_salt("boost_step_combo")
                                 .selected_text(sample_step_label(
@@ -336,7 +334,7 @@ impl EssenCoderApp {
 
                 if self.encode.settings.boost.enabled {
                     let boost_hint = if self.encode.settings.rate_control == RateControl::Crf {
-                        "Encodes a fast analysis pass first, scores each scene against the source with XPSNR, then shifts that scene's CRF around your base value: hard scenes get more bits, easy ones fewer. The analysis files stay in a '<name>.abtemp' folder next to the output, so a cancelled job resumes where it stopped. A finished analysis is also cached (data/boostcache) - re-encoding the same source at the same CRF (other profile or output name) starts straight at the encode; a different CRF re-runs the analysis, because the scores are made at the job's CRF. Force a redo with the box above, and the Tools page lists or clears the caches. Needs the vs-zip plugin (Tools page / install script)."
+                        "Encodes a fast analysis pass first, scores each scene against the source with XPSNR, then shifts that scene's CRF around your base value: hard scenes get more bits, easy ones fewer. The analysis files stay in a '<name>.abtemp' folder next to the output, so a cancelled job resumes where it stopped. A finished analysis is also cached (data/boostcache) - re-encoding the same source at the same CRF (other profile or output name) starts straight at the encode; a different CRF re-runs the analysis, because the scores are made at the job's CRF. Force a redo with the box above, and the Tools page lists or clears the caches. Scoring needs the vs-zip plugin - it comes with the VapourSynth install."
                     } else {
                         "Auto-Boost only works with CRF rate control - switch 'Rate control' back to CRF on the AV1 page or turn it off."
                     };
@@ -362,10 +360,12 @@ mod tests {
         assert_eq!(scoring_jobs_label(1, 16, true), "1");
         assert_eq!(scoring_jobs_label(4, 16, true), "4");
         // "auto" keeps its explained form in both sizing regimes (the FFT3D
-        // default dropped 2 -> 1: the real jobs showed no gain past one).
+        // default dropped 2 -> 1: the real jobs showed no gain past one,
+        // on any core count - the old "raise on many-core CPUs" advice was
+        // measured wrong and is gone).
         assert_eq!(
             scoring_jobs_label(0, 16, true),
-            "auto (1 - no measured gain past 1 with FFT3D, raise on many-core CPUs)"
+            "auto (1 - measured, no gain past 1 with FFT3D)"
         );
         assert_eq!(scoring_jobs_label(0, 16, false), "auto (8)");
     }

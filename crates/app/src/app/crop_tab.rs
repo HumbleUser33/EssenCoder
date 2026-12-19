@@ -169,10 +169,9 @@ impl EssenCoderApp {
                             // now, Profile 5 included (item 31 passthrough).
                             ui.colored_label(
                                 theme::info(),
-                                "Dolby Vision detected: the encode re-computes the L5 active-area \
-                                 metadata for the cropped frame and verifies it first (see \
-                                 docs/hdr-crop-accuracy.md) - if that ever fails, the DV layer is \
-                                 dropped rather than left wrong.",
+                                "Dolby Vision detected: the app re-computes the L5 active-area \
+                                 metadata for the cropped frame and verifies it first - if that \
+                                 ever fails, the DV layer is dropped rather than left wrong.",
                             );
                         } else if info.hdr.hdr10_plus {
                             ui.weak(

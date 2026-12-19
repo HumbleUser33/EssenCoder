@@ -86,19 +86,32 @@ impl EssenCoderApp {
                     hdr_card(ui, info);
                 }
                 // Copy-mux keeps the tracks; a WebM output cannot hold them.
-                let note = match self.encode.settings.container {
+                // Audio says "kept", not "copied": with the Audio page's Opus
+                // option on, the chosen tracks come back re-encoded.
+                let subs_note = match self.encode.settings.container {
                     Container::Mkv => "copied as-is",
                     Container::WebM => "dropped (WebM output is video-only)",
                 };
-                tracks_card(ui, "Audio tracks", &info.audio, note);
+                let audio_note = match self.encode.settings.container {
+                    Container::WebM => "dropped (WebM output is video-only)",
+                    Container::Mkv
+                        if self.encode.settings.audio.opus.reencode
+                            && self.encode.settings.audio.mode
+                                == essencoder_core::encode::AudioMode::Select =>
+                    {
+                        "kept - the chosen ones re-encoded to Opus (Audio page)"
+                    }
+                    Container::Mkv => "copied as-is",
+                };
+                tracks_card(ui, "Audio tracks", &info.audio, audio_note);
                 if info.chapters.is_empty() {
-                    tracks_card(ui, "Subtitle tracks", &info.subtitles, note);
+                    tracks_card(ui, "Subtitle tracks", &info.subtitles, subs_note);
                 } else {
                     // Two lists one reads to take the file in: side by side
                     // rather than one scroll after the other (0.6.0 field
                     // report - the stacked page read endless).
                     ui.columns(2, |cols| {
-                        tracks_card(&mut cols[0], "Subtitle tracks", &info.subtitles, note);
+                        tracks_card(&mut cols[0], "Subtitle tracks", &info.subtitles, subs_note);
                         chapters_card(&mut cols[1], info);
                     });
                 }
@@ -299,8 +312,7 @@ fn video_card(ui: &mut egui::Ui, info: &VideoInfo) {
                                      covers - a label, not a resampling: nothing in the encode moves\n\
                                      it. AV1 has the same idea (`chroma_sample_position`) and\n\
                                      SVT-AV1 leaves it \"unknown\", so the output file will not\n\
-                                     repeat what the source says. Harmless for progressive video;\n\
-                                     docs/chroma-siting.md has the measurements.",
+                                     repeat what the source says. Harmless for progressive video.",
                 );
                 ui.label(
                     info.field_order
@@ -546,7 +558,7 @@ fn index_row(ui: &mut egui::Ui, source: &Path) {
                 if super::lsmas_index_file(source).is_some_and(|p| p.exists()) {
                     ui.weak("ready");
                 } else if super::vapoursynth_paths().is_none() {
-                    ui.weak("not started - VapourSynth is not installed (Tools page)");
+                    ui.weak("not started - the VapourSynth bundle in tools/ is missing");
                 } else {
                     ui.weak("will be built at the first encode");
                 }

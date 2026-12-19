@@ -141,9 +141,10 @@ impl EssenCoderApp {
                                         "Difference (experimental)",
                                     )
                                     .on_hover_text(
-                                        "Grain = original - a denoised copy you provide. Use it\n\
-                                         when a denoise pass already removed the grain: the\n\
-                                         encoder re-adds exactly what was removed.",
+                                        "Grain = the original minus its denoised version (this\n\
+                                         job's own filters produce the denoised copy). Use it\n\
+                                         when a denoise pass removed the grain: the encoder\n\
+                                         re-adds exactly what was removed.",
                                     );
                                 });
                                 ui.end_row();
@@ -170,10 +171,10 @@ impl EssenCoderApp {
                                         if ui
                                             .button("Browse...")
                                             .on_hover_text(
-                                                "Encode the DENOISED video here, and select the\n\
-                                                 original grainy file as the comparison: the\n\
-                                                 table models what the denoise removed, and the\n\
-                                                 encoder adds it back.",
+                                                "This job's encode IS the denoised copy - here\n\
+                                                 select the ORIGINAL grainy file it was made\n\
+                                                 from. The table models what the denoise removed,\n\
+                                                 and the encoder adds it back.",
                                             )
                                             .clicked()
                                         {
@@ -194,9 +195,9 @@ impl EssenCoderApp {
                                         "reset estimation per scene",
                                     )
                                     .on_hover_text(
-                                        "Runs SvtScdEssential first (a fast pre-analysis) so the\n\
-                                         grain estimate restarts on every scene cut instead of\n\
-                                         bleeding across it. Slightly longer, more accurate.\n\
+                                        "Runs SvtScdEssential first (one pass over the film)\n\
+                                         so the grain estimate restarts on every scene cut\n\
+                                         instead of bleeding across it. Longer, more accurate.\n\
                                          The list is cached per source: a later re-analysis\n\
                                          (new Amplitude, cleared table) skips this pass.",
                                     );
@@ -253,7 +254,7 @@ impl EssenCoderApp {
                 let grain_hint = match self.encode.settings.grain.mode {
                     GrainMode::Off => "",
                     GrainMode::Auto => {
-                        "Encoder measures the grain in the source and recreates it. Our tests: the effect is very subtle - use film grain for predictable results. With a denoiser, choose the grain table instead: it measures the frames *before* FFT3D removes the grain."
+                        "Encoder measures the grain in the source and recreates it. Our tests: the effect is very subtle - use film grain for predictable results. With a denoiser, choose the grain table instead: it measures the frames BEFORE FFT3D removes the grain."
                     }
                     GrainMode::Manual => {
                         "Adds synthesized film grain to the image. 2-10 looks natural, 20+ is heavy. Only one grain mode at a time: the encoder disables film grain when photon noise is set."
@@ -262,7 +263,7 @@ impl EssenCoderApp {
                         "Synthetic sensor noise built from an ISO value: higher = more grain (800-6400 is a realistic range). Uses the source's transfer characteristics."
                     }
                     GrainMode::Table => {
-                        "A separate fast pass (SvtFgEssential, ~250 fps at 720p) writes a grain table the encoder embeds as-is - identical grain at any speed. Install 'SVT-FG / SCD-Essential' on the Tools page. With filters enabled the analysis reads the frames at the coded resolution but *before* the denoiser: a denoised frame has no grain left to measure."
+                        "A separate fast pass (SvtFgEssential, ~250 fps at 720p) writes a grain table the encoder embeds as-is - identical grain at any speed. Install 'SVT-FG / SCD-Essential' on the Tools page. With filters enabled the analysis reads the frames at the coded resolution but BEFORE the denoiser: a denoised frame has no grain left to measure."
                     }
                 };
                 if !grain_hint.is_empty() {
@@ -283,7 +284,7 @@ impl EssenCoderApp {
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(
-                                "Denoise (FFT3D) is off: the external analysis is not needed and will NOT run - the encoder analyses the frames it encodes itself (--film-grain -1, the authors' -fg). The grain table earns its keep when a denoiser removes grain: turn Denoise on to use it.",
+                                "Denoise (FFT3D) is off: the external analysis is not needed and will NOT run - the encoder analyzes the frames it encodes (--film-grain -1, the authors' -fg). The grain table earns its keep when a denoiser removes grain: turn Denoise on to use it.",
                             )
                             .color(theme::warning()),
                         )
