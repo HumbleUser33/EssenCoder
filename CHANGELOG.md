@@ -59,7 +59,8 @@ movie settings produce the same command lines as 0.6.7.
   "last lines of stderr" logic became one, shared widgets (progress
   lanes, pan sliders, muted hint text) appear across the pages, and
   the crates' public surface was narrowed to what the app really
-  calls. 416 unit tests, and the full 16-script end-to-end suite re-run.
+  calls. 416 unit tests, and the end-to-end suite re-run green (15 of
+16 scripts; the 16th needs a sample on a drive that was not mounted).
 
 ## 0.6.7 - 2026-12-19
 
