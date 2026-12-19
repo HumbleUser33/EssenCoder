@@ -231,7 +231,7 @@ impl EssenCoderApp {
                 }
             }
         });
-        if let Some(err) = self.queue.persist_error.take() {
+        if let Some(err) = &self.queue.persist_error {
             ui.colored_label(theme::danger(), err);
         }
         ui.separator();
@@ -372,8 +372,11 @@ impl EssenCoderApp {
                         };
                     }
                     JobState::Failed(why) => {
+                        // Same pattern as the warning line above: the row
+                        // truncates, the tooltip carries the whole reason.
                         let short: String = why.chars().take(140).collect();
-                        ui.colored_label(theme::danger(), format!("failed - {short}"));
+                        ui.colored_label(theme::danger(), format!("failed - {short}"))
+                            .on_hover_text(why.clone());
                     }
                     JobState::Cancelled => {
                         ui.colored_label(theme::muted_text(), "cancelled");
@@ -484,6 +487,12 @@ impl EssenCoderApp {
         let output = self.encode.output.trim().to_string();
         if output.is_empty() {
             self.push_log("ERROR: output path is empty - nothing added");
+            // Same rule as the Encode button: a refused click says so on
+            // the page, not only in the collapsed App log.
+            self.encode.done_msg = Some((
+                "The output path is empty - nothing added to the queue".into(),
+                true,
+            ));
             return;
         }
         // Same guard as a direct encode: the job must not queue a name
@@ -747,9 +756,13 @@ impl EssenCoderApp {
     }
 
     fn persist_queue(&mut self) {
-        if let Some(err) = self.queue.persist() {
-            self.queue.persist_error = Some(format!("could not save jobs.json: {err}"));
-        }
+        // Success clears an earlier failure line: the error stays visible
+        // until a save proves the disk problem is gone (drawing used to
+        // `take()` it, so it flashed for a single frame and was missed).
+        self.queue.persist_error = self
+            .queue
+            .persist()
+            .map(|err| format!("could not save jobs.json: {err}"));
     }
 
     /// Called from the event drain when a queued encode exits.
