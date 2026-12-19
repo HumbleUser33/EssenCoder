@@ -106,7 +106,7 @@ impl EssenCoderApp {
         // selected row again clears the selection (a checkbox toggles).
         let mut want_select: Option<Option<u64>> = None;
 
-        let something_running = self.encode.running || self.queue.running_id.is_some();
+        let something_running = self.encode_running();
         if something_running {
             // Keep the startup timer ticking between worker events.
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
@@ -313,7 +313,7 @@ impl EssenCoderApp {
                             .unwrap_or(0);
                         let done = self.encode.progress.map(|p| p.frames_done).unwrap_or(0);
                         let frac = if pre_stage && !live {
-                            (ui.input(|i| i.time) as f32 % 1.5) / 1.5
+                            super::progress_ui::sweep_frac(ui)
                         } else if total > 0 {
                             (done as f32 / total as f32).min(1.0)
                         } else {
@@ -579,8 +579,7 @@ impl EssenCoderApp {
     /// system awake while work is pending (running encode or waiting
     /// plan) - a queue planned for the night must actually wake up.
     pub(super) fn queue_tick(&mut self, ctx: &egui::Context) {
-        let want_awake =
-            self.encode.running || self.queue.running_id.is_some() || self.queue.schedule.is_some();
+        let want_awake = self.encode_running() || self.queue.schedule.is_some();
         if want_awake != self.keep_awake {
             essencoder_runner::set_system_awake(want_awake);
             self.keep_awake = want_awake;
@@ -597,7 +596,7 @@ impl EssenCoderApp {
         if due {
             let plan = self.queue.schedule.take().expect("checked due");
             let day = if plan.tomorrow { " tomorrow" } else { "" };
-            if self.encode.running || self.queue.running_id.is_some() {
+            if self.encode_running() {
                 self.push_log(format!(
                     "scheduled start{day}: a job is already running - plan dropped"
                 ));

@@ -26,6 +26,25 @@ pub(crate) fn fmt_secs(total: f64) -> String {
     }
 }
 
+/// Sweep of an indeterminate bar: one lap per 1.5 s of wall clock. Every
+/// sweep in the app rides this helper, so two bars side by side animate in
+/// step and the period lives in exactly one place.
+pub(crate) fn sweep_frac(ui: &egui::Ui) -> f32 {
+    (ui.input(|i| i.time) as f32 % 1.5) / 1.5
+}
+
+/// One progress lane: a bar with a text, its own fill, and an optional
+/// fixed width. Every lane in the app (main bar excepted - it owns the
+/// page width) draws through here, so lanes stay the same widget and only
+/// differ in fraction, label and colour token.
+fn lane_bar(ui: &mut egui::Ui, frac: f32, text: String, fill: egui::Color32, width: Option<f32>) {
+    let mut bar = egui::ProgressBar::new(frac).text(text).fill(fill);
+    if let Some(w) = width {
+        bar = bar.desired_width(w);
+    }
+    ui.add(bar);
+}
+
 /// The grain lane's bar: shown while an overlapped pre-analysis runs
 /// (and frozen where it stopped once it finished, until the job ends).
 /// Same wording as the main bar, and its own muted amber fill: warm like
@@ -42,14 +61,14 @@ pub(crate) fn grain_progress_ui(ui: &mut egui::Ui, p: EncodeProgress, width: Opt
         // lane renders the real counter below.
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(90));
-        let frac = (ui.input(|i| i.time) as f32 % 1.5) / 1.5;
-        let mut bar = egui::ProgressBar::new(frac)
-            .text("grain analysis - scene cuts: preparing the source feed")
-            .fill(theme::lane_grain());
-        if let Some(w) = width {
-            bar = bar.desired_width(w);
-        }
-        ui.add(bar);
+        let frac = sweep_frac(ui);
+        lane_bar(
+            ui,
+            frac,
+            "grain analysis - scene cuts: preparing the source feed".to_string(),
+            theme::lane_grain(),
+            width,
+        );
         return;
     }
     if total == 0 {
@@ -57,13 +76,14 @@ pub(crate) fn grain_progress_ui(ui: &mut egui::Ui, p: EncodeProgress, width: Opt
         ui.label(progress_text(&p, total, done));
         return;
     }
-    let mut bar = egui::ProgressBar::new((done as f32 / total as f32).min(1.0))
-        .text(progress_text(&p, total, done))
-        .fill(theme::lane_grain());
-    if let Some(w) = width {
-        bar = bar.desired_width(w);
-    }
-    ui.add(bar);
+    let frac = (done as f32 / total as f32).min(1.0);
+    lane_bar(
+        ui,
+        frac,
+        progress_text(&p, total, done),
+        theme::lane_grain(),
+        width,
+    );
 }
 
 /// The audio lane's bar: the standalone Opus encode (Audio page) or the
@@ -86,13 +106,13 @@ pub(crate) fn audio_progress_ui(
     } else {
         (done as f32 / total as f32).clamp(0.02, 1.0)
     };
-    let mut bar = egui::ProgressBar::new(fraction)
-        .text(format!("audio - {label}"))
-        .fill(theme::lane_warm());
-    if let Some(w) = width {
-        bar = bar.desired_width(w);
-    }
-    ui.add(bar);
+    lane_bar(
+        ui,
+        fraction,
+        format!("audio - {label}"),
+        theme::lane_warm(),
+        width,
+    );
 }
 
 /// Label of a preparation stage: what runs, and for how long. Indexing
@@ -146,12 +166,15 @@ pub(crate) fn pre_stage_ui(ui: &mut egui::Ui, p: &EncodeProgress, elapsed_s: u64
     let frac = if live {
         (p.frames_done as f32 / p.frames_total as f32).min(1.0)
     } else {
-        (ui.input(|i| i.time) as f32 % 1.5) / 1.5
+        sweep_frac(ui)
     };
-    let bar = egui::ProgressBar::new(frac)
-        .text(pre_stage_text(p, elapsed_s))
-        .fill(theme::lane_cool(live));
-    ui.add(bar);
+    lane_bar(
+        ui,
+        frac,
+        pre_stage_text(p, elapsed_s),
+        theme::lane_cool(live),
+        None,
+    );
 }
 
 /// One-line progress text shared by the Encode page and its queue. Analysis

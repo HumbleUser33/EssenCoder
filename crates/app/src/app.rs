@@ -874,6 +874,14 @@ impl eframe::App for EssenCoderApp {
 }
 
 impl EssenCoderApp {
+    /// Whether a video encode is running right now, started from the
+    /// Encode page or from the queue (the two share one worker by design).
+    /// Gate buttons and progress rows ask this instead of spelling the
+    /// pair out on every page.
+    fn encode_running(&self) -> bool {
+        self.encode.running || self.queue.running_id.is_some()
+    }
+
     /// What is running right now, in the few words the close dialog needs,
     /// or `None` when the app is idle. The audio encode (the Audio page's
     /// button, or a job's own pass beside the encoder) and the film analysis

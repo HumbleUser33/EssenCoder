@@ -276,10 +276,7 @@ impl EssenCoderApp {
                     }
                 };
                 if !grain_hint.is_empty() {
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(grain_hint).weak().small())
-                            .wrap_mode(egui::TextWrapMode::Wrap),
-                    );
+                    theme::hint(ui, grain_hint);
                 }
                 // Table/Auto without a denoiser: the pre-analysis is skipped
                 // on purpose (GrainSettings::table_analysis_needed) and the

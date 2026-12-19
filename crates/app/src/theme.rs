@@ -393,6 +393,13 @@ pub fn heading(text: impl Into<egui::RichText>) -> egui::RichText {
     text.into().text_style(egui::TextStyle::Heading)
 }
 
+/// The small muted paragraph under a control (a page hint, an explanation
+/// that only matters while reading closely): one widget, so notes across
+/// pages read at the same size and colour and wrap instead of overflowing.
+pub fn hint(ui: &mut egui::Ui, text: impl Into<egui::RichText>) {
+    ui.add(egui::Label::new(text.into().weak().small()).wrap_mode(egui::TextWrapMode::Wrap));
+}
+
 /// The sidebar's background: one step deeper than the page, so the two read
 /// as separate areas without a line between them.
 pub fn sidebar_fill() -> egui::Color32 {

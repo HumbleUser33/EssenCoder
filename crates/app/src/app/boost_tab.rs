@@ -327,10 +327,7 @@ impl EssenCoderApp {
                         "Auto-Boost only works with CRF rate control - switch 'Rate control' back to CRF on the AV1 page or turn it off."
                     };
                     ui.add_space(4.0);
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(boost_hint).weak().small())
-                            .wrap_mode(egui::TextWrapMode::Wrap),
-                    );
+                    theme::hint(ui, boost_hint);
                 }
             });
     }

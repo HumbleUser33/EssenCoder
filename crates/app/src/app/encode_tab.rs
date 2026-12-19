@@ -209,7 +209,7 @@ impl EssenCoderApp {
                 egui::TextEdit::singleline(&mut self.encode.output),
             );
         });
-        let running = self.encode.running || self.queue.running_id.is_some();
+        let running = self.encode_running();
         let can_start = !running && self.encode.source.is_some();
         ui.horizontal(|ui| {
             ui.add_enabled_ui(can_start, |ui| {
