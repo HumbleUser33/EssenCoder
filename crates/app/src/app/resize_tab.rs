@@ -29,7 +29,12 @@ impl EssenCoderApp {
                         .as_ref()
                         .map(|i| (i.width, i.height))
                         .unwrap_or((0, 0));
-                    ui.label("Kernel");
+                    ui.label("Kernel").on_hover_text(
+                        "The resampling filter. Spline36 is the default (what StaxRip \
+                         downscales with) - a good trade-off; Lanczos is a touch sharper \
+                         but can ring around hard edges; Bilinear/Point are soft or \
+                         blocky. Change only if you know why.",
+                    );
                     egui::ComboBox::from_id_salt("resize_kernel_combo")
                         .selected_text(format!("{:?}", f.resize.kernel))
                         .show_ui(ui, |ui| {
@@ -63,7 +68,12 @@ impl EssenCoderApp {
                                     .suffix(" px"),
                             );
                         });
-                        ui.checkbox(&mut f.resize.keep_aspect, "keep aspect");
+                        ui.checkbox(&mut f.resize.keep_aspect, "keep aspect")
+                            .on_hover_text(
+                                "Derive the height from the source frame's aspect - the \
+                                 arrow after the number shows the result (always even, as \
+                                 the encoder needs).",
+                            );
                         if f.resize.keep_aspect && src_w > 0 {
                             let (_, h) = f.output_size(src_w, src_h);
                             ui.weak(format!("-> {h}"));

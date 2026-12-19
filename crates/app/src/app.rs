@@ -290,6 +290,10 @@ pub struct EssenCoderApp {
     /// A download nothing could vouch for: `(plan, sha256)`, kept on disk so
     /// confirming installs it without downloading again (see `pins`).
     pending_fingerprint: Option<(UpdatePlan, String)>,
+    /// A cache "Clear" clicked once, waiting for the second click that really
+    /// deletes (the arm pattern of the Profiles page): one of these caches
+    /// holds tens of minutes of analysis, a single click must not destroy it.
+    cache_clear_armed: Option<essencoder_core::caches::CacheKind>,
     log: Vec<String>,
     section: Section,
     encode: EncodeState,
@@ -364,6 +368,7 @@ impl Default for EssenCoderApp {
             keep_awake: false,
             confirm_close: None,
             pending_fingerprint: None,
+            cache_clear_armed: None,
             log: Vec::new(),
             section: Section::Tools,
             encode,

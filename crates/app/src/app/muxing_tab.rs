@@ -32,6 +32,9 @@ struct MuxRow {
     /// Index in the movable list (the arrows' neighbour), `None` for the
     /// video and for unnamed tracks.
     mov_idx: Option<usize>,
+    /// The video row: always immovable, and its dead-arrow hover differs
+    /// from an unnamed track's.
+    is_video: bool,
     label: String,
     tooltip: String,
 }
@@ -158,6 +161,7 @@ impl EssenCoderApp {
                     rows.push(MuxRow {
                         target: e.target.clone(),
                         mov_idx,
+                        is_video: e.kind == MuxKind::Video,
                         label,
                         tooltip,
                     });
@@ -196,8 +200,15 @@ impl EssenCoderApp {
                                     // The video always stays first: players
                                     // and tools read it from that slot. An
                                     // unnamed track has no reference either.
-                                    ui.add_enabled(false, egui::Button::new("↑"));
-                                    ui.add_enabled(false, egui::Button::new("↓"));
+                                    let why = if row.is_video {
+                                        "the video is always the first track"
+                                    } else {
+                                        "this track could not be named, so it cannot be moved"
+                                    };
+                                    ui.add_enabled(false, egui::Button::new("↑"))
+                                        .on_disabled_hover_text(why);
+                                    ui.add_enabled(false, egui::Button::new("↓"))
+                                        .on_disabled_hover_text(why);
                                 }
                             }
                             // The track's own name in semibold, in a fixed

@@ -136,7 +136,12 @@ impl EssenCoderApp {
                         }
                         ui.end_row();
 
-                        ui.label("Rate control");
+                        ui.label("Rate control").on_hover_text(
+                            "CRF (the default) keeps every scene at the QUALITY you pick and \
+                             lets the bitrate move. VBR aims at an average BITRATE over the \
+                             file, CBR holds it every second (streaming). Auto-Boost only \
+                             works with CRF.",
+                        );
                         egui::ComboBox::from_id_salt("rc_combo")
                             .selected_text(match self.encode.settings.rate_control {
                                 RateControl::Crf => "CRF (quality)",
@@ -164,10 +169,19 @@ impl EssenCoderApp {
 
                         match self.encode.settings.rate_control {
                             RateControl::Crf => {
-                                ui.label("CRF (0.25 steps)");
+                                ui.label("CRF (0.25 steps)").on_hover_text(
+                                    "How much the encoder spends for quality: higher = smaller \
+                                     file, weaker detail. 28 fits most films; the film's hard \
+                                     scenes may still want more - that is what Auto-Boost \
+                                     adjusts per scene.",
+                                );
                                 crf_slider(ui, &mut self.encode.settings.crf);
                                 ui.end_row();
-                                ui.label("Max bitrate cap (--mbr)");
+                                ui.label("Max bitrate cap (--mbr)").on_hover_text(
+                                    "Optional ceiling in CRF mode (the Essential fork's --mbr): \
+                                     a busy scene that wants more bits than this is cut back. \
+                                     Off by default - let quality decide the size.",
+                                );
                                 let mut enabled = self.encode.settings.max_bitrate.is_some();
                                 let mut value = self.encode.settings.max_bitrate.unwrap_or(20_000);
                                 ui.horizontal(|ui| {
@@ -185,7 +199,10 @@ impl EssenCoderApp {
                                 ui.end_row();
                             }
                             RateControl::Vbr | RateControl::Cbr => {
-                                ui.label("Target bitrate");
+                                ui.label("Target bitrate").on_hover_text(
+                                    "The rate the encoder aims at: VBR averages it over the \
+                                     whole file, CBR holds it every second.",
+                                );
                                 ui.add(
                                     egui::DragValue::new(&mut self.encode.settings.target_bitrate)
                                         .range(100..=100_000)
@@ -194,8 +211,17 @@ impl EssenCoderApp {
                                 );
                                 ui.end_row();
                                 if self.encode.settings.rate_control == RateControl::Vbr {
-                                    ui.label("Two-pass");
-                                    ui.checkbox(&mut self.encode.settings.two_pass, "");
+                                    ui.label("Two-pass").on_hover_text(
+                                        "Runs the movie twice in one call (--passes 2): the \
+                                         first pass only measures, the second places the bits \
+                                         with knowledge of the whole film. The target is met \
+                                         more exactly; costs roughly double the time.",
+                                    );
+                                    ui.checkbox(&mut self.encode.settings.two_pass, "")
+                                        .on_hover_text(
+                                            "the encoder's own two-pass: about double the \
+                                             encode time, a bitrate closer to the target",
+                                        );
                                     ui.end_row();
                                 }
                             }

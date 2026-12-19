@@ -118,13 +118,10 @@ impl EssenCoderApp {
                 && !something_running;
             ui.add_enabled_ui(can_add, |ui| {
                 if ui
-                    .add(egui::Button::new(
-                        egui::RichText::new(format!(
-                            "{} Add current job",
-                            theme::icon::PLUS_CIRCLE
-                        ))
-                        .strong(),
-                    ))
+                    .add(egui::Button::new(theme::strong(format!(
+                        "{} Add current job",
+                        theme::icon::PLUS_CIRCLE
+                    ))))
                     .on_hover_text(
                         "Snapshots the source (Video page), this output and every setting \
                          (Crop / Denoise / Resize / AV1 / Grain / Auto-Boost)",
@@ -152,7 +149,14 @@ impl EssenCoderApp {
             });
             ui.add_enabled_ui(self.queue.running_id.is_some(), |ui| {
                 if ui
-                    .button(format!("{} Cancel current job", theme::icon::X_CIRCLE))
+                    .add(egui::Button::new(
+                        egui::RichText::new(format!(
+                            "{} Cancel current job",
+                            theme::icon::X_CIRCLE
+                        ))
+                        .color(theme::danger()),
+                    ))
+                    .on_hover_text("Stop the running job; the queue continues with the next one.")
                     .clicked()
                 {
                     want_cancel = true;
@@ -226,7 +230,11 @@ impl EssenCoderApp {
                 };
                 let day = if s.tomorrow { " tomorrow" } else { "" };
                 ui.colored_label(theme::info(), format!("starts in {left}{day}"));
-                if ui.button("Cancel plan").clicked() {
+                if ui
+                    .button("Cancel plan")
+                    .on_hover_text("the queue will no longer start by itself")
+                    .clicked()
+                {
                     want_unschedule = true;
                 }
             }

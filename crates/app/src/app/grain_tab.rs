@@ -238,6 +238,17 @@ impl EssenCoderApp {
                                             .weak()
                                             .small(),
                                         );
+                                    } else if !self.encode.settings.filters.denoise.enabled {
+                                        // The hover says FFT3D is required; show it
+                                        // too, not only in the tooltip (0.7 audit).
+                                        ui.label(
+                                            egui::RichText::new(
+                                                "Denoise (FFT3D) is off: there is no grain \
+                                                 analysis to overlap.",
+                                            )
+                                            .weak()
+                                            .small(),
+                                        );
                                     }
                                     ui.end_row();
                                 }

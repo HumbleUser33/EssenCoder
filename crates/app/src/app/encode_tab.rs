@@ -234,7 +234,8 @@ impl EssenCoderApp {
                 {
                     want_test = true;
                 }
-                ui.label("from");
+                ui.label("from")
+                    .on_hover_text("the test sample starts at this time in the movie");
                 ui.add_enabled_ui(!running, |ui| {
                     ui.add(
                         egui::DragValue::new(&mut self.encode.test_start_sec)
@@ -243,12 +244,19 @@ impl EssenCoderApp {
                     );
                 });
             });
-            ui.add_enabled_ui(running, |ui| {
+            // The page-level Cancel is for an encode started from this page;
+            // during a queue run the queue toolbar owns the action (both
+            // buttons live here and were clickable at once, 0.7 audit).
+            ui.add_enabled_ui(self.encode.running, |ui| {
                 if ui
                     .add(egui::Button::new(
                         egui::RichText::new(format!("{} Cancel", theme::icon::X_CIRCLE))
                             .color(theme::danger()),
                     ))
+                    .on_hover_text(
+                        "Stop the encode now. An Auto-Boost job keeps its analysis files \
+                         next to the output, so the same job resumes where it stopped.",
+                    )
                     .clicked()
                 {
                     want_cancel = true;
@@ -258,7 +266,7 @@ impl EssenCoderApp {
 
         // One-line state of the filters (edited on their own pages).
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Filters").strong());
+            ui.label(theme::strong("Filters"));
             let filters = &self.encode.settings.filters;
             if filters.active() || filters.crop.is_active() {
                 ui.label(describe_filters(
@@ -399,7 +407,7 @@ impl EssenCoderApp {
                                 ui.separator();
                             }
                             ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new(&c.label).small().strong());
+                                ui.label(theme::strong(&c.label));
                                 if ui
                                     .button("Copy")
                                     .on_hover_text("copy this command line")
@@ -438,7 +446,7 @@ impl EssenCoderApp {
         } else {
             0.0
         };
-        let label_row = ui.strong("Encoder output").rect.height() + spacing_y;
+        let label_row = ui.label(theme::title("Encoder output")).rect.height() + spacing_y;
         let encoder_log_h = if app_log_open {
             (rest - label_row - header_row - app_body_h).max(60.0)
         } else {

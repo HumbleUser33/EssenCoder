@@ -385,7 +385,14 @@ impl EssenCoderApp {
                                             "{} - the small pictures show meanwhile",
                                             st.label
                                         ));
-                                        if ui.button("Stop").clicked() {
+                                        if ui
+                                            .button("Stop")
+                                            .on_hover_text(
+                                                "stop the full-frame pan pictures (the small \
+                                                 ones stay)",
+                                            )
+                                            .clicked()
+                                        {
                                             want_cancel = true;
                                         }
                                     } else if let Some(note) = &st.masters_note {
@@ -471,7 +478,11 @@ impl EssenCoderApp {
 
                 let f = &mut self.encode.settings.filters;
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut f.denoise.enabled, "");
+                    ui.checkbox(&mut f.denoise.enabled, "")
+                        .on_hover_text(
+                            "Remove noise and film grain with the GPU filter. See the note \
+                             below for what changes in the pipeline once it is on.",
+                        );
                     ui.label(theme::title("Denoise - FFT3dNeoCL (GPU)"));
                 });
                 ui.add(
@@ -491,14 +502,25 @@ impl EssenCoderApp {
                             .num_columns(2)
                             .spacing([16.0, 4.0])
                             .show(ui, |ui| {
-                                ui.label("sigma (strength)");
+                                ui.label("sigma (strength)").on_hover_text(
+                                    "How much the filter removes, on the 8-bit scale (default \
+                                     2.0). More grain gone also means more picture detail \
+                                     gone - the strength picker above shows one picture per \
+                                     strength; judged films settle between 2 and 3.",
+                                );
                                 ui.add(
                                     egui::Slider::new(&mut f.denoise.sigma, 0.0..=8.0)
                                         .step_by(0.05)
                                         .show_value(true),
                                 );
                                 ui.end_row();
-                                ui.label("Temporal mode");
+                                ui.label("Temporal mode").on_hover_text(
+                                    "How the filter uses neighbouring frames. 2D works on one \
+                                     frame at a time (nothing can smear); 3D blends several, \
+                                     a stronger denoise, graded light to strongest. 3 is the \
+                                     recommended default; the strength picker applies 5 with \
+                                     luma only.",
+                                );
                                 egui::ComboBox::from_id_salt("bt_combo")
                                     .selected_text(
                                         BT_MODES
@@ -513,14 +535,23 @@ impl EssenCoderApp {
                                         }
                                     });
                                 ui.end_row();
-                                ui.label("Planes");
+                                ui.label("Planes").on_hover_text(
+                                    "Which parts of the picture get filtered: Y = brightness \
+                                     (where grain shows), U/V = colour. The strength picker \
+                                     applies luma only - filtering colour also erases colour \
+                                     detail.",
+                                );
                                 ui.horizontal(|ui| {
                                     ui.checkbox(&mut f.denoise.plane_y, "Y");
                                     ui.checkbox(&mut f.denoise.plane_u, "U");
                                     ui.checkbox(&mut f.denoise.plane_v, "V");
                                 });
                                 ui.end_row();
-                                ui.label("Block width");
+                                ui.label("Block width")
+                                    .on_hover_text(
+                                        "Analysis block size (default 32). Bigger blocks cost \
+                                         time and VRAM; leave these unless you know why.",
+                                    );
                                 egui::ComboBox::from_id_salt("bw_combo")
                                     .selected_text(f.denoise.bw.to_string())
                                     .show_ui(ui, |ui| {

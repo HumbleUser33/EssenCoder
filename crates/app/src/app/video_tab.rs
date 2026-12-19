@@ -26,17 +26,18 @@ impl EssenCoderApp {
                 ui.horizontal(|ui| {
                     if ui
                         .button(format!("{} Open video...", theme::icon::FOLDER_OPEN))
+                        .on_hover_text("pick a movie - it is probed straight away")
                         .clicked()
                     {
                         want_open = true;
                     }
                     match &self.encode.source {
                         Some(path) => {
-                            ui.strong(
+                            ui.label(theme::strong(
                                 path.file_name()
                                     .map(|s| s.to_string_lossy().to_string())
                                     .unwrap_or_default(),
-                            );
+                            ));
                             if let Some(info) = &self.encode.info {
                                 let hdr = info.hdr.label();
                                 if hdr == "SDR" {
@@ -215,7 +216,7 @@ impl EssenCoderApp {
 /// Container level facts: name, size, length, overall bitrate, muxer.
 fn file_card(ui: &mut egui::Ui, info: &VideoInfo) {
     theme::card(ui, |ui| {
-        ui.strong("File");
+        theme::section_header(ui, "File");
         egui::Grid::new("video_file")
             .num_columns(4)
             .spacing([16.0, 4.0])
@@ -270,20 +271,23 @@ fn file_card(ui: &mut egui::Ui, info: &VideoInfo) {
 /// The main video stream: what the encoder will actually receive.
 fn video_card(ui: &mut egui::Ui, info: &VideoInfo) {
     theme::card(ui, |ui| {
-        ui.strong("Video stream");
+        theme::section_header(ui, "Video stream");
         egui::Grid::new("video_stream")
             .num_columns(4)
             .spacing([16.0, 4.0])
             .show(ui, |ui| {
-                ui.strong(format!(
+                ui.label(theme::strong(format!(
                     "{}{}",
                     info.codec.to_uppercase(),
                     info.profile
                         .as_deref()
                         .map(|p| format!(" {p}"))
                         .unwrap_or_default()
-                ));
-                ui.strong(format!("{} x {}", info.width, info.height));
+                )));
+                ui.label(theme::strong(format!(
+                    "{} x {}",
+                    info.width, info.height
+                )));
                 ui.label(format!("{:.3} fps", info.fps));
                 ui.label(
                     info.frame_count
@@ -425,7 +429,7 @@ fn hdr_card(ui: &mut egui::Ui, info: &VideoInfo) {
 fn tracks_card(ui: &mut egui::Ui, title: &str, tracks: &[Track], fate: &str) {
     theme::card(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.strong(title);
+            ui.label(theme::title(title));
             ui.weak(format!("{}", tracks.len()));
         });
         if tracks.is_empty() {
@@ -460,7 +464,7 @@ fn chapters_card(ui: &mut egui::Ui, info: &VideoInfo) {
     }
     theme::card(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.strong("Chapters");
+            theme::section_header(ui, "Chapters");
             ui.weak(format!("{}", info.chapters.len()));
         });
         for (i, chapter) in info.chapters.iter().enumerate() {
@@ -534,7 +538,11 @@ fn index_row(ui: &mut egui::Ui, source: &Path) {
                     bits.push(format!("ETA {}", fmt_secs(eta)));
                 }
                 ui.weak(bits.join("  "));
-                if ui.button("Cancel").clicked() {
+                if ui
+                    .button("Cancel")
+                    .on_hover_text("stop the index build (it resumes at the next encode)")
+                    .clicked()
+                {
                     slot.request_cancel();
                 }
                 // Percent lines are minutes apart on a slow disk; the

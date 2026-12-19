@@ -171,7 +171,7 @@ fn opus_section_ui(
     ui.add_space(4.0);
     egui::Grid::new("opus_settings_grid")
         .num_columns(2)
-        .spacing([12.0, 6.0])
+        .spacing([16.0, 6.0])
         .show(ui, |ui| {
             ui.label("Bitrate");
             ui.horizontal(|ui| {
@@ -249,7 +249,11 @@ fn opus_section_ui(
                     }
                 });
             ui.end_row();
-            ui.label("Frame size");
+            ui.label("Frame size").on_hover_text(
+                "How long one Opus packet is. 20 ms is the codec's standard for audio: \
+                     longer frames carry slightly less overhead (smaller file), shorter ones \
+                     only matter for live latency - leave it at the default for files.",
+            );
             egui::ComboBox::from_id_salt("opus_frame_combo")
                 .selected_text(format!("{} ms", o.frame_ms))
                 .show_ui(ui, |ui| {
@@ -270,7 +274,10 @@ fn opus_section_ui(
                  right value for files.",
             );
             ui.end_row();
-            ui.label("Downmix");
+            ui.label("Downmix").on_hover_text(
+                "Force fewer channels: Mono or Stereo replaces a 5.1/7.1 track. Fewer \
+                 channels also means a smaller Auto bitrate - at the cost of surround.",
+            );
             egui::ComboBox::from_id_salt("opus_downmix_combo")
                 .selected_text(match o.downmix {
                     OpusDownmix::Original => "Original",

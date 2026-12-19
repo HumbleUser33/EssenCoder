@@ -89,7 +89,11 @@ impl EssenCoderApp {
                         ("right", &mut f.crop.right),
                         ("bottom", &mut f.crop.bottom),
                     ] {
-                        ui.label(label);
+                        ui.label(label).on_hover_text(
+                            "pixels cut away from this edge of the frame - the same numbers \
+                             the loupe shows. Odd values snap down: the encoder needs even \
+                             cuts.",
+                        );
                         ui.add(
                             egui::DragValue::new(edge)
                                 .range(0..=4096)
@@ -144,7 +148,12 @@ impl EssenCoderApp {
                     {
                         want_crop_preview = true;
                     }
-                    if f.crop.is_active() && ui.button("Clear").clicked() {
+                    if f.crop.is_active()
+                        && ui
+                            .button("Clear")
+                            .on_hover_text("set all four edges back to 0 and drop the preview")
+                            .clicked()
+                    {
                         f.crop = Default::default();
                         self.encode.crop.preview = None;
                         self.encode.crop.preview_frame = None;

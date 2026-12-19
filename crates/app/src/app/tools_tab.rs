@@ -54,6 +54,7 @@ impl EssenCoderApp {
             }
             if ui
                 .button(format!("{} Open tools folder", theme::icon::FOLDER_OPEN))
+                .on_hover_text("shows the bundled tools in Explorer")
                 .clicked()
             {
                 open_in_explorer(&essencoder_tools::paths::tools_dir());
@@ -172,7 +173,11 @@ impl EssenCoderApp {
                          runs what it installs.",
                         );
                         ui.monospace(format!("sha256 {sha256}"));
-                        if ui.button("Copy hash").clicked() {
+                        if ui
+                            .button("Copy hash")
+                            .on_hover_text("copy the SHA-256 so you can check it yourself")
+                            .clicked()
+                        {
                             ui.ctx().copy_text(sha256.clone());
                         }
                         ui.add(
@@ -466,57 +471,34 @@ impl EssenCoderApp {
                                 .weak(),
                             );
                             if stat.files > 0 {
-                                if ui
+                                // Two clicks to delete (the Profiles page's arm
+                                // pattern): one cache = tens of minutes of
+                                // analysis, a stray click must not erase it.
+                                if self.cache_clear_armed == Some(stat.kind) {
+                                    if ui
+                                        .add(egui::Button::new(
+                                            egui::RichText::new("Confirm clear")
+                                                .color(theme::danger()),
+                                        ))
+                                        .on_hover_text("delete these files now")
+                                        .clicked()
+                                    {
+                                        self.cache_clear_armed = None;
+                                        self.do_clear_cache(stat.kind, &dir);
+                                    }
+                                    if ui.small_button("Keep").clicked() {
+                                        self.cache_clear_armed = None;
+                                    }
+                                } else if ui
                                     .small_button("Clear")
                                     .on_hover_text(format!(
-                                        "{}: {}",
+                                        "{}: {} (asks once more)",
                                         stat.kind.label(),
                                         stat.kind.clear_hover()
                                     ))
                                     .clicked()
                                 {
-                                    // Each cache module owns its removal - and the wording
-                                    // of what one of its entries actually is.
-                                    let cleared = match stat.kind {
-                                        essencoder_core::caches::CacheKind::Metadata => {
-                                            essencoder_core::hdrcache::clear(&dir)
-                                                .map(|n| format!("{n} extraction(s) removed"))
-                                        }
-                                        essencoder_core::caches::CacheKind::Grain => {
-                                            essencoder_core::graincache::clear(&dir).map(|n| {
-                                                format!("{n} table(s)/scene list(s) removed")
-                                            })
-                                        }
-                                        essencoder_core::caches::CacheKind::Boost => {
-                                            essencoder_core::boostcache::clear(&dir)
-                                                .map(|n| format!("{n} analysis(es) removed"))
-                                        }
-                                        // Auto FFT3D fittings (the Denoise page probe).
-                                        essencoder_core::caches::CacheKind::AutoFit => {
-                                            essencoder_core::autofitcache::clear(&dir)
-                                                .map(|n| format!("{n} probe(s) removed"))
-                                        }
-                                        // Re-encoded Opus tracks (the Audio page encode).
-                                        essencoder_core::caches::CacheKind::Opus => {
-                                            essencoder_core::opuscache::clear(&dir)
-                                                .map(|n| format!("{n} track(s) removed"))
-                                        }
-                                        essencoder_core::caches::CacheKind::Index => {
-                                            essencoder_core::filters::clear_index_cache(&dir)
-                                                .map(|n| format!("{n} index(es) removed"))
-                                        }
-                                    };
-                                    match cleared {
-                                        Ok(detail) => self.push_log(format!(
-                                            "{} cleared ({})",
-                                            stat.kind.label(),
-                                            detail
-                                        )),
-                                        Err(err) => self.push_log(format!(
-                                            "ERROR clearing the {}: {err}",
-                                            stat.kind.label()
-                                        )),
-                                    }
+                                    self.cache_clear_armed = Some(stat.kind);
                                 }
                             } else {
                                 ui.label(egui::RichText::new("empty").weak().italics());
@@ -550,6 +532,38 @@ impl EssenCoderApp {
                         });
                 });
             });
+    }
+
+    /// Delete one cache (the second click of the arm pattern just above).
+    /// Each cache module owns its removal - and the wording of what one of
+    /// its entries actually is.
+    fn do_clear_cache(&mut self, kind: essencoder_core::caches::CacheKind, dir: &std::path::Path) {
+        let cleared = match kind {
+            essencoder_core::caches::CacheKind::Metadata => {
+                essencoder_core::hdrcache::clear(dir).map(|n| format!("{n} extraction(s) removed"))
+            }
+            essencoder_core::caches::CacheKind::Grain => essencoder_core::graincache::clear(dir)
+                .map(|n| format!("{n} table(s)/scene list(s) removed")),
+            essencoder_core::caches::CacheKind::Boost => {
+                essencoder_core::boostcache::clear(dir).map(|n| format!("{n} analysis(es) removed"))
+            }
+            // Auto FFT3D fittings (the Denoise page probe).
+            essencoder_core::caches::CacheKind::AutoFit => {
+                essencoder_core::autofitcache::clear(dir).map(|n| format!("{n} probe(s) removed"))
+            }
+            // Re-encoded Opus tracks (the Audio page encode).
+            essencoder_core::caches::CacheKind::Opus => {
+                essencoder_core::opuscache::clear(dir).map(|n| format!("{n} track(s) removed"))
+            }
+            essencoder_core::caches::CacheKind::Index => {
+                essencoder_core::filters::clear_index_cache(dir)
+                    .map(|n| format!("{n} index(es) removed"))
+            }
+        };
+        match cleared {
+            Ok(detail) => self.push_log(format!("{} cleared ({})", kind.label(), detail)),
+            Err(err) => self.push_log(format!("ERROR clearing the {}: {err}", kind.label())),
+        }
     }
 }
 

@@ -111,7 +111,7 @@ impl EssenCoderApp {
                                     if confirming {
                                         if ui
                                             .add(egui::Button::new(
-                                                egui::RichText::new("Confirm delete")
+                                                theme::strong("Confirm delete")
                                                     .color(theme::danger()),
                                             ))
                                             .clicked()
@@ -126,9 +126,7 @@ impl EssenCoderApp {
                                             want_delete = Some(name.clone());
                                         }
                                         if ui
-                                        .add(egui::Button::new(
-                                            egui::RichText::new("Load").strong(),
-                                        ))
+                                        .add(egui::Button::new(theme::strong("Load")))
                                         .on_hover_text(
                                             "Applies every setting of this profile now (the zones \
                                              of the current video are cleared)",
