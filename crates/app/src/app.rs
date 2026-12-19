@@ -257,6 +257,10 @@ pub struct EssenCoderApp {
     update_check_busy: bool,
     /// CPU variants published by the encoder repo (for the picker).
     variants: Vec<String>,
+    /// The variant list was asked for once this run (`fetch_variants`
+    /// lazy-loads it on the combo's first open; the update check sets it
+    /// too, its own thread fills it in).
+    variants_requested: bool,
     busy: Option<String>,
     progress_bytes: u64,
     /// A background `tools/` scan is running: rows still say "scanning...",
@@ -333,6 +337,7 @@ impl Default for EssenCoderApp {
             checked: false,
             update_check_busy: false,
             variants: Vec::new(),
+            variants_requested: false,
             busy: None,
             progress_bytes: 0,
             // false on purpose: start_tools_scan (called right after
@@ -387,6 +392,22 @@ fn persist_app_log(line: &str) {
         .open(dir.join("app.log"))
     {
         let _ = writeln!(f, "{line}");
+    }
+}
+
+/// Ask the encoder repo which CPU builds it publishes and send the list
+/// as `WorkerEvent::Variants` (shared by the update-check thread and the
+/// lazy combo open, `EssenCoderApp::fetch_variants`).
+fn send_variants(manifest: &ToolManifest, tx: &crossbeam_channel::Sender<WorkerEvent>) {
+    if let Some((_, svt)) = manifest.tools.iter().find(|(id, _)| *id == "svt-av1") {
+        match essencoder_tools::update::list_variants(&svt.repo, &svt.asset_glob) {
+            Ok(variants) => tx.send(WorkerEvent::Variants(variants)).ok(),
+            Err(err) => tx
+                .send(WorkerEvent::Info(format!(
+                    "could not list CPU variants: {err:#}"
+                )))
+                .ok(),
+        };
     }
 }
 
@@ -450,6 +471,9 @@ impl EssenCoderApp {
         let settings = self.settings.clone();
         let tools_root = essencoder_tools::paths::tools_dir();
         self.update_check_busy = true;
+        // This check lists the CPU variants too: the lazy combo open must
+        // not fire a second request behind this thread's back.
+        self.variants_requested = true;
         // Yesterday's answers are not today's: the columns say
         // "checking..." until every tool has been asked again.
         self.checked = false;
@@ -478,17 +502,25 @@ impl EssenCoderApp {
             tx.send(WorkerEvent::Plans(plans)).ok();
             // Also list the CPU variants published for the encoder, so the
             // Tools page can offer them as a dropdown.
-            if let Some((_, svt)) = manifest.tools.iter().find(|(id, _)| *id == "svt-av1") {
-                match essencoder_tools::update::list_variants(&svt.repo, &svt.asset_glob) {
-                    Ok(variants) => tx.send(WorkerEvent::Variants(variants)).ok(),
-                    Err(err) => tx
-                        .send(WorkerEvent::Info(format!(
-                            "could not list CPU variants: {err:#}"
-                        )))
-                        .ok(),
-                };
-            }
+            send_variants(&manifest, &tx);
             ctx.request_repaint();
+        });
+    }
+
+    /// Ask the encoder repo for its published CPU builds, once per run, so
+    /// the Tools combo has real entries without waiting for a full update
+    /// check (2026-12-18 field report: the list only existed after that
+    /// button, so the dropdown showed just "(auto)" until then). The
+    /// reply arrives as `WorkerEvent::Variants`.
+    pub(crate) fn fetch_variants(&mut self) {
+        if self.variants_requested {
+            return;
+        }
+        self.variants_requested = true;
+        let tx = self.tx.clone();
+        let manifest = self.manifest.clone();
+        std::thread::spawn(move || {
+            send_variants(&manifest, &tx);
         });
     }
 
@@ -1069,6 +1101,16 @@ mod tests {
             EncodeProgress {
                 frames_done: 0,
                 frames_total: 0,
+                is_analysis: true,
+                stage: ProgressStage::GrainScenes,
+                ..Default::default()
+            },
+            EncodeProgress {
+                // Scene cuts once SVT_SCD_PROGRESS drives the lane (real
+                // numbers from the 2026-12-19 field capture).
+                frames_done: 4067,
+                frames_total: 266165,
+                fps: 77.58,
                 is_analysis: true,
                 stage: ProgressStage::GrainScenes,
                 ..Default::default()

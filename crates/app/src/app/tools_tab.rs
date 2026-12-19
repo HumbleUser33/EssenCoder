@@ -77,13 +77,22 @@ impl EssenCoderApp {
                     options.push(current.clone());
                 }
                 let mut selection = current.clone();
-                egui::ComboBox::from_id_salt("cpu_variant")
+                let combo_opened = egui::ComboBox::from_id_salt("cpu_variant")
                     .selected_text(if current.is_empty() {
                         "(auto: x86-64-v3)".to_string()
                     } else {
                         current.clone()
                     })
                     .show_ui(ui, |ui| {
+                        if options.len() == 1 {
+                            // Only "(auto)" so far: the published variants
+                            // arrive right after this very click (they used
+                            // to need a full "Check for updates" first) -
+                            // say so rather than showing an empty list.
+                            ui.label(
+                                egui::RichText::new("(loading the published variants...)").weak(),
+                            );
+                        }
                         for option in &options {
                             let label = if option.is_empty() {
                                 "(auto: x86-64-v3)".to_string()
@@ -93,6 +102,11 @@ impl EssenCoderApp {
                             ui.selectable_value(&mut selection, option.clone(), label);
                         }
                     });
+                if combo_opened.response.clicked() && !self.variants_requested {
+                    self.fetch_variants();
+                    // Repaint so the open popup already shows the loading row.
+                    ui.ctx().request_repaint();
+                }
                 if selection != current {
                     self.settings.svt_variant_override = if selection.is_empty() {
                         None
