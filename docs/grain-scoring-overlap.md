@@ -8,7 +8,7 @@ stacked under the main one.
 
 **2026-12-19 - early start.** The chain used to start at the scoring entry,
 for historical reasons, not dependency ones: the grain analysis (scene-cut
-detection, then the table) reads nothing but the **source file** - never the
+detection, then the table) reads nothing but the **source** - never the
 fast pass, the scores or the zones. It now starts at the analysis entry,
 right before the fast pass, so the fast pass' wall time is no longer inside
 the grain chain's critical path. Cyrano log pair of the same day: the grain
@@ -16,6 +16,16 @@ chain (scene cuts ~21 s + table ~77 s) finished ~100 s after the analysis
 start instead of ~137 s (fast pass 37 s + grain after it) - the final pass
 could begin ~50 s earlier. The field name `overlap_scoring` stays (job and
 settings files keep loading).
+
+**2026-12-19 - detector feed.** Since the same day the scene-cut detector
+is fed the frames through the app's raw y4m pipe (`vspipe -c y4m
+<raw-source .vpy> - | SvtScdEssential -`) whenever VapourSynth is set up,
+instead of opening the file with its own FFMS2 reader: identical lists on
+clean files, 10-25% faster, the tool's silent multi-minute index rebuild
+disappears, and on streams with damaged GOP references the pipe list is the
+one aligned with the frames the encoder actually receives
+(`Test-samples/bench/scd-pipe-probe.md`). The FFMS2 file mode stays as the
+automatic fallback (no VapourSynth, or a failed pipe attempt - both logged).
 
 ## When it applies
 

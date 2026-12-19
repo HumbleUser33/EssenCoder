@@ -13,6 +13,16 @@ All notable changes to EssenCoder, newest release first.
   could begin ~50 s earlier; on a 3 h movie, 45-75 min (first encode only -
   the caches make later ones free). Results are unchanged: each tool still
   analyses the whole film in one process.
+- **The scene-cut detector now reads the frames through the app's pipe**
+  (whenever VapourSynth is installed - which the grain table feature already
+  requires). It used to open the movie with its own decoder, which rebuilt
+  its index from scratch on every analysis (several silent minutes on a
+  movie) and decoded the film twice. Measured over five real films: identical
+  cut lists on healthy files, 10-25% faster, and on the one film with a
+  damaged video stream the new list is the correct one - it lines up with the
+  frames the encoder actually receives, while the old decoder was 4 frames
+  ahead there. If the pipe ever fails, the app automatically falls back to
+  the old file mode and says so in the log.
 - **Scene-cut detection shows real progress (the "frozen 0%" mystery solved).**
   The grain analysis's first phase (detecting scene cuts) reads the whole movie
   file, and the detector tool prints nothing while it runs - on a 3 h 4K film

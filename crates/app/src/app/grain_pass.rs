@@ -145,19 +145,27 @@ pub(crate) fn grain_table_pass(g: &mut GrainPass) -> Option<PathBuf> {
 
     // 1. Auto mode: the scene-cut list lets the estimator restart per
     // scene ("substantially better", SvtFgEssential's own README). The
-    // detector always reads the SOURCE file - one cheap decode pass, never
-    // the filter chain - and crop, resize and FFT3D all preserve the frame
-    // count and order, so the list stays aligned with the analysed stream
-    // whether the frames arrive from FFMS2, ffmpeg or the pipeline `.vpy`.
+    // detector reads the SOURCE - one cheap decode pass, never the
+    // filter chain - and crop, resize and FFT3D all preserve the frame
+    // count and order, so the list stays aligned with the analysed
+    // stream. Since 2026-12-19 the frames reach it through the app's
+    // raw-LSMAS y4m pipe whenever VapourSynth is set up (same decoder
+    // as the grain feed and the encode); the tool's own FFMS2 file
+    // reader is the fallback. Measured over five real titles
+    // (`Test-samples/bench/scd-pipe-probe.md`): identical lists on
+    // clean files, 10-25% faster, and on the one stream with damaged
+    // GOP references the pipe list is the one aligned with the frames
+    // the encoder actually receives.
     let scenes = if !g.grain.table_diff && g.grain.table_scene_cuts {
         match g.svt_scd {
             Some(scd) => {
-                // The list depends on the source file and the detector
-                // only, so a re-analysis forced by other settings (a new
-                // multiplier, a cleared table cache) skips this extra
-                // full decode pass.
+                // The list depends on the source, the detector and the
+                // frame feed only, so a re-analysis forced by other
+                // settings (a new multiplier, a cleared table cache)
+                // skips this extra full decode pass.
+                let mut feed = if g.pipeline.is_some() { "pipe" } else { "file" };
                 if let Some(hit) =
-                    essencoder_core::graincache::scenes_lookup(&cache_dir, g.source, scd)
+                    essencoder_core::graincache::scenes_lookup(&cache_dir, g.source, scd, feed)
                 {
                     line(format!(
                         "grain table: reusing the cached scene-cut list ({})",
@@ -168,92 +176,51 @@ pub(crate) fn grain_table_pass(g: &mut GrainPass) -> Option<PathBuf> {
                     let cfg = dyn_meta_temp_path(g.encode_out, "grain-scenes-temp.cfg");
                     g.dyn_temps.push(cfg.clone());
                     line("grain table: detecting scene cuts (SvtScdEssential)...".to_string());
-                    line(format!(
-                        "grain feed: SvtScdEssential {}",
-                        fgt::scd_args(g.source, &cfg).join(" ")
-                    ));
-                    // The detector reads the whole source (minutes on a
-                    // movie), so it gets the grain thread's own care:
-                    // registered pid (Cancel kills it), below-normal
-                    // priority next to the scoring, bar phase labelled.
-                    g.progress(essencoder_core::progress::stage_start(
-                        0,
-                        essencoder_core::progress::ProgressStage::GrainScenes,
-                    ));
-                    let mut scd_cmd = std::process::Command::new(scd);
-                    scd_cmd.args(fgt::scd_args(g.source, &cfg));
-                    // The tool only writes its per-frame line to a terminal
-                    // unless this env var asks for it (see SCD_PROGRESS_ENV):
-                    // without it a movie-long run is a frozen bar and reads
-                    // as a hang (the 2026-12-18 field report: 2 h 51 with no
-                    // output on a 30 GB movie that actually finishes in ~1 h
-                    // when the machine is free).
-                    scd_cmd.env(fgt::SCD_PROGRESS_ENV, "1");
-                    super::prep::note_command(g.send, "grain: scene cuts", &scd_cmd);
-                    let r = (|| -> std::io::Result<bool> {
-                        let mut child = essencoder_runner::StreamedChild::spawn(&mut scd_cmd)?;
-                        if g.low_priority {
-                            child.set_below_normal_priority();
-                        }
-                        if register_pid(g.pids, g.cancel, child.pid(), &kill_pid_ok) {
-                            let _ = child.kill();
-                            return Ok(false);
-                        }
-                        // Progress lines drive this stage's bar here; the
-                        // rest is drained so a chatty or failing run cannot
-                        // fill the pipe buffer.
-                        let mut out_err = child.take_stderr();
-                        let status = std::thread::scope(|s| {
-                            if let Some(err) = out_err.take() {
-                                let send = g.send;
-                                let grain_lane = g.grain_lane;
-                                s.spawn(move || {
-                                    let mut counted_logged = false;
-                                    essencoder_core::lineio::for_each_line(err, |l| {
-                                        let Some((done, total, fps)) = fgt::scd_progress_line(l)
-                                        else {
-                                            return;
-                                        };
-                                        // One log line when the tool leaves
-                                        // its silent index phase: the job
-                                        // log then proves how long the index
-                                        // took and what the tool's own speed
-                                        // estimate is (e2e pins this line).
-                                        if !counted_logged {
-                                            if let Some(tot) = total {
-                                                counted_logged = true;
-                                                (send)(WorkerEvent::EncodeLine(format!(
-                                                    "scene-cut detection: frame counting started \
-                                                     ({tot} frames to read)"
-                                                )));
-                                            }
-                                        }
-                                        let p = essencoder_core::progress::EncodeProgress {
-                                            frames_done: done,
-                                            frames_total: total.unwrap_or(0),
-                                            fps,
-                                            is_analysis: true,
-                                            stage: essencoder_core::progress::ProgressStage::
-                                                GrainScenes,
-                                            ..Default::default()
-                                        };
-                                        (send)(if grain_lane {
-                                            WorkerEvent::GrainProgress(p)
-                                        } else {
-                                            WorkerEvent::EncodeProgress(p)
-                                        });
-                                    });
-                                });
+                    // The raw-source `.vpy` for the pipe feed (written
+                    // once, reused by a retry - a file-mode run simply
+                    // never reads it).
+                    let scd_vpy = if feed == "pipe" {
+                        let vpy = dyn_meta_temp_path(g.encode_out, "scd-feed-temp.vpy");
+                        let script = essencoder_core::filters::render_scd_vpy(
+                            g.source,
+                            lsmas_index_file(g.source).as_deref(),
+                        );
+                        match std::fs::write(&vpy, &script) {
+                            Ok(()) => {
+                                g.dyn_temps.push(vpy.clone());
+                                Some(vpy)
                             }
-                            child.wait()
-                        });
-                        let ok = matches!(&status, Ok(st) if st.success()) && cfg.is_file();
-                        status.map(|_| ok)
-                    })();
+                            Err(err) => {
+                                line(format!(
+                                    "scene cuts: could not write the pipe script ({err}) - \
+                                     using the detector's own file reader"
+                                ));
+                                feed = "file";
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let mut r = detect_scene_cuts(g, scd, &cfg, scd_vpy.as_deref(), &kill_pid_ok);
+                    if feed == "pipe" && !matches!(r, Ok(true)) && !g.cancel.is_cancelled() {
+                        // A spawn error rides here; a tool/feed failure
+                        // was already detailed by the helper's own line.
+                        let why = match &r {
+                            Err(err) => format!(" ({err})"),
+                            _ => String::new(),
+                        };
+                        line(format!(
+                            "scene cuts: the pipe feed failed{why} - retrying with the \
+                             detector's own file reader"
+                        ));
+                        feed = "file";
+                        r = detect_scene_cuts(g, scd, &cfg, None, &kill_pid_ok);
+                    }
                     match r {
                         Ok(true) => {
                             let kept = match essencoder_core::graincache::scenes_store(
-                                &cache_dir, g.source, scd, &cfg,
+                                &cache_dir, g.source, scd, &cfg, feed,
                             ) {
                                 Ok(p) => Some(p),
                                 Err(err) => {
@@ -785,4 +752,210 @@ pub(crate) fn grain_table_pass(g: &mut GrainPass) -> Option<PathBuf> {
         }
     }
     out
+}
+
+/// Runs `SvtScdEssential` once for the scene-cut list of the source.
+///
+/// `scd_vpy` set: the frames reach the tool as a y4m pipe through the
+/// raw-source script (`vspipe -c y4m <vpy> - | SvtScdEssential -`),
+/// the app's default since 2026-12-19: the same decoder (LSMAS + the
+/// shared `.lwi`) as the grain feed and the encode, so the list is
+/// aligned with the frames that actually get encoded, and the tool's
+/// own FFMS2 index rebuild (minutes, silently) and double decode
+/// disappear - measured over five real titles, identical lists on
+/// clean files (`Test-samples/bench/scd-pipe-probe.md`). `None`: the
+/// tool reads the file with its own FFMS2 reader (no VapourSynth, or
+/// the pipe attempt failed - the caller logs the retry).
+///
+/// The detector reads the whole source (minutes on a movie), so it
+/// gets the pass' care: registered pids (Cancel kills both children),
+/// below-normal priority when overlapped, and the tool's stderr drives
+/// the bar phase. `Ok(true)` means the list was written at `cfg`.
+fn detect_scene_cuts(
+    g: &GrainPass,
+    scd: &Path,
+    cfg: &Path,
+    scd_vpy: Option<&Path>,
+    kill: &(dyn Fn(u32) -> bool + Sync),
+) -> std::io::Result<bool> {
+    use essencoder_core::fgtable as fgt;
+    use essencoder_core::progress::{stage_start, EncodeProgress, ProgressStage};
+    let send = g.send;
+    g.progress(stage_start(0, ProgressStage::GrainScenes));
+    let mut scd_cmd = std::process::Command::new(scd);
+    let input: &Path = if scd_vpy.is_some() {
+        Path::new("-")
+    } else {
+        g.source
+    };
+    scd_cmd.args(fgt::scd_args(input, cfg));
+    // The tool only writes its per-frame line to a terminal unless this
+    // env var asks for it (see SCD_PROGRESS_ENV): without it a movie-long
+    // run is a frozen bar and reads as a hang (the 2026-12-18 field
+    // report: 2 h 51 with no output on a 30 GB movie that actually
+    // finishes in ~1 h when the machine is free).
+    scd_cmd.env(fgt::SCD_PROGRESS_ENV, "1");
+    // Pipe mode: vspipe renders the raw source and its stdout is the
+    // tool's stdin (the tool accepts `-` for exactly this).
+    let mut producer: Option<essencoder_runner::StreamedChild> = None;
+    let mut scd_stdin: Option<std::process::ChildStdout> = None;
+    if let Some(vpy) = scd_vpy {
+        let (vspipe, _) = g
+            .pipeline
+            .expect("scd_vpy is only Some when a pipeline is set up");
+        let mut c = std::process::Command::new(vspipe);
+        c.args(["-c", "y4m"]).arg(vpy).arg("-");
+        let mut path_env = OsString::from(vapoursynth_root());
+        path_env.push(";");
+        path_env.push(std::env::var_os("PATH").unwrap_or_default());
+        c.env("PATH", path_env);
+        send(WorkerEvent::EncodeLine(format!(
+            "grain feed: SvtScdEssential - (frames from vspipe {}, no filter)",
+            vpy.display()
+        )));
+        super::prep::note_command(send, "grain feed (scene cuts)", &c);
+        let mut prod = essencoder_runner::StreamedChild::spawn(&mut c)?;
+        if g.low_priority {
+            prod.set_below_normal_priority();
+        }
+        if register_pid(g.pids, g.cancel, prod.pid(), kill) {
+            let _ = prod.kill();
+            return Ok(false);
+        }
+        scd_stdin = prod.take_stdout();
+        producer = Some(prod);
+    } else {
+        send(WorkerEvent::EncodeLine(format!(
+            "grain feed: SvtScdEssential {}",
+            fgt::scd_args(input, cfg).join(" ")
+        )));
+    }
+    super::prep::note_command(send, "grain: scene cuts", &scd_cmd);
+    // The piped feed must go through `spawn_with_stdin`: plain `spawn`
+    // forces stdin to null, which silently empties the y4m pipe (caught
+    // by e2e 2026-12-19: the tool failed at once and the file fallback
+    // took over). File mode passes None = the same null as before.
+    let mut child = essencoder_runner::StreamedChild::spawn_with_stdin(&mut scd_cmd, scd_stdin)?;
+    if g.low_priority {
+        child.set_below_normal_priority();
+    }
+    if register_pid(g.pids, g.cancel, child.pid(), kill) {
+        let _ = child.kill();
+        if let Some(mut p) = producer {
+            let _ = p.kill();
+        }
+        return Ok(false);
+    }
+    // The tool's stderr drives this stage's bar (its own frame counter,
+    // `N/?` in pipe mode); the producer's stderr is drained so a full
+    // pipe buffer cannot freeze vspipe. Both keep their last lines: on
+    // a failed pipe attempt they are the only witness of why.
+    let mut scd_err = child.take_stderr();
+    let mut vsp_err = producer.as_mut().and_then(|p| p.take_stderr());
+    let scd_tail = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+    let vsp_tail = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+    // The y4m feed gives the tool no frame total, so the app's own
+    // ffprobe count completes the bar in pipe mode.
+    let feed_total = if scd_vpy.is_some() {
+        g.frame_count
+    } else {
+        None
+    };
+    let grain_lane = g.grain_lane;
+    let status = std::thread::scope(|s| {
+        if let Some(err) = scd_err.take() {
+            let scd_tail = scd_tail.clone();
+            s.spawn(move || {
+                let mut counted_logged = false;
+                essencoder_core::lineio::for_each_line(err, |l| {
+                    let Some((done, total, fps)) = fgt::scd_progress_line(l) else {
+                        push_tail(&scd_tail, l);
+                        return;
+                    };
+                    let total = total.or(feed_total);
+                    // One log line when frame counting becomes visible:
+                    // the job log then proves how long the (silent, file
+                    // mode) index phase took and what the tool's own
+                    // speed estimate is (e2e pins this line).
+                    if !counted_logged {
+                        if let Some(tot) = total {
+                            counted_logged = true;
+                            send(WorkerEvent::EncodeLine(format!(
+                                "scene-cut detection: frame counting started \
+                                 ({tot} frames to read)"
+                            )));
+                        }
+                    }
+                    let p = EncodeProgress {
+                        frames_done: done,
+                        frames_total: total.unwrap_or(0),
+                        fps,
+                        is_analysis: true,
+                        stage: ProgressStage::GrainScenes,
+                        ..Default::default()
+                    };
+                    send(if grain_lane {
+                        WorkerEvent::GrainProgress(p)
+                    } else {
+                        WorkerEvent::EncodeProgress(p)
+                    });
+                });
+            });
+        }
+        if let Some(err) = vsp_err.take() {
+            let vsp_tail = vsp_tail.clone();
+            s.spawn(move || {
+                // Drain (a full buffer would stall vspipe) and keep the
+                // tail: on a failed pipe run these lines explain why.
+                essencoder_core::lineio::for_each_line(err, |l| push_tail(&vsp_tail, l));
+            });
+        }
+        child.wait()
+    });
+    let ok = matches!(&status, Ok(st) if st.success()) && cfg.is_file();
+    if let Some(mut p) = producer {
+        // The tool read everything (or died): the producer is done
+        // writing, or about to see its pipe close - never wait longer.
+        if matches!(p.try_wait(), Ok(None)) {
+            let _ = p.kill();
+        }
+        let _ = p.wait();
+    }
+    if !ok && scd_vpy.is_some() && !g.cancel.is_cancelled() {
+        let tail = |t: &std::sync::Mutex<std::collections::VecDeque<String>>| {
+            t.lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" | ")
+        };
+        let mut why = String::new();
+        let scd = tail(&scd_tail);
+        if !scd.is_empty() {
+            why.push_str(&format!(" (tool: {scd})"));
+        }
+        let vsp = tail(&vsp_tail);
+        if !vsp.is_empty() {
+            why.push_str(&format!(" (vspipe: {vsp})"));
+        }
+        send(WorkerEvent::EncodeLine(format!(
+            "scene cuts: the y4m pipe feed produced no list{why}"
+        )));
+    }
+    status.map(|_| ok)
+}
+
+/// Keeps the last six non-empty stderr lines (the witness of a failed
+/// child run - an old ring the grain feed watchdog uses the same way).
+fn push_tail(tail: &std::sync::Mutex<std::collections::VecDeque<String>>, line: &str) {
+    let line = line.trim();
+    if line.is_empty() {
+        return;
+    }
+    let mut tail = tail.lock().unwrap_or_else(|p| p.into_inner());
+    if tail.len() == 6 {
+        tail.pop_front();
+    }
+    tail.push_back(line.to_string());
 }

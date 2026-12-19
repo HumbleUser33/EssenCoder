@@ -78,7 +78,8 @@ $log = @(
     'File mode = the author''s script path (FFMS2). Pipe mode = the app''s',
     'planned path (`vspipe -c y4m <raw LSMAS script> - | SvtScdEssential -`).',
     '',
-    '| Source | File mode | Pipe mode | Cuts file | Cuts pipe | Lists identical |'
+    '| Source | File mode | Pipe mode | Cuts file | Cuts pipe | Lists identical |',
+    '|---|---|---|---|---|---|'
     )
 foreach ($name in $sources) {
     if ($Only -and $name -notlike "*$Only*") { continue }

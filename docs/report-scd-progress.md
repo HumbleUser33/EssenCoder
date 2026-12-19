@@ -52,6 +52,13 @@ pipe (CR-split, flushed every 500 ms — thanks, it works great); the front
 end now shows a real counter. So request 2 below is already met in code,
 just not in the docs.
 
+Follow-up the same day: our default path now feeds the tool y4m frames
+through our own decoder (`vspipe -c y4m <raw source> - | SvtScdEssential -`,
+the tool's own `-` input) instead of letting FFMS2 open the file — which
+sidesteps the whole silent-index + double-decode issue for us. Requests 1-4
+stay worthwhile for the tool's file-input mode (standalone runs, and our
+fallback when the pipe is unavailable).
+
 ## Requests
 
 1. **Print one line before `init_ffms2()` starts** — something like

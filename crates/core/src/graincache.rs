@@ -22,9 +22,9 @@
 //! is rarely re-run - left uncached.
 //!
 //! The scene-cut pre-pass (`SvtScdEssential`, [`scenes_lookup`] /
-//! [`scenes_store`]) is cached separately, under its own key: it reads
-//! the whole source file and depends on nothing but that file and the
-//! detector binary - no geometry, no multiplier. A re-analysis forced
+//! [`scenes_store`]) is cached separately, under its own key: it depends
+//! on nothing but the source, the detector binary, and how the frames
+//! reach the detector - no geometry, no multiplier. A re-analysis forced
 //! by a new multiplier therefore skips the detection pass entirely and
 //! starts the estimation immediately.
 
@@ -186,11 +186,22 @@ pub fn store(
 }
 
 /// Signature marker of a scene-cut list entry: those files depend on
-/// the source and the detector only - never on the feed geometry or the
-/// estimation settings (the detector always reads the source file, and
-/// crop/resize/denoise preserve the frame count and order, so the list
-/// stays aligned with the analysed stream).
-const SCENES_SIG: &str = "scenes-v1";
+/// the source, the detector and the **frame feed** only - never on the
+/// feed geometry or the estimation settings (crop/resize/denoise preserve
+/// the frame count and order, so the list stays aligned with the
+/// analysed stream either way). `feed` is `"pipe"` (the y4m feed from
+/// the app's LSMAS `.vpy`, the default since 2026-12-19) or `"file"`
+/// (the detector's own FFMS2 reader, the fallback): on a stream with
+/// damaged GOP references the two decoders disagree on frame placement
+/// by a few frames (`Test-samples/bench/scd-pipe-probe.md`), so the two
+/// lists must never be served for each other. v2 replaced the v1
+/// file-only marker when the pipe became the primary feed.
+const SCENES_SIG: &str = "scenes-v2";
+
+/// The scene-cut stamp's full signature: mode marker + frame feed.
+fn scenes_sig(feed: &str) -> String {
+    format!("{SCENES_SIG};feed={feed}")
+}
 
 /// Data file name of a scene-cut list: source only (the stamp below
 /// still validates everything before a path is handed out).
@@ -202,12 +213,13 @@ fn scenes_name(source: &Path) -> String {
 }
 
 /// Returns the cached scene-cut list when a still-valid entry exists
-/// for this (source, detector) pair; `None` otherwise. Never runs a tool.
-pub fn scenes_lookup(cache_dir: &Path, source: &Path, scd: &Path) -> Option<PathBuf> {
+/// for this (source, detector, feed) triple; `None` otherwise. Never
+/// runs a tool.
+pub fn scenes_lookup(cache_dir: &Path, source: &Path, scd: &Path, feed: &str) -> Option<PathBuf> {
     let data = cache_dir.join(scenes_name(source));
     let stamp = std::fs::read_to_string(stamp_path(&data)).ok()?;
     let entry: Entry = serde_json::from_str(&stamp).ok()?;
-    if entry.signature != SCENES_SIG
+    if entry.signature != scenes_sig(feed)
         || !source_matches(&entry, source)
         || !tools_match(&entry, &[scd])
     {
@@ -223,6 +235,7 @@ pub fn scenes_store(
     source: &Path,
     scd: &Path,
     produced: &Path,
+    feed: &str,
 ) -> std::io::Result<PathBuf> {
     let (source_size, secs, nanos) = stamp_of(source)?;
     let (t_size, t_secs, t_nanos) = stamp_of(scd)?;
@@ -244,7 +257,7 @@ pub fn scenes_store(
             size: t_size,
             mtime: (t_secs, t_nanos),
         }],
-        signature: SCENES_SIG.to_string(),
+        signature: scenes_sig(feed),
     };
     std::fs::write(
         stamp_path(&data),
@@ -470,14 +483,14 @@ mod tests {
         let f = fixture("scenes");
         let cfg = f.tmp.0.join("scenes.cfg");
         write(&cfg, b"ForceKeyFrames : 0f,240f,480f\n");
-        assert!(scenes_lookup(&f.cache, &f.source, &f.scd).is_none());
-        let cached = scenes_store(&f.cache, &f.source, &f.scd, &cfg).unwrap();
+        assert!(scenes_lookup(&f.cache, &f.source, &f.scd, "pipe").is_none());
+        let cached = scenes_store(&f.cache, &f.source, &f.scd, &cfg, "pipe").unwrap();
         assert_eq!(
             std::fs::read(&cached).unwrap(),
             b"ForceKeyFrames : 0f,240f,480f\n"
         );
         assert_eq!(
-            scenes_lookup(&f.cache, &f.source, &f.scd).as_deref(),
+            scenes_lookup(&f.cache, &f.source, &f.scd, "pipe").as_deref(),
             Some(cached.as_path())
         );
         // The scene list does not care about the table entry (and vice
@@ -491,16 +504,34 @@ mod tests {
     }
 
     #[test]
+    fn a_pipe_scene_list_is_never_served_to_the_file_reader() {
+        // The two decoders disagree on a stream with broken GOP
+        // references, so a list detected through the y4m pipe must never
+        // answer a file-mode lookup (or vice versa).
+        let f = fixture("scenes-feed");
+        let cfg = f.tmp.0.join("scenes.cfg");
+        write(&cfg, b"ForceKeyFrames : 0f,2790f\n");
+        scenes_store(&f.cache, &f.source, &f.scd, &cfg, "pipe").unwrap();
+        assert!(scenes_lookup(&f.cache, &f.source, &f.scd, "pipe").is_some());
+        assert!(scenes_lookup(&f.cache, &f.source, &f.scd, "file").is_none());
+        // One entry per source: re-detecting in file mode overwrites it,
+        // and from then on only the file mode may use it.
+        scenes_store(&f.cache, &f.source, &f.scd, &cfg, "file").unwrap();
+        assert!(scenes_lookup(&f.cache, &f.source, &f.scd, "file").is_some());
+        assert!(scenes_lookup(&f.cache, &f.source, &f.scd, "pipe").is_none());
+    }
+
+    #[test]
     fn a_scene_list_follows_its_source_and_its_detector() {
         let f = fixture("scenes-change");
         let cfg = f.tmp.0.join("scenes.cfg");
         write(&cfg, b"ForceKeyFrames : 0f\n");
-        scenes_store(&f.cache, &f.source, &f.scd, &cfg).unwrap();
-        assert!(scenes_lookup(&f.cache, &f.source, &f.scd).is_some());
+        scenes_store(&f.cache, &f.source, &f.scd, &cfg, "pipe").unwrap();
+        assert!(scenes_lookup(&f.cache, &f.source, &f.scd, "pipe").is_some());
         // The movie behind the path changed (size + mtime): the cuts
         // may be anywhere else now.
         write(&f.source, b"different mkv");
-        assert!(scenes_lookup(&f.cache, &f.source, &f.scd).is_none());
+        assert!(scenes_lookup(&f.cache, &f.source, &f.scd, "pipe").is_none());
     }
 
     #[test]
@@ -508,9 +539,9 @@ mod tests {
         let f = fixture("scenes-detector");
         let cfg = f.tmp.0.join("scenes.cfg");
         write(&cfg, b"ForceKeyFrames : 0f\n");
-        scenes_store(&f.cache, &f.source, &f.scd, &cfg).unwrap();
+        scenes_store(&f.cache, &f.source, &f.scd, &cfg, "pipe").unwrap();
         // The Tools updater replaced SvtScdEssential: its verdict may differ.
         write(&f.scd, b"scd v2 longer");
-        assert!(scenes_lookup(&f.cache, &f.source, &f.scd).is_none());
+        assert!(scenes_lookup(&f.cache, &f.source, &f.scd, "pipe").is_none());
     }
 }

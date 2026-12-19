@@ -12,8 +12,9 @@
 # file written before the metric choice disappeared (upstream v2.1 is
 # XPSNR-only) still loads and scores with XPSNR, and that with a GPU denoiser
 # (FFT3D) the worker count honours the request under the free-VRAM ceiling
-# (auto is 1). Further sections cover the grain-table analysis running under
-# the scoring (opt-in: ordering, wall-clock gain, one-click cancel without
+# (auto is 1). Further sections cover the grain-table analysis running beside
+# the fast pass and the scoring (opt-in: ordering, wall-clock gain, one-click
+# cancel without
 # orphans, resume), the HDR extraction cache and cancel, and the Auto-Boost
 # analysis cache itself (reuse across output names and CRFs, fast-pass file
 # dropped, stale resume folders refused).
@@ -430,14 +431,15 @@ Check ($encText8 -match "fast pass finished \($longFrames frames") 'manual-count
 Log ""
 
 # ---------------------------------------------------------------------------
-# 10. Grain table under the scoring (the Grain page opt-in): the Table-mode
-#     pre-analysis runs beside the scoring stage, cancel-safe, with resume
+# 10. Grain table beside the analysis (the Grain page opt-in): the Table-mode
+#     pre-analysis runs beside the whole Auto-Boost analysis (fast pass +
+#     scoring - it depends only on the source file), cancel-safe, with resume
 #     falling back to sequential. Needs the real Riddick clip (synthetic
 #     frames make SvtFgEssential report "no grain" and no --fgs-table ever
 #     reaches the encoder) and the grain tools. A resize filter keeps the
 #     fast pass and the grain feed on vspipe - the shared LSMAS index case.
 # ---------------------------------------------------------------------------
-Log "## 10. grain table under the scoring (overlap)"
+Log "## 10. grain table beside the fast pass (overlap)"
 $fgExe = Join-Path $root 'target\debug\tools\svt-av1-companion\SvtFgEssential.exe'
 $dvClip = Join-Path $root 'Test-samples\Riddick-ORIG.mkv'
 if (-not (Test-Path $fgExe) -or -not (Test-Path $dvClip)) {
@@ -499,7 +501,7 @@ if (-not (Test-Path $fgExe) -or -not (Test-Path $dvClip)) {
     Check ($iZoneS -ge 0 -and $iGrainS -gt $iZoneS) 'sequential: the analysis starts after the zones'
 
     # Overlap option on (fresh caches again: both analyses must really run
-    # - the grain one this time beside the scoring).
+    # - the grain one this time beside the fast pass and the scoring).
     Clear-BothCaches
     $outOvl = Join-Path $work 'ovl-on.webm'
     $jobOvlFile = Join-Path $work 'ovl-on.job.json'
@@ -508,12 +510,17 @@ if (-not (Test-Path $fgExe) -or -not (Test-Path $dvClip)) {
     $codeO = $LASTEXITCODE
     $encOvl = ((Get-Content (Join-Path $work 'ovl-on.out.txt') -ErrorAction SilentlyContinue) -join "`n")
     Check ($codeO -eq 0 -and $encOvl -match 'FINAL ok=true') 'overlap job ok' "exit=$codeO"
-    Check ($encOvl -match 'analysed under the Auto-Boost scoring') 'overlap logged'
-    Check ($encOvl -match 'LSMAS indexes prepared') 'LSMAS prime runs single-process before the grain thread'
+    Check ($encOvl -match 'analysed beside the Auto-Boost fast pass') 'overlap logged'
+    Check ($encOvl -match 'LSMAS source index prepared') 'source index primed single-process before the grain thread starts'
     Check ($encOvl -match '--fgs-table') 'overlap final pass got --fgs-table'
     $iZoneO = $encOvl.IndexOf('Auto-Boost 3/4')
     $iGrainO = $encOvl.IndexOf('grain table analysis: SvtFgEssential')
     Check ($iGrainO -ge 0 -and $iGrainO -lt $iZoneO) 'overlap: the analysis starts before the zones'
+    # 2026-12-19 early start: the whole grain chain (scene cuts first) must
+    # already run WHILE the fast pass runs, not only once the scoring starts.
+    $iFastEnd = $encOvl.IndexOf('fast pass finished')
+    $iScdStart = $encOvl.IndexOf('grain table: detecting scene cuts')
+    Check ($iScdStart -ge 0 -and $iFastEnd -ge 0 -and $iScdStart -lt $iFastEnd) 'overlap: the scene-cut detection starts before the fast pass ends'
     Log ("  wall clock: sequential {0:N1} s vs overlapped {1:N1} s" -f $tOff.TotalSeconds, $tOn.TotalSeconds)
     Check ($tOn.TotalSeconds -lt $tOff.TotalSeconds) 'overlap finished earlier'
 
@@ -525,10 +532,18 @@ if (-not (Test-Path $fgExe) -or -not (Test-Path $dvClip)) {
     $sceneFiles = @(Get-ChildItem $grainCacheDir -Filter 'scenes-*.cfg' -ErrorAction SilentlyContinue)
     Check ($sceneFiles.Count -eq 1) 'scene-cut list cached by the overlap run' "$($sceneFiles.Count) files"
     Check ($encOvl -match 'detecting scene cuts') 'the cold overlap run detected the scene cuts'
+    # 2026-12-19 pipe feed: with VapourSynth set up the detector reads the
+    # frames THROUGH the app's raw-LSMAS y4m pipe (same decoder as the
+    # grain feed and the encode - identical lists on clean files, aligned
+    # on damaged streams, see Test-samples/bench/scd-pipe-probe.md) - and
+    # the file-mode fallback never fires on a healthy run.
+    Check ($encOvl -match 'grain feed: SvtScdEssential - \(frames from vspipe') 'the detector is fed by the raw y4m pipe'
+    Check ($encOvl -notmatch 'pipe feed failed') 'no pipe fallback on the healthy run'
     # SVT_SCD_PROGRESS wiring proof: the tool's own frame line reached the
     # app and was logged once (before the fix the detector emitted NOTHING
     # on a pipe - the movie-scale "frozen 0%" the 2026-12-18 report was
-    # about). The line also records the frame total the tool itself sees.
+    # about). In pipe mode the tool's line has no total (the y4m feed
+    # gives it none), so the app completes the count with its ffprobe one.
     Check ($encOvl -match 'scene-cut detection: frame counting started') 'the detector frame counter reached the log (SVT_SCD_PROGRESS)'
     Remove-Item (Join-Path $grainCacheDir 'fgtable-*') -Force -ErrorAction SilentlyContinue
     $outSc = Join-Path $work 'ovl-scene.webm'
@@ -594,7 +609,7 @@ if (-not (Test-Path $fgExe) -or -not (Test-Path $dvClip)) {
     $encRes = ((Get-Content (Join-Path $work 'ovl-resume.out.txt') -ErrorAction SilentlyContinue) -join "`n")
     Check ($codeR -eq 0 -and $encRes -match 'FINAL ok=true') 'resume job ok' "exit=$codeR"
     Check ($encRes -notmatch 'Auto-Boost 2/4') 'resume skipped the scoring'
-    Check ($encRes -notmatch 'analysed under') 'resume fell back to the sequential analysis'
+    Check ($encRes -notmatch 'analysed beside') 'resume fell back to the sequential analysis'
     Check ($encRes -match '--fgs-table') 'resume regenerated the grain table'
 }
 Log ""
@@ -675,8 +690,18 @@ if (-not (Test-Path $doviExe) -or -not (Test-Path $dvClip)) {
         # "dovi_tool extract-rpu" = the tool really ran; "dovi_tool extraction"
         # in the reuse line must not be mistaken for it, hence the dash.
         Check ($encD2 -notmatch 'dovi_tool extract-') 'warm run never ran the tool'
-        $stillCached = @($cached | Where-Object { Test-Path $_.FullName }).Count
-        Check ($stillCached -eq 1) 'the cache file survives the encode'
+        # Test-Path reads a transient sharing violation as "missing" (seen
+        # once 2026-12-19: a freshly renamed cache file the AV briefly held)
+        # - retry briefly so the flake cannot sink the suite; the file
+        # surviving is still pinned hard for a whole second.
+        $stillCached = 0
+        foreach ($cf in $cached) {
+            for ($try = 0; $try -lt 4; $try++) {
+                if (Test-Path $cf.FullName) { $stillCached++; break }
+                Start-Sleep -Milliseconds 250
+            }
+        }
+        Check ($stillCached -eq $cached.Count) 'the cache file survives the encode' "kept=$stillCached/$($cached.Count)"
         # Filtered (pipe) job on the same DV clip: the .vpy path stamps
         # the HDR10 static metadata the frame probe read, so the new
         # plausibility screen (2026-12-14) must keep Riddick's real
