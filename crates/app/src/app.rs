@@ -14,6 +14,7 @@ mod grain_pass;
 mod grain_tab;
 mod hdr_extract;
 pub(crate) mod index_prewarm;
+mod mux_finalize;
 mod muxing_tab;
 mod page_paths;
 mod prep;
