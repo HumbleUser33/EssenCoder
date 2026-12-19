@@ -380,10 +380,23 @@ pub fn probe_gray_args(hdr: bool) -> Vec<String> {
 /// binary PPM - the exact format the crop preview's parser reads.
 pub fn probe_ppm_args(out: &Path, hdr: bool, region: (u32, u32, u32, u32)) -> Vec<String> {
     let crop = format!("crop={}:{}:{}:{}", region.2, region.3, region.0, region.1);
+    ppm_frame_args(out, hdr, &format!("{crop},format=rgb24"))
+}
+
+/// ffmpeg args for one FULL-frame picture: the whole user-cropped frame
+/// (the `.vpy` already applied the user crop) as one binary PPM. The same
+/// chain as [`probe_ppm_args`] minus the window cut - the strength picker
+/// pans a 480x270 window over this master instead of only ever seeing the
+/// one auto-chosen cut.
+pub fn probe_full_ppm_args(out: &Path, hdr: bool) -> Vec<String> {
+    ppm_frame_args(out, hdr, "format=rgb24")
+}
+
+fn ppm_frame_args(out: &Path, hdr: bool, plain_vf: &str) -> Vec<String> {
     let vf = if hdr {
-        hdr_chain(&format!("{crop},format=rgb24"))
+        hdr_chain(plain_vf)
     } else {
-        format!("{crop},format=rgb24")
+        plain_vf.to_string()
     };
     let mut args = y4m_frame_args(hdr);
     args.extend([
@@ -740,6 +753,26 @@ pub fn sample_sigma(kind: &str) -> f64 {
         .unwrap_or(0.0)
 }
 
+/// The pan values (0..=1, the axis `crop::view_origin` reads) that put
+/// the picker window exactly on a region the probe picked: the full-frame
+/// preview opens ON the grainy region, and the reset button returns
+/// there. An axis where the frame is exactly the window's size has one
+/// position only: 0.0.
+pub fn pan_for_region(region: (u32, u32, u32, u32), frame: (u32, u32)) -> (f32, f32) {
+    let one = |extent: u32, view: u32, at: u32| -> f32 {
+        let free = extent.saturating_sub(view);
+        if free == 0 {
+            0.0
+        } else {
+            (at.min(free) as f64 / free as f64) as f32
+        }
+    };
+    (
+        one(frame.0, region.2, region.0),
+        one(frame.1, region.3, region.1),
+    )
+}
+
 /// The filter call behind one sample kind (`"off"` = no filter call at
 /// all, else luma-only bt 5 exactly like `apply_choice`).
 pub fn sample_filter_call(kind: &str) -> Option<String> {
@@ -1013,6 +1046,17 @@ mod tests {
         assert!(hdr
             .iter()
             .any(|a| a.contains("tonemap=hable") && a.contains("crop=2:2:0:0,format=rgb24")));
+        // The full-frame master chain: same args, NO crop - the picker's
+        // pan window is cut at draw time, not by ffmpeg.
+        let full = probe_full_ppm_args(Path::new("c:/t/off.full.ppm"), false);
+        assert!(full
+            .windows(2)
+            .any(|w| { w[0] == "-vf" && w[1] == "format=rgb24" }));
+        assert!(!full.iter().any(|a| a.contains("crop=")));
+        let full_hdr = probe_full_ppm_args(Path::new("o.ppm"), true);
+        assert!(full_hdr
+            .iter()
+            .any(|a| a.contains("tonemap=hable") && a.ends_with("format=rgb24")));
         let gray_args = probe_gray_args(false);
         assert!(
             gray_args.iter().any(|a| a == "rawvideo")
@@ -1031,6 +1075,19 @@ mod tests {
             png.iter().any(|a| a.ends_with("r=tv,format=yuv420p")),
             "{png:?}"
         );
+    }
+
+    #[test]
+    fn pan_for_region_lands_the_window_exactly_on_the_picked_cut() {
+        // The picker's pan starts where the probe measured the grain:
+        // view_origin(pan_for_region(region)) must give the region back.
+        let (px, py) = pan_for_region((1000, 500, 480, 270), (3840, 2160));
+        assert_eq!(crate::crop::view_origin(3840, 480, px), 1000);
+        assert_eq!(crate::crop::view_origin(2160, 270, py), 500);
+        // An axis with no room has one position, and a region past the
+        // travel (small source) clamps to the far end instead of 1.0+.
+        assert_eq!(pan_for_region((0, 700, 480, 270), (480, 2160)).0, 0.0);
+        assert_eq!(pan_for_region((9999, 0, 480, 270), (1000, 1000)).0, 1.0);
     }
 
     #[test]

@@ -107,6 +107,15 @@ pub enum WorkerEvent {
     },
     /// The auto fitting ended (Ok = a decision, Err = why not).
     AutofitDone(Result<autofit_pass::AutofitReport, String>),
+    /// One full-frame master picture is ready (index into the report's
+    /// sample kinds) - the strength picker's pan loads it as a texture.
+    AutofitMasterOne {
+        kind: usize,
+        path: std::path::PathBuf,
+    },
+    /// The master batch finished (Err = the batch failed entirely, the
+    /// picker simply stays on its small pictures).
+    AutofitMastersDone(Result<(), String>),
     /// The Opus audio encode is running (a video job started it, or the
     /// Audio page bar is already shown): step done/total, the live
     /// fraction of the whole pass (0.0 = unknown, step bar) and what runs.
@@ -329,6 +338,9 @@ impl Default for EssenCoderApp {
                 }
             }
         }
+        // The strength picker's full-frame masters are session renders
+        // too (a whole RGB frame each): start every run with an empty folder.
+        autofit_pass::sweep_masters_dir();
         #[cfg(not(test))]
         rotate_app_log();
         #[cfg_attr(test, allow(unused_mut))]
@@ -732,6 +744,10 @@ impl EssenCoderApp {
                     self.handle_autofit_progress(done, total, label);
                 }
                 WorkerEvent::AutofitDone(result) => self.handle_autofit_done(result),
+                WorkerEvent::AutofitMasterOne { kind, path } => {
+                    self.handle_autofit_master_one(kind, path)
+                }
+                WorkerEvent::AutofitMastersDone(result) => self.handle_autofit_masters_done(result),
                 WorkerEvent::AudioProgress {
                     done,
                     total,
@@ -1559,6 +1575,33 @@ mod tests {
         ));
         // The picker opens on the remembered pick (sigma 3.0 = index 3).
         app.encode.autofit.sample_sel = 3;
+        // The full-frame pan: a finished master batch for the SAME report
+        // (the key matches the reference picture), kind 3 uploaded and
+        // pannable, kinds 2/3 unrendered -> they stay on their small
+        // picture (the fallback branch draws too).
+        app.encode.autofit.masters = Some(autofit_pass::MastersState {
+            key: std::path::PathBuf::from("data/autofitcache/fake.sample-off.ppm"),
+            paths: vec![
+                std::path::PathBuf::from("data/autofit-masters/af-master-off.ppm"),
+                std::path::PathBuf::new(),
+                std::path::PathBuf::new(),
+                std::path::PathBuf::from("data/autofit-masters/af-master-s4.ppm"),
+            ],
+            tex: vec![None, None, None, {
+                // Half the fixture's frame is plenty: the draw cuts its
+                // window from the TEXTURE's resolution (pan 0.5/0.25 on
+                // a 1024x576 master lands inside, like on real footage).
+                let mut big = vec![7u8; 1024 * 576 * 3];
+                big[0] = 200;
+                Some(ctx.load_texture(
+                    "test-master-s4",
+                    egui::ColorImage::from_rgb([1024, 576], &big),
+                    egui::TextureOptions::NEAREST,
+                ))
+            }],
+        });
+        app.encode.autofit.pan_x = 0.5;
+        app.encode.autofit.pan_y = 0.25;
         for section in Section::ALL {
             app.section = section;
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -1585,6 +1628,18 @@ mod tests {
         out.textures_delta.clear();
         app.encode.autofit.running = false;
         app.encode.autofit.error = Some("ffmpeg not installed - use the Tools page".to_string());
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let ctx = ui.ctx().clone();
+            egui::CentralPanel::default().show(ui, |ui| {
+                app.page(ui, &ctx, Section::Denoise);
+            });
+        });
+        out.textures_delta.clear();
+        // A master batch rendering: spinner + step label + Stop (the
+        // small pictures stay visible underneath, nothing else changes).
+        app.encode.autofit.error = None;
+        app.encode.autofit.masters_busy = true;
+        app.encode.autofit.label = "full-frame picture s2 (2 of 4)".to_string();
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let ctx = ui.ctx().clone();
             egui::CentralPanel::default().show(ui, |ui| {

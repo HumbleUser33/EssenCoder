@@ -564,6 +564,107 @@ fn render_samples_work(
     ))
 }
 
+/// The session folder of the strength picker's full-frame masters.
+/// Everything in it is disposable by design: the app sweeps it at
+/// startup, and a missing master simply leaves that strength on its
+/// small cached picture (the picker keeps working).
+pub(crate) fn masters_dir() -> PathBuf {
+    essencoder_tools::paths::data_dir().join("autofit-masters")
+}
+
+/// Delete the previous session's master pictures (renders of a frame
+/// the picker may not even show again; each is a whole RGB frame).
+pub(crate) fn sweep_masters_dir() {
+    if let Ok(entries) = std::fs::read_dir(masters_dir()) {
+        for entry in entries.flatten() {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Render the full-frame master of every picture kind: the SAME probe
+/// frame and filter call as the small cached pictures, only without
+/// ffmpeg's window cut - so one master costs the same GPU work as the
+/// window it replaces, and the picker pans a window over it instead of
+/// being stuck on the one auto-chosen cut. The selected kind goes
+/// first: it is the picture the view shows the moment its event lands.
+/// A kind that fails (the plugin's sporadic stall) simply stays on its
+/// small picture; only a batch with nothing rendered is an error.
+fn render_masters(
+    req: &AutofitReq,
+    frame: u64,
+    kinds: &[String],
+    selected: usize,
+    send: &(dyn Fn(WorkerEvent) + Send + Sync),
+) -> Result<(), String> {
+    let dir = masters_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+    sweep_masters_dir();
+    // vspipe resolves relative paths from its own working directory:
+    // pin the absolute source (the same rule as the probe run itself).
+    let source = std::path::absolute(&req.source).unwrap_or_else(|_| req.source.clone());
+    let slot = PidSlot {
+        pids: &req.pids,
+        cancel: &req.cancel,
+    };
+    let order: Vec<usize> = std::iter::once(selected)
+        .chain((0..kinds.len()).filter(|i| *i != selected))
+        .collect();
+    let mut ready = 0usize;
+    for &i in &order {
+        if req.cancel.is_cancelled() {
+            return Err("cancelled".to_string());
+        }
+        let kind = &kinds[i];
+        send(WorkerEvent::AutofitProgress {
+            done: ready,
+            total: kinds.len(),
+            label: format!(
+                "full-frame picture {kind} ({} of {})",
+                ready + 1,
+                kinds.len()
+            ),
+        });
+        let vpy = dir.join(format!("af-master-{kind}.vpy"));
+        let ppm = dir.join(format!("af-master-{kind}.ppm"));
+        let call = af::sample_filter_call(kind).unwrap_or_default();
+        // frame+5 keeps the denoiser's temporal context, exactly like
+        // the small pictures (their window was cut by ffmpeg instead).
+        if std::fs::write(
+            &vpy,
+            af::probe_sample_vpy(
+                &source,
+                req.index.as_deref(),
+                frame,
+                frame + 5,
+                req.crop,
+                &call,
+            ),
+        )
+        .is_err()
+        {
+            continue;
+        }
+        let args = af::probe_full_ppm_args(&ppm, req.hdr);
+        let mut got = run_frame_step(req, &slot, &vpy, &ppm, STEP_TIMEOUT, &args);
+        for _ in 1..=2 {
+            // The documented OpenCL stall policy of the probe (STEP_TIMEOUT).
+            if !matches!(&got, Err(why) if why.starts_with("timed out")) {
+                break;
+            }
+            got = run_frame_step(req, &slot, &vpy, &ppm, STEP_TIMEOUT, &args);
+        }
+        if got.is_ok() {
+            ready += 1;
+            send(WorkerEvent::AutofitMasterOne { kind: i, path: ppm });
+        }
+    }
+    if ready == 0 {
+        return Err("no full-frame picture could be rendered".to_string());
+    }
+    Ok(())
+}
+
 /// One PNG candidate measured over all probe frames (sizes in bytes, one
 /// per frame). The stall/retry policy is documented at STEP_TIMEOUT; the
 /// first round may also build the shared LSMAS index (minutes on a 4K
@@ -1052,6 +1153,49 @@ pub(crate) struct AutofitState {
     /// measured rung). The buttons on the page flip this so the SAME
     /// window can be compared in place.
     pub sample_sel: usize,
+    /// The full-frame masters (the picker's pan): one picture per kind
+    /// of the SAME frame, the whole user-cropped frame instead of the
+    /// one auto-chosen window. Rendered lazily on the first pan
+    /// interaction into `data/autofit-masters/` (a session folder,
+    /// wiped at startup).
+    pub masters: Option<MastersState>,
+    /// The pan of the picker window over the master (0..=1, the axis of
+    /// `crop::view_origin`). The master view opens on the grainy region
+    /// the probe picked; the reset button returns there.
+    pub pan_x: f32,
+    pub pan_y: f32,
+    /// A master render batch is running (its children sit in
+    /// `masters_pids`; the page's Cancel stops both passes).
+    pub masters_busy: bool,
+    pub masters_cancel: Arc<essencoder_runner::Cancel>,
+    pub masters_pids: Arc<Mutex<Vec<u32>>>,
+    /// Why the last master batch gave up (a muted line by the sliders -
+    /// the picker works without masters, so it never goes to `error`).
+    pub masters_note: Option<String>,
+}
+
+/// The full-frame masters of one report, kinds in the report's order.
+/// A kind whose render failed simply stays on its small picture - the
+/// master batch is decoration and never fails the picker.
+pub(crate) struct MastersState {
+    /// The reference sample path this batch belongs to (invalidates on a
+    /// new report, the same trick as `sample_key`).
+    pub key: PathBuf,
+    /// Per kind: the PPM on disk.
+    pub paths: Vec<PathBuf>,
+    /// Per kind: the texture once uploaded (lazy - only the kinds the
+    /// page actually shows get one).
+    pub tex: Vec<Option<egui::TextureHandle>>,
+}
+
+impl Default for MastersState {
+    fn default() -> Self {
+        Self {
+            key: PathBuf::new(),
+            paths: Vec::new(),
+            tex: Vec::new(),
+        }
+    }
 }
 
 /// The comparison textures, one per picture (same order as
@@ -1127,6 +1271,23 @@ impl EssenCoderApp {
                     .unwrap_or(0)
             });
         self.encode.autofit.sample_sel = sel;
+        // The pan sliders open ON the grain region the probe picked (the
+        // small pictures show exactly that window), so they start where
+        // the film says the grain lives - and the reset button returns
+        // there. Frame size = the user-cropped frame, like the masters.
+        if let Some(info) = &self.encode.info {
+            let c = self.encode.settings.filters.crop;
+            let r = &samples.info.region;
+            let (px, py) = af::pan_for_region(
+                (r[0], r[1], r[2], r[3]),
+                (
+                    info.width.saturating_sub(c.left + c.right),
+                    info.height.saturating_sub(c.top + c.bottom),
+                ),
+            );
+            self.encode.autofit.pan_x = px;
+            self.encode.autofit.pan_y = py;
+        }
     }
 
     /// Launch the auto FFT3D probe on a worker thread (Denoise page
@@ -1191,6 +1352,11 @@ impl EssenCoderApp {
         st.sample_tex = None;
         st.sample_key = None;
         st.sample_sel = 0;
+        st.masters = None;
+        st.masters_busy = false;
+        st.masters_note = None;
+        st.pan_x = 0.0;
+        st.pan_y = 0.0;
         st.cancel = Arc::new(essencoder_runner::Cancel::new());
         let req = AutofitReq {
             ffmpeg,
@@ -1229,17 +1395,25 @@ impl EssenCoderApp {
     }
 
     /// Cancel the running analysis: raise the flag (wakes the kernel
-    /// waits) and kill every registered child.
+    /// waits) and kill every registered child. A running master batch
+    /// (the picker's pan) is the same button's business too.
     pub(super) fn cancel_autofit(&mut self) {
         let st = &self.encode.autofit;
         st.cancel.signal();
+        st.masters_cancel.signal();
         let pids: Vec<u32> = {
             match st.pids.lock() {
                 Ok(mut v) => std::mem::take(&mut *v),
                 Err(_) => Vec::new(),
             }
         };
-        for pid in pids {
+        let mpids: Vec<u32> = {
+            match st.masters_pids.lock() {
+                Ok(mut v) => std::mem::take(&mut *v),
+                Err(_) => Vec::new(),
+            }
+        };
+        for pid in pids.into_iter().chain(mpids) {
             let _ = essencoder_runner::kill_pid(pid);
         }
     }
@@ -1265,6 +1439,165 @@ impl EssenCoderApp {
                 st.report = None;
                 st.error = Some(why);
             }
+        }
+    }
+
+    /// First pan interaction (slider or the reset button): render the
+    /// full-frame masters of the CURRENT report's pictures in the
+    /// background, selected strength first. The small cached pictures
+    /// keep drawing meanwhile; each strength becomes pannable as its
+    /// event lands. The batch belongs to one report - dragging again
+    /// after it finished never re-renders.
+    pub(super) fn start_autofit_masters(&mut self, ctx: &egui::Context) {
+        {
+            let st = &self.encode.autofit;
+            if st.masters_busy {
+                return;
+            }
+            // A batch already exists for the report whose textures are
+            // loaded: it either finished or is still running - leave it.
+            if let (Some(m), Some(key)) = (st.masters.as_ref(), st.sample_key.as_ref()) {
+                if m.key == *key {
+                    return;
+                }
+            }
+            if st.report.as_ref().and_then(|r| r.samples.clone()).is_none() {
+                return; // no cached pictures, nothing to pan over
+            }
+        }
+        let Some(rep) = self.encode.autofit.report.clone() else {
+            return;
+        };
+        let Some(samples) = rep.samples.clone() else {
+            return;
+        };
+        let Some(info) = self.encode.info.clone() else {
+            return;
+        };
+        let tools_dir = essencoder_tools::paths::tools_dir();
+        // Resolve every tool first, then complain once: a `let-else`
+        // scrutinee borrows self across its else block, and the note
+        // writes to self.
+        let mut missing = None;
+        let ffmpeg =
+            essencoder_tools::binary_path(&self.manifest, &tools_dir, "ffmpeg", "bin/ffmpeg.exe");
+        if ffmpeg.is_none() {
+            missing = Some("ffmpeg not installed");
+        }
+        let vs = vapoursynth_paths();
+        if vs.is_none() && missing.is_none() {
+            missing = Some("VapourSynth not found - run scripts\\install-vapoursynth.ps1 once");
+        }
+        let fft3d = essencoder_tools::binary_path(&self.manifest, &tools_dir, "fft3dneocl", "");
+        if fft3d.is_none() && missing.is_none() {
+            missing = Some("FFT3dNeoCL is not installed");
+        }
+        let (Some(ffmpeg), Some((vspipe, vs_root)), Some(fft3d_dll)) = (ffmpeg, vs, fft3d) else {
+            self.encode.autofit.masters_note = missing.map(str::to_string);
+            return;
+        };
+        let vszip_dll = vs_root
+            .join("lib")
+            .join("site-packages")
+            .join("vapoursynth")
+            .join("plugins")
+            .join("vszip")
+            .join("vszip.dll");
+        let crop = self.encode.settings.filters.crop;
+        let st = &mut self.encode.autofit;
+        let kinds = samples.info.kinds.clone();
+        let selected = st.sample_sel.min(kinds.len().saturating_sub(1));
+        st.masters = Some(MastersState {
+            key: samples.paths[0].clone(),
+            paths: vec![PathBuf::new(); kinds.len()],
+            tex: vec![None; kinds.len()],
+        });
+        st.masters_note = None;
+        st.masters_busy = true;
+        st.masters_cancel = Arc::new(essencoder_runner::Cancel::new());
+        let req = AutofitReq {
+            ffmpeg,
+            vspipe,
+            vs_root,
+            fft3d_dll,
+            vszip_dll,
+            index: lsmas_index_file(&rep.source),
+            crop: crop
+                .is_active()
+                .then_some((crop.left, crop.top, crop.right, crop.bottom)),
+            source: rep.source,
+            width: info.width,
+            height: info.height,
+            fps: info.fps,
+            duration_secs: info.duration_secs,
+            hdr: info.hdr.hdr10 || info.hdr.hlg,
+            cache_dir: rep.cache_dir,
+            cancel: st.masters_cancel.clone(),
+            pids: st.masters_pids.clone(),
+        };
+        let frame = samples.info.frame;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let send = |ev: WorkerEvent| {
+                tx.send(ev).ok();
+                ctx.request_repaint();
+            };
+            let result = render_masters(&req, frame, &kinds, selected, &send);
+            send(WorkerEvent::AutofitMastersDone(result));
+        });
+    }
+
+    /// Upload one master PPM as a texture (strength `sel` of the
+    /// current batch). A missing or half-written file simply leaves
+    /// that strength on its small cached picture.
+    pub(super) fn load_autofit_master_tex(&mut self, ctx: &egui::Context, sel: usize) {
+        let Some(m) = self.encode.autofit.masters.as_mut() else {
+            return;
+        };
+        let Some(path) = m.paths.get(sel).cloned() else {
+            return;
+        };
+        if path.as_os_str().is_empty() || m.tex.get(sel).is_some_and(|t| t.is_some()) {
+            return;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            return;
+        };
+        let Some(frame) = essencoder_core::crop::parse_ppm(&bytes) else {
+            return;
+        };
+        let image =
+            egui::ColorImage::from_rgb([frame.width as usize, frame.height as usize], &frame.rgb);
+        // NEAREST: the pan view is 1:1, pixels must stay crisp.
+        let tex = ctx.load_texture(
+            format!("essencoder-autofit-master-{sel}"),
+            image,
+            egui::TextureOptions::NEAREST,
+        );
+        if let Some(t) = m.tex.get_mut(sel) {
+            *t = Some(tex);
+        }
+    }
+
+    pub(super) fn handle_autofit_master_one(&mut self, kind: usize, path: std::path::PathBuf) {
+        if let Some(m) = self.encode.autofit.masters.as_mut() {
+            if m.paths.len() <= kind {
+                m.paths.resize(kind + 1, PathBuf::new());
+                m.tex.resize(kind + 1, None);
+            }
+            m.paths[kind] = path;
+        }
+    }
+
+    pub(super) fn handle_autofit_masters_done(&mut self, result: Result<(), String>) {
+        let st = &mut self.encode.autofit;
+        st.masters_busy = false;
+        if let Err(why) = result {
+            // Never fatal: the picker keeps its small pictures. Say why
+            // beside the sliders so they do not simply look dead.
+            st.masters = None;
+            st.masters_note = Some(why);
         }
     }
 }

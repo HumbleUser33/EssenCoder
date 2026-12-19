@@ -46,6 +46,9 @@ impl EssenCoderApp {
         let mut want_apply = false;
         let mut want_samples: Option<super::autofit_pass::AutofitSamples> = None;
         let mut want_sample_sel: Option<usize> = None;
+        let mut new_pan: Option<(f32, f32)> = None;
+        let mut want_master_tex: Option<usize> = None;
+        let mut want_masters = false;
 
         egui::ScrollArea::vertical()
             .id_salt("denoise_scroll")
@@ -205,7 +208,8 @@ impl EssenCoderApp {
                                 ui.weak(format!(
                                     "same {}x{} source pixels of frame {}, 1:1 (where the \
                                      grain and the detail are strongest) - click through the \
-                                     strengths to compare in place, then Use this strength:",
+                                     strengths to compare in place, use the pan sliders to \
+                                     inspect the whole frame, then Use this strength:",
                                     info.region[2], info.region[3], info.frame
                                 ));
                                 // 1:1 like the crop preview: real pixels
@@ -299,20 +303,145 @@ impl EssenCoderApp {
                                     }
                                 };
                                 ui.label(caption);
-                                let texture = tex.pics.get(sel).and_then(|t| t.as_ref());
+                                // ---- Panning the 1:1 window over the frame ----
+                                // The cached pictures show ONE auto-chosen
+                                // window; the pan sliders move that window
+                                // over the WHOLE frame. The full-frame
+                                // pictures of the same frame render in the
+                                // background on the first move (seconds per
+                                // strength); meanwhile the small picture
+                                // keeps drawing, and strengths without a
+                                // master yet simply stay on it.
+                                let (mw, mh) = self
+                                    .encode
+                                    .info
+                                    .as_ref()
+                                    .map_or((0, 0), |i| {
+                                        let c = self.encode.settings.filters.crop;
+                                        (
+                                            i.width.saturating_sub(c.left + c.right),
+                                            i.height.saturating_sub(c.top + c.bottom),
+                                        )
+                                    });
+                                let (iw, ih) = (info.region[2], info.region[3]);
+                                let mut pan_x = st.pan_x;
+                                let mut pan_y = st.pan_y;
+                                let masters = st
+                                    .masters
+                                    .as_ref()
+                                    .filter(|m| m.key == samples.paths[0]);
+                                let masters_running = st.masters_busy;
+                                ui.add_enabled_ui(mw > iw, |ui| {
+                                    if ui
+                                        .add(
+                                            egui::Slider::new(&mut pan_x, 0.0..=1.0)
+                                                .text("Pan left/right")
+                                                .show_value(false),
+                                        )
+                                        .changed()
+                                    {
+                                        new_pan = Some((pan_x, pan_y));
+                                        want_masters = true;
+                                    }
+                                });
+                                ui.add_enabled_ui(mh > ih, |ui| {
+                                    if ui
+                                        .add(
+                                            egui::Slider::new(&mut pan_y, 0.0..=1.0)
+                                                .text("Pan up/down")
+                                                .show_value(false),
+                                        )
+                                        .changed()
+                                    {
+                                        new_pan = Some((pan_x, pan_y));
+                                        want_masters = true;
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .button("Back to the grain region")
+                                        .on_hover_text(
+                                            "the spot where the analysis measured the grain\n\
+                                             (every small picture shows exactly this window)",
+                                        )
+                                        .clicked()
+                                    {
+                                        let (px, py) = af::pan_for_region(
+                                            (info.region[0], info.region[1], iw, ih),
+                                            (mw, mh),
+                                        );
+                                        pan_x = px;
+                                        pan_y = py;
+                                        new_pan = Some((px, py));
+                                        want_masters = true;
+                                    }
+                                    if masters_running {
+                                        ui.spinner();
+                                        ui.weak(format!(
+                                            "{} - the small pictures show meanwhile",
+                                            st.label
+                                        ));
+                                        if ui.button("Stop").clicked() {
+                                            want_cancel = true;
+                                        }
+                                    } else if let Some(note) = &st.masters_note {
+                                        ui.weak(format!("full-frame pictures: {note}"));
+                                    } else if masters.is_none() && mw > iw {
+                                        ui.weak(
+                                            "(drag a pan slider: the full-frame pictures \
+                                             render on the first move)",
+                                        );
+                                    }
+                                });
+                                let master_tex = masters
+                                    .and_then(|m| m.tex.get(sel))
+                                    .and_then(|t| t.as_ref());
+                                if masters.is_some()
+                                    && master_tex.is_none()
+                                    && masters
+                                        .and_then(|m| m.paths.get(sel))
+                                        .is_some_and(|p| !p.as_os_str().is_empty())
+                                {
+                                    // Rendered on disk, not uploaded yet:
+                                    // the read must sit outside this closure.
+                                    want_master_tex = Some(sel);
+                                }
+                                let texture =
+                                    master_tex.or_else(|| tex.pics.get(sel).and_then(|t| t.as_ref()));
                                 match texture {
                                     Some(t) => {
                                         let (rect, _) =
                                             ui.allocate_exact_size(size, egui::Sense::hover());
-                                        ui.painter().image(
-                                            t.id(),
-                                            rect,
-                                            egui::Rect::from_min_max(
+                                        // A master draws its pan window out of
+                                        // the full frame; the small cached
+                                        // picture fills the frame as before.
+                                        let uv = match master_tex {
+                                            Some(_) => {
+                                                let res = t.resolution();
+                                                let (tw, th) = (res[0] as u32, res[1] as u32);
+                                                let ox = essencoder_core::crop::view_origin(
+                                                    tw, iw, pan_x,
+                                                );
+                                                let oy = essencoder_core::crop::view_origin(
+                                                    th, ih, pan_y,
+                                                );
+                                                egui::Rect::from_min_max(
+                                                    egui::pos2(
+                                                        ox as f32 / tw as f32,
+                                                        oy as f32 / th as f32,
+                                                    ),
+                                                    egui::pos2(
+                                                        (ox + iw) as f32 / tw as f32,
+                                                        (oy + ih) as f32 / th as f32,
+                                                    ),
+                                                )
+                                            }
+                                            None => egui::Rect::from_min_max(
                                                 egui::pos2(0.0, 0.0),
                                                 egui::pos2(1.0, 1.0),
                                             ),
-                                            egui::Color32::WHITE,
-                                        );
+                                        };
+                                        ui.painter().image(t.id(), rect, uv, egui::Color32::WHITE);
                                         // Border so the fixed frame reads as
                                         // one slot even while the image swaps.
                                         ui.painter().rect_stroke(
@@ -615,6 +744,16 @@ impl EssenCoderApp {
             // The swap buttons: keep the choice across page changes and
             // repaints (the frame closures could not write it directly).
             self.encode.autofit.sample_sel = i;
+        }
+        if let Some((x, y)) = new_pan {
+            self.encode.autofit.pan_x = x;
+            self.encode.autofit.pan_y = y;
+        }
+        if let Some(sel) = want_master_tex {
+            self.load_autofit_master_tex(&ctx, sel);
+        }
+        if want_masters {
+            self.start_autofit_masters(&ctx);
         }
         if want_analyze {
             self.start_autofit(&ctx);
