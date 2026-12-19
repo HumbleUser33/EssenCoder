@@ -1,20 +1,25 @@
-# EssenCoder - auto FFT3D fitting end-to-end (AGENTS.md item 35).
+# EssenCoder - auto FFT3D fitting end-to-end (AGENTS.md items 35/40/41, and
+# the 2026-12-19 picker redesign, docs/autofit-verdicts.md).
 #
 # Drives the `--autofit` headless mode over real sources and checks:
-#   1) cold run on a grainy film: probe steps logged, "denoise" verdict with
-#      the bench-calibrated luma-only settings, the size ladder line, the
-#      sigma 4..6 skip under the very-noisy limit, cache entry written;
+#   1) cold run on a grainy film: probe steps logged, the SUGGESTION verdict
+#      (denoise, the SOFTEST rung sigma 2 - the user picks for real on the
+#      Denoise page pictures), the size+XPSNR ladder line, the sigma 6 skip
+#      under the very-noisy limit, cache entry written;
 #   2) warm run: served from the cache instantly, no probe steps at all;
 #   3) a different crop signature re-analyses (and then caches that too);
 #   4) an HDR film (Riddick) goes through the tonemap probe path fine;
-#   5) a grain-free synthetic clip gets the clean-skip verdict;
+#   5) a grain-free synthetic clip gets the clean-skip verdict (the pictures
+#      still render - the clean call is a default, not a locked door);
 #   6) killing the probe mid-run leaves no orphan vspipe/ffmpeg;
 #   7) temp hygiene: every autofit-tmp-<pid> folder is gone afterwards;
-#   8) the 1:1 comparison samples land next to the cache entry (three P6
-#      PPMs of 480x270, all different) and a warm run serves them;
+#   8) the 1:1 comparison samples land next to the cache entry: the
+#      reference + ONE PPM per measured rung (480x270, all different),
+#      and a warm run serves them;
 #   9) a synthetic VERY noisy clip (static noise): the grain meter is over
-#      the 18% limit, sigma 4..6 are probed, and the size trade-off lifts
-#      the verdict above sigma 2 (measured: sigma 4, -29% vs -19%).
+#      the 30% limit, the top rung (sigma 6) is probed and its picture
+#      rendered, the ladder shows all six rungs - and the suggestion stays
+#      the softest (no automatic climb since the verdict bench).
 #
 # Expected verdicts are measurements, not guesses: Sample-ORIG (grainy)
 # denoise=1 sigma=2 (shrink 12.8%); Riddick-ORIG is grainy too (15.1%) -
@@ -67,23 +72,42 @@ function Run-Autofit([string[]]$probeArgs) {
     }
 }
 
-# The machine line: AUTOFIT denoise=N sigma=N shrink=N qual_y2=... ...
-# (shrink can be negative: the filter made the frames bigger = clean film.)
+# The machine line: AUTOFIT denoise=N sigma=N shrink=N xpsnr_y2=... chosen=... ...
+# (shrink can be negative: the filter made the frames bigger = clean film.
+# chosen is n/a unless the GUI recorded a pick for this film.)
 function Get-Verdict([string]$text) {
-    if ($text -match 'AUTOFIT denoise=(\d+) sigma=(-?[\d.]+) shrink=(-?[\d.]+) qual_y2=(\S+) qual_y3=(\S+) cached=(\d+) frames=(\S+)') {
+    if ($text -match 'AUTOFIT denoise=(\d+) sigma=(-?[\d.]+) shrink=(-?[\d.]+) xpsnr_y2=(\S+) xpsnr_y3=(\S+) chosen=(\S+) cached=(\d+) frames=(\S+)') {
         [pscustomobject]@{
             denoise = [int]$Matches[1]; sigma = [double]$Matches[2]
-            shrink = [double]$Matches[3]; qual2 = $Matches[4]; qual3 = $Matches[5]
-            cached = [int]$Matches[6]; frames = $Matches[7]
+            shrink = [double]$Matches[3]; xpsnr2 = $Matches[4]; xpsnr3 = $Matches[5]
+            chosen = $Matches[6]
+            cached = [int]$Matches[7]; frames = $Matches[8]
+        }
+    }
+}
+
+# The samples machine line: kinds=off,s2,... + the file list.
+function Get-Samples([string]$text) {
+    if ($text -match 'AUTOFIT samples frame=(\d+) region=(\d+),(\d+),(\d+)x(\d+) kinds=(\S+) files=(.+)') {
+        [pscustomobject]@{
+            frame = [int]$Matches[1]; x = [int]$Matches[2]; y = [int]$Matches[3]
+            w = [int]$Matches[4]; h = [int]$Matches[5]
+            kinds = $Matches[6].Split(',')
         }
     }
 }
 
 Write-Host "== EssenCoder auto-FFT3D fitting test =="
+
+# --- 0) the gate: build first (a stale exe tests stale code) ---------------
+Write-Host "`n[0] cargo build"
+cmd /c "cargo build --manifest-path `"$(Join-Path $root 'Cargo.toml')`" 2>&1" |
+    ForEach-Object { if ($_ -match '^(error|warning: unused)') { Write-Host $_ } }
+if ($LASTEXITCODE -ne 0) { throw "cargo build failed (exit $LASTEXITCODE)" }
 foreach ($f in @($exe, $ffmpeg,
         'target\debug\tools\vapoursynth\lib\site-packages\vapoursynth\vspipe.exe',
         'target\debug\tools\vapoursynth\plugins\fft3dneocl.dll',
-        'target\debug\tools\vship\libvship.dll')) {
+        'target\debug\tools\vapoursynth\lib\site-packages\vapoursynth\plugins\vszip\vszip.dll')) {
     $p = if ([IO.Path]::IsPathRooted($f)) { $f } else { Join-Path $root $f }
     if (-not (Test-Path $p)) { throw "missing: $p (cargo build + the Tools page first)" }
 }
@@ -103,19 +127,21 @@ Check ($r1.exit -eq 0) 'cold run exits 0' "exit=$($r1.exit)"
 Check ($null -ne $v1) 'machine line printed' $r1.text.Substring([Math]::Max(0, $r1.text.Length - 300))
 Check ($v1.cached -eq 0) 'cold run is not a cache hit'
 Check ($null -ne $v1 -and $v1.denoise -eq 1) 'grainy film gets a denoise verdict' "denoise=$($v1.denoise)"
-Check ($null -ne $v1 -and $v1.shrink -ge 8.0) 'measured complexity drop over the 8% grain bar' "shrink=$($v1.shrink)"
-Check ($null -ne $v1 -and @(2.0, 3.0, 4.0, 5.0, 6.0) -contains $v1.sigma) 'sigma is a measured ladder value' "sigma=$($v1.sigma)"
+Check ($null -ne $v1 -and $v1.shrink -ge 8.5) 'measured complexity drop over the clean bar' "shrink=$($v1.shrink)"
+Check ($null -ne $v1 -and $v1.sigma -eq 2.0) 'the suggestion is the softest rung' "sigma=$($v1.sigma)"
+Check ($null -ne $v1 -and $v1.chosen -eq 'n/a') 'nobody picked yet' "chosen=$($v1.chosen)"
 $reason = if ($r1.text -match 'AUTOFIT reason: (.+)') { $Matches[1] } else { '' }
-Check ($reason -match 'luma') 'reason says luma-only' $reason
-# The size ladder line (chosen sigma starred): every measured rung prints
-# its PNG-byte saving and detail score.
-Check ($r1.text -match 'AUTOFIT ladder s2[^|]+\|\s+s3\*?\s') 'ladder line printed with the 2/3 rungs'
-# This source measures ~13% of grain, below the 18% very-noisy limit: the
-# strong rungs must NOT be probed (their rounds still advance the bar).
-Check ($r1.text -match 'sigma 4\.\.6 not measured') 'below the very-noisy limit the strong rungs are skipped'
+Check ($reason -match 'luma' -and $reason -match 'softest') 'reason says softest luma-only rung' $reason
+# The size+XPSNR ladder line (suggested rung starred): every measured rung
+# prints its PNG-byte saving and its XPSNR dB (descriptive column).
+Check ($r1.text -match 'AUTOFIT ladder s2\* -[\d.]+% [\d.]+dB') 'ladder line printed with dB column'
+Check ($r1.text -match 'AUTOFIT ladder s2[^|]+\|\s+s3\s') 'ladder line has the 3 rung too'
+# This source measures ~13% of grain, below the 30% very-noisy limit: the
+# top rung must NOT be probed (its rounds still advance the bar honestly).
+Check ($r1.text -match 'sigma 6 not measured') 'below the very-noisy limit the top rung is skipped'
 Check ($r1.text -match '\[autofit \d+/\d+\] sampling brightness') 'brightness sampling steps logged'
 Check ($r1.text -match '\[autofit \d+/\d+\] test frame') 'PNG candidate steps logged'
-Check ($r1.text -match '\[autofit \d+/\d+\] detail check') 'detail (SSIMULACRA2) steps logged'
+Check ($r1.text -match '\[autofit \d+/\d+\] XPSNR check') 'XPSNR (vs-zip) steps logged'
 $cacheFiles = @(Get-ChildItem $cache -Filter 'autofit-*.json' -ErrorAction SilentlyContinue)
 Check ($cacheFiles.Count -ge 1) 'cache entry written' "count=$($cacheFiles.Count)"
 
@@ -150,7 +176,7 @@ $r4 = Run-Autofit @("--autofit", "`"$cq`"")
 $v4 = Get-Verdict $r4.text
 Check ($r4.exit -eq 0 -and $null -ne $v4) 'HDR run exits 0 with a line' "exit=$($r4.exit)"
 Check ($v4.cached -eq 0) 'HDR run is a cold probe' "cached=$($v4.cached)"
-Check ($r4.text -match '\[autofit \d+/\d+\] detail check') 'HDR detail (SSIMULACRA2) steps ran'
+Check ($r4.text -match '\[autofit \d+/\d+\] XPSNR check') 'HDR XPSNR steps ran'
 $cacheFiles = @(Get-ChildItem $cache -Filter 'autofit-*.json' -ErrorAction SilentlyContinue)
 Check ($cacheFiles.Count -ge 3) 'HDR fit cached too' "count=$($cacheFiles.Count)"
 $r4b = Run-Autofit @("--autofit", "`"$cq`"")
@@ -160,7 +186,7 @@ Check ($v4b.cached -eq 1 -and $v4b.sigma -eq $v4.sigma) 'HDR fit served from cac
 # --- 5) a grain-free synthetic clip gets the skip verdict --------------------
 # Flat gray + a black box encoded lossless (FFV1): zero film grain, zero
 # compression noise. The test filter removes nothing there - measured
-# shrink -19% (it makes the PNG bigger) - so the probe must skip.
+# shrink -19% (it makes the PNG bigger) - so the probe suggests off.
 # (Smooth-but-detailed lavfi sources like gradients/mandelbrot measure
 # ~10%: their edge dither reads as grain. Flat content is the true zero.)
 Write-Host "`n[5] synthetic clean clip (the skip branch)"
@@ -174,7 +200,7 @@ $r5 = Run-Autofit @("--autofit", "`"$cleanSynth`"")
 $v5 = Get-Verdict $r5.text
 Check ($r5.exit -eq 0 -and $null -ne $v5) 'synthetic run exits 0 with a line' "exit=$($r5.exit)"
 Check ($null -ne $v5 -and $v5.denoise -eq 0) 'clean clip skips the denoiser' "denoise=$($v5.denoise) shrink=$($v5.shrink)"
-Check ($null -ne $v5 -and $v5.shrink -lt 8.0) 'measured shrink stays under the 8% bar' "shrink=$($v5.shrink)"
+Check ($null -ne $v5 -and $v5.shrink -lt 8.5) 'measured shrink stays under the clean bar' "shrink=$($v5.shrink)"
 $reason5 = if ($r5.text -match 'AUTOFIT reason: (.+)') { $Matches[1] } else { '' }
 Check ($reason5 -match 'clean film') 'reason says the film is clean' $reason5
 $r5b = Run-Autofit @("--autofit", "`"$cleanSynth`"")
@@ -226,11 +252,11 @@ $dead2 = @(Get-ChildItem $data -Directory -Filter 'autofit-tmp-*' -ErrorAction S
     Where-Object { $_.Name -match '^autofit-tmp-(\d+)$' -and -not (Get-Process -Id ([int]$Matches[1]) -ErrorAction SilentlyContinue) })
 Check ($dead2.Count -eq 0) 'the next run swept the dead leftover folder' ($dead2.Name -join ',')
 
-# --- 8) the 1:1 comparison samples (Denoise page pictures) -------------------
-# A fresh analysis renders three 480x270 PPMs beside its cache entry (the
-# reference, the recommended strength, one sigma too strong). They are
-# cached with the fit and removed with it. A cold run pays ~1-2 s for
-# them; a warm run just serves the files.
+# --- 8) the 1:1 comparison samples (the strength picker's pictures) ---------
+# A fresh analysis renders a PPM per picture kind beside its cache entry:
+# the unfiltered reference + one per measured rung (sigma 2..5 here, the
+# film is under the very-noisy limit). They are cached with the fit and
+# removed with it. A cold run pays ~1-2 s for them; a warm run serves them.
 Write-Host "`n[8] comparison samples on disk"
 Remove-Item (Join-Path $cache 'autofit-*.json') -Force -ErrorAction SilentlyContinue
 Remove-Item (Join-Path $cache 'autofit-*.meta') -Force -ErrorAction SilentlyContinue
@@ -238,23 +264,17 @@ Remove-Item (Join-Path $cache 'autofit-*.ppm') -Force -ErrorAction SilentlyConti
 $r7 = Run-Autofit @("--autofit", "`"$gq`"")
 $v7 = Get-Verdict $r7.text
 Check ($r7.exit -eq 0 -and $null -ne $v7 -and $v7.cached -eq 0) 'fresh run for the samples' "exit=$($r7.exit)"
-$sl = $null
-if ($r7.text -match 'AUTOFIT samples frame=(\d+) region=(\d+),(\d+),(\d+)x(\d+) over_sigma=([\d.]+) over_qual=(\S+) files=(.+)') {
-    $sl = [pscustomobject]@{
-        frame = [int]$Matches[1]; x = [int]$Matches[2]; y = [int]$Matches[3]
-        w = [int]$Matches[4]; h = [int]$Matches[5]; over = [double]$Matches[6]
-    }
-}
+$sl = Get-Samples $r7.text
 Check ($null -ne $sl) 'the samples machine line printed' $r7.text.Substring([Math]::Max(0, $r7.text.Length - 200))
-Check ($r7.text -match '\[autofit \d+/\d+\] comparison picture off') 'the three picture steps logged'
+Check ($r7.text -match '\[autofit \d+/\d+\] comparison picture off') 'the picture steps logged'
 if ($null -ne $sl) {
     Check ($sl.frame -gt 0) 'the sample frame number is real' ($sl.frame)
     Check (($sl.x % 2) -eq 0 -and ($sl.y % 2) -eq 0) 'the region origin is even-aligned' "$($sl.x),$($sl.y)"
     Check ($sl.w -eq 480 -and $sl.h -eq 270) 'the region is the 480x270 window' "$($sl.w)x$($sl.h)"
-    Check ($sl.over -gt $v7.sigma) 'the too-strong sigma is above the chosen one' "over=$($sl.over) sigma=$($v7.sigma)"
+    Check ($sl.kinds -join ',' -eq 'off,s2,s3,s4,s5') 'kinds = reference + every measured rung' ($sl.kinds -join ',')
 }
 $ppms = @{}
-foreach ($k in @('off', 'best', 'over')) {
+foreach ($k in @('off', 's2', 's3', 's4', 's5')) {
     $f = @(Get-ChildItem $cache -Filter "autofit-*.sample-$k.ppm" -ErrorAction SilentlyContinue)
     Check ($f.Count -eq 1) "sample $k written" "count=$($f.Count)"
     if ($f.Count -eq 1) {
@@ -265,23 +285,21 @@ foreach ($k in @('off', 'best', 'over')) {
         $ppms[$k] = $hash
     }
 }
-Check ($ppms.ContainsKey('off') -and $ppms['off'] -ne $ppms['best']) 'the reference differs from the recommended'
-Check ($ppms.ContainsKey('over') -and $ppms['off'] -ne $ppms['over'] -and $ppms['best'] -ne $ppms['over']) 'the too-strong picture differs from both'
+Check ($ppms.ContainsKey('off') -and $ppms['off'] -ne $ppms['s2']) 'the reference differs from sigma 2'
+Check ($ppms.ContainsKey('s5') -and $ppms['s2'] -ne $ppms['s5']) 'the strongest picture differs from the softest'
 $r7b = Run-Autofit @("--autofit", "`"$gq`"")
 Check ($r7b.text -match 'AUTOFIT samples ') 'a warm run serves the pictures from the cache'
 $ppms2 = @(Get-ChildItem $cache -Filter 'autofit-*.sample-*.ppm' -ErrorAction SilentlyContinue)
-Check ($ppms2.Count -eq 3) 'the warm run did not rewrite or orphan files' "count=$($ppms2.Count)"
+Check ($ppms2.Count -eq 5) 'the warm run did not rewrite or orphan files' "count=$($ppms2.Count)"
 
-# --- 9) very noisy synthetic: the extended ladder + the size climb -----------
+# --- 9) very noisy synthetic: the top rung + the pictures cover it ----------
 # Static (spatial) uniform noise, strength 8: temporal fusion cannot remove
 # it, so every sigma has to work spatially and the ladder shows a real SIZE
-# gradient. Measured 2026-12-13 (calibration run): grain meter ~40%,
-#   s2 -19.3% 78/100 | s3 -22.5% 74/100 | s4* -29.3% 69/100 | s5 -32.8% 67 | s6 -33.0% 67
-# -> sigma 4 accepted: +4 points of saved complexity per step, above the
-# 55/100 floor. (sigma 3's own score sits near the 75 bar, so the accepted
-# sigma is 3 or 4 depending on small byte jitter - 2 is impossible: the
-# climb over the bar always pays here.)
-Write-Host "`n[9] very noisy synthetic (extended ladder + size trade-off)"
+# gradient. Measured 2026-12-13 (calibration run): grain meter ~40%, above
+# the 30% very-noisy limit -> sigma 6 joins the ladder and the picker. The
+# SUGGESTION is still sigma 2 (the verdict bench retired the automatic
+# climb: docs/autofit-verdicts.md), the user picks the real strength.
+Write-Host "`n[9] very noisy synthetic (top rung measured, suggestion stays soft)"
 $work9 = Join-Path $root 'Test-samples\bench\autofit-noisy'
 New-Item -ItemType Directory -Path $work9 -Force | Out-Null
 $noisySynth = Join-Path $work9 "noisy-synthetic-8-$stamp.mkv"
@@ -292,20 +310,18 @@ $r9 = Run-Autofit @("--autofit", "`"$noisySynth`"")
 $v9 = Get-Verdict $r9.text
 Check ($r9.exit -eq 0 -and $null -ne $v9) 'noisy run exits 0 with a line' "exit=$($r9.exit)"
 Check ($null -ne $v9 -and $v9.denoise -eq 1) 'noisy clip gets a denoise verdict'
-Check ($null -ne $v9 -and $v9.shrink -ge 18.0) 'grain meter over the 18% very-noisy limit' "shrink=$($v9.shrink)"
-Check ($r9.text -notmatch 'sigma 4\.\.6 not measured') 'the strong rungs were probed'
+Check ($null -ne $v9 -and $v9.shrink -ge 30.0) 'grain meter over the 30% very-noisy limit' "shrink=$($v9.shrink)"
+Check ($r9.text -notmatch 'sigma 6 not measured') 'the top rung was probed'
+Check ($v9.sigma -eq 2.0) 'the suggestion stays the softest rung' "sigma=$($v9.sigma)"
 Check ($r9.text -match 'candidate y4') 'sigma 4 PNG round logged'
 Check ($r9.text -match 'candidate y6') 'sigma 6 PNG round logged'
-Check ($r9.text -match 'detail check on frame \d+ \(sigma 5\)') 'sigma 5 detail round logged'
-Check ($r9.text -match 'AUTOFIT ladder s2 .* s3 .* s4\*? .* s5 .* s6 ') 'ladder shows all five rungs'
-Check ($null -ne $v9 -and @(3.0, 4.0) -contains $v9.sigma) 'the size climb beats sigma 2' "sigma=$($v9.sigma)"
-$reason9 = if ($r9.text -match 'AUTOFIT reason: (.+)') { $Matches[1] } else { '' }
-if ($v9.sigma -gt 3.0) {
-    Check ($reason9 -match 'wins on size') 'reason names the size trade-off' $reason9
-}
+Check ($r9.text -match 'XPSNR check on frame \d+ \(sigma 5\)') 'sigma 5 XPSNR round logged'
+Check ($r9.text -match 'AUTOFIT ladder s2\* .*\|\s+s3 .*\|\s+s4 .*\|\s+s5 .*\|\s+s6 ') 'ladder shows all six rungs'
+$sl9 = Get-Samples $r9.text
+Check ($null -ne $sl9 -and ($sl9.kinds -join ',') -eq 'off,s2,s3,s4,s5,s6') 'the picker covers every rung incl. sigma 6' ($sl9.kinds -join ',')
 $r9b = Run-Autofit @("--autofit", "`"$noisySynth`"")
 $v9b = Get-Verdict $r9b.text
-Check ($v9b.cached -eq 1 -and $v9b.sigma -eq $v9.sigma) 'the traded verdict is cached'
+Check ($v9b.cached -eq 1 -and $v9b.sigma -eq $v9.sigma) 'the suggestion is cached'
 if (-not $Keep) { Remove-Item $work9 -Recurse -Force -ErrorAction SilentlyContinue }
 
 if (-not $Keep) {

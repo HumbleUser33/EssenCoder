@@ -78,16 +78,6 @@ pub const DEFAULT_MANIFEST_JSON: &str = r#"{
       "variant_hints": [],
       "install_dir": "vapoursynth/plugins",
       "version_args": []
-    },
-    "vship": {
-      "display_name": "VShip (GPU SSIMULACRA2, Denoise film analysis)",
-      "repo": "codeberg:Line-fr/Vship",
-      "binaries": ["libvship.dll"],
-      "optional": true,
-      "asset_glob": "FFVship_Vulkan.zip",
-      "variant_hints": [],
-      "install_dir": "vship",
-      "version_args": []
     }
   }
 }
@@ -135,12 +125,6 @@ mod tests {
         assert_eq!(fg.repo, "nekotrix/SVT-AV1-Essential");
         assert_eq!(fg.binaries, ["SvtFgEssential.exe", "SvtScdEssential.exe"]);
         assert!(fg.optional);
-        // VShip ships from Codeberg (Gitea API via the "codeberg:" prefix).
-        let vship = m.tools.get("vship").expect("vship entry");
-        assert_eq!(vship.repo, "codeberg:Line-fr/Vship");
-        assert_eq!(vship.binaries, ["libvship.dll"]);
-        assert_eq!(vship.asset_glob, "FFVship_Vulkan.zip");
-        assert!(vship.optional);
         // mkvmerge: no release API anywhere (measured 2026-12-12), the
         // download page itself is the feed ("web:" prefix).
         let mkvmerge = m.tools.get("mkvmerge").expect("mkvmerge entry");

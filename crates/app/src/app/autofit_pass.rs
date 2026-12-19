@@ -41,9 +41,10 @@ pub(crate) struct AutofitReq {
     pub vs_root: PathBuf,
     /// `tools/vapoursynth/plugins/fft3dneocl.dll` (the updater's copy).
     pub fft3d_dll: PathBuf,
-    /// `tools/vship/libvship.dll` (optional: without it the detail probe
-    /// is skipped and the decision falls back to the safe sigma).
-    pub vship_dll: PathBuf,
+    /// `tools/vapoursynth/lib/site-packages/vapoursynth/plugins/vszip/`
+    /// (the base `vszip.dll`): optional - without it the XPSNR ladder
+    /// column is skipped and the pictures carry no dB numbers.
+    pub vszip_dll: PathBuf,
     pub source: PathBuf,
     /// The app-managed LSMAS `.lwi` for this source (if stat-able).
     pub index: Option<PathBuf>,
@@ -67,7 +68,7 @@ fn fit_signature(crop: Option<(u32, u32, u32, u32)>, hdr: bool) -> String {
         Some((l, t, r, b)) => format!("{l}-{t}-{r}-{b}"),
         None => "none".to_string(),
     };
-    format!("autofit-v2;crop={crop};hdr={}", hdr as u8)
+    format!("autofit-v3;crop={crop};hdr={}", hdr as u8)
 }
 
 fn vspipe_command(exe: &Path, vs_root: &Path) -> Command {
@@ -345,9 +346,9 @@ fn run_gray_step(
     Ok(bytes)
 }
 
-/// One detail step: `vspipe -j <json> <vpy>` (SSIMULACRA2 props). `None`
-/// (not an error) when vspipe ran but the property never appeared - the
-/// decision falls back to the safe strength then. Errors starting with
+/// One XPSNR step: `vspipe -j <json> <vpy>` (vs-zip frame props). `None`
+/// (not an error) when vspipe ran but the property never appeared - that
+/// rung's ladder column simply stays empty. Errors starting with
 /// "timed out" are worth a retry.
 fn run_qual_step(
     req: &AutofitReq,
@@ -387,11 +388,13 @@ fn run_qual_step(
         return Err(format!("vspipe failed ({})", stderr_tail(&err)));
     }
     let text = std::fs::read_to_string(json).unwrap_or_default();
-    Ok(af::parse_props_mean(&text, "_SSIMULACRA2"))
+    Ok(af::parse_props_db_mean(&text, "XPSNR_Y"))
 }
 
-/// The finished probe: what was decided, from where, on which frames,
-/// and (when rendered) the 1:1 comparison pictures.
+/// The finished probe: what was suggested, from where, on which frames,
+/// and (when rendered) the 1:1 comparison pictures. The cache trio
+/// (source / signature / cache_dir) travels along so the Denoise page
+/// can store the user's strength pick on the cached fit.
 #[derive(Debug, Clone)]
 pub(crate) struct AutofitReport {
     pub decision: af::AutoFitDecision,
@@ -399,24 +402,27 @@ pub(crate) struct AutofitReport {
     pub cached: bool,
     pub frames: Vec<u64>,
     pub samples: Option<AutofitSamples>,
+    pub source: PathBuf,
+    pub signature: String,
+    pub cache_dir: PathBuf,
 }
 
-/// The three 1:1 comparison pictures (order: reference, recommended,
-/// too strong) as PPM files in the cache folder, present on disk.
+/// The 1:1 comparison pictures (the reference plus one per measured
+/// ladder rung, in `info.kinds` order) as PPM files in the cache
+/// folder, all present on disk.
 #[derive(Debug, Clone)]
 pub(crate) struct AutofitSamples {
     pub info: af::SampleInfo,
-    pub paths: [PathBuf; 3],
+    pub paths: Vec<PathBuf>,
 }
 
-/// The 1:1 comparison pictures for the Denoise page (the user asked to
-/// SEE what the strengths do): one 480x270 window of one representative
-/// frame, three times - unfiltered reference, the recommended settings,
-/// and one sigma too strong (the below-bar case the verdict mentions).
-/// Everything renders into the temp folder first and lands in the cache
-/// dir only as a complete set (a fit's pictures never half-exist). Any
-/// oddity ends without pictures: decoration must never fail or poison a
-/// finished analysis.
+/// The 1:1 comparison pictures for the Denoise page (the user picks the
+/// strength on SEEING it): one 480x270 window of one representative
+/// frame, once per measured strength - the unfiltered reference plus
+/// every ladder rung. Everything renders into the temp folder first and
+/// lands in the cache dir only as a complete set (a fit's pictures never
+/// half-exist). Any oddity ends without pictures: decoration must never
+/// fail or poison a finished analysis.
 #[allow(clippy::too_many_arguments)]
 fn render_samples(
     req: &AutofitReq,
@@ -429,7 +435,7 @@ fn render_samples(
     frames_cap: u64,
     total: usize,
     decision: &af::AutoFitDecision,
-) -> Option<(af::SampleInfo, [PathBuf; 3])> {
+) -> Option<(af::SampleInfo, Vec<PathBuf>)> {
     // The bar is at 100 % by now: the label keeps moving, the fraction
     // stays pinned (done == total clamps).
     let step = |label: String| {
@@ -463,8 +469,8 @@ fn render_samples_work(
     frames_cap: u64,
     total: usize,
     decision: &af::AutoFitDecision,
-) -> Option<(af::SampleInfo, [PathBuf; 3])> {
-    let (best_call, over_call, over_sigma) = af::sample_calls(decision)?;
+) -> Option<(af::SampleInfo, Vec<PathBuf>)> {
+    let kinds = af::sample_kinds(decision)?;
     let frame = af::representative_frame(picks)?;
     let step = |label: String| {
         send(WorkerEvent::AutofitProgress {
@@ -486,7 +492,7 @@ fn render_samples_work(
         ));
         return None;
     }
-    // a) Where to cut: one gray frame, the energy-maximising window.
+    // Where to cut: one gray frame, the energy-maximising window.
     let vpy = tmp.join("af-samples-gray.vpy");
     std::fs::write(
         &vpy,
@@ -507,72 +513,24 @@ fn render_samples_work(
     }
     let (x, y) = af::pick_grain_region(&gray, cw, ch, (af::SAMPLE_W, af::SAMPLE_H))?;
     let region = (x, y, af::SAMPLE_W, af::SAMPLE_H);
-    // b) The "too strong" caption's number. When the ladder measured that
-    //    rung (over=3 always; over=4/5 for a traded sigma-3/4 verdict on a
-    //    very noisy film) take its real score. Otherwise (a sigma-3 verdict
-    //    without the extension, or sigma 6 -> 7) run a dedicated detail
-    //    check for it, VShip permitting, so the page quotes a real number.
-    let fallback = if over_sigma <= 3.0 {
-        decision.qual_y3
-    } else {
-        None
-    };
-    let measured = decision
-        .ladder
-        .iter()
-        .find(|p| (p.sigma - over_sigma).abs() < 0.05)
-        .and_then(|p| p.qual)
-        .or(fallback);
-    let over_qual = match measured {
-        Some(q) => Some(q),
-        None if req.vship_dll.is_file() => {
-            let mut scores = Vec::new();
-            for &f in picks {
-                if req.cancel.is_cancelled() {
-                    return None;
-                }
-                step(format!("detail check on frame {f} (sigma {over_sigma:.0})"));
-                let vpy = tmp.join(format!("af-{f}-over-q.vpy"));
-                let end = (f + 5).min(frames_cap);
-                std::fs::write(
-                    &vpy,
-                    af::probe_qual_vpy(source, req.index.as_deref(), f, end, req.crop, &over_call),
-                )
-                .ok()?;
-                let json = tmp.join(format!("af-{f}-over-q.json"));
-                let _ = std::fs::remove_file(&json);
-                let mut got = run_qual_step(req, slot, &vpy, &json);
-                for _ in 1..=2 {
-                    if !matches!(&got, Err(why) if why.starts_with("timed out")) {
-                        break;
-                    }
-                    got = run_qual_step(req, slot, &vpy, &json);
-                }
-                if let Ok(Some(v)) = got {
-                    scores.push(v);
-                }
-            }
-            if scores.is_empty() {
-                None
-            } else {
-                Some(scores.iter().sum::<f64>() / scores.len() as f64)
-            }
-        }
-        None => None,
-    };
-    // c) The three pictures: same window, three strengths.
-    let kinds: [(&str, &str); 3] = [("off", ""), ("best", &best_call), ("over", &over_call)];
-    let mut paths = [PathBuf::new(), PathBuf::new(), PathBuf::new()];
-    for (i, (kind, call)) in kinds.into_iter().enumerate() {
+    // The pictures: the same window, once per kind ("" filter call =
+    // the unfiltered reference, else one measured ladder rung).
+    let mut paths = Vec::with_capacity(kinds.len());
+    for (i, kind) in kinds.iter().enumerate() {
         if req.cancel.is_cancelled() {
             return None;
         }
-        step(format!("comparison picture {kind} ({} of 3)", i + 1));
+        step(format!(
+            "comparison picture {kind} ({} of {})",
+            i + 1,
+            kinds.len()
+        ));
         let vpy = tmp.join(format!("af-samples-{kind}.vpy"));
         let end = (frame + 5).min(frames_cap);
+        let call = af::sample_filter_call(kind).unwrap_or_default();
         std::fs::write(
             &vpy,
-            af::probe_sample_vpy(source, req.index.as_deref(), frame, end, req.crop, call),
+            af::probe_sample_vpy(source, req.index.as_deref(), frame, end, req.crop, &call),
         )
         .ok()?;
         let ppm = tmp.join(format!("af-samples-{kind}.ppm"));
@@ -585,18 +543,22 @@ fn render_samples_work(
             got = run_frame_step(req, slot, &vpy, &ppm, STEP_TIMEOUT, &args);
         }
         got.ok()?;
-        paths[i] = autofitcache::sample_path(&req.cache_dir, source, signature, kind);
+        paths.push(autofitcache::sample_path(
+            &req.cache_dir,
+            source,
+            signature,
+            kind,
+        ));
     }
     std::fs::create_dir_all(&req.cache_dir).ok()?;
     for (kind, dest) in kinds.iter().zip(paths.iter()) {
-        std::fs::copy(tmp.join(format!("af-samples-{}.ppm", kind.0)), dest).ok()?;
+        std::fs::copy(tmp.join(format!("af-samples-{kind}.ppm")), dest).ok()?;
     }
     Some((
         af::SampleInfo {
             frame,
             region: [x, y, af::SAMPLE_W, af::SAMPLE_H],
-            over_sigma,
-            over_qual,
+            kinds,
         },
         paths,
     ))
@@ -690,9 +652,9 @@ fn png_round(
     Ok(sizes)
 }
 
-/// One detail (SSIMULACRA2 filtered vs unfiltered) round over all probe
-/// frames. A metric hiccup on one frame is not dropped hard: the score
-/// list simply stays shorter and `decide` averages what it got. Only a
+/// One XPSNR (filtered vs unfiltered, dB) round over all probe frames.
+/// A metric hiccup on one frame is not dropped hard: the score list
+/// simply stays shorter and `decide` averages what it got. Only a
 /// cancellation errors out.
 #[allow(clippy::too_many_arguments)]
 fn qual_round(
@@ -717,7 +679,7 @@ fn qual_round(
         send(WorkerEvent::AutofitProgress {
             done: *done,
             total,
-            label: format!("detail check on frame {frame} (sigma {sigma:.0})"),
+            label: format!("XPSNR check on frame {frame} (sigma {sigma:.0})"),
         });
         let vpy = tmp.join(format!("af-{frame}-{name}-q.vpy"));
         let end = (frame + 5).min(frames_cap);
@@ -786,11 +748,11 @@ pub(crate) fn run(
     // working directory (the filter graph cannot take a Windows path), and
     // the cache keys must be identical however the CLI was typed.
     let source = std::path::absolute(&req.source).unwrap_or_else(|_| req.source.clone());
-    // Only stamp tools that exist: a missing VShip must not poison the
+    // Only stamp tools that exist: a missing vs-zip must not poison the
     // cache once it gets installed (and vice versa).
     let mut tools: Vec<&Path> = vec![ffmpeg, vspipe, fft3d];
-    if req.vship_dll.is_file() {
-        tools.push(req.vship_dll.as_path());
+    if req.vszip_dll.is_file() {
+        tools.push(req.vszip_dll.as_path());
     }
     let sig = fit_signature(req.crop, req.hdr);
     // 0. The cache answers instantly - and a "clean film, skip the
@@ -799,9 +761,12 @@ pub(crate) fn run(
         // The pictures belong to the entry: serve them while the files
         // are there (a hand-cleaned folder simply means no pictures).
         let samples = fit.samples.as_ref().and_then(|info| {
-            let paths: [PathBuf; 3] = ["off", "best", "over"]
-                .map(|kind| autofitcache::sample_path(&req.cache_dir, &source, &sig, kind));
-            paths.iter().all(|p| p.is_file()).then(|| AutofitSamples {
+            let paths: Vec<PathBuf> = info
+                .kinds
+                .iter()
+                .map(|kind| autofitcache::sample_path(&req.cache_dir, &source, &sig, kind))
+                .collect();
+            (!paths.is_empty() && paths.iter().all(|p| p.is_file())).then(|| AutofitSamples {
                 info: info.clone(),
                 paths,
             })
@@ -811,6 +776,9 @@ pub(crate) fn run(
             cached: true,
             frames: fit.measurements.frames,
             samples,
+            source: source.clone(),
+            signature: sig.clone(),
+            cache_dir: req.cache_dir.clone(),
         };
         send(WorkerEvent::AutofitDone(Ok(report.clone())));
         return Ok(report);
@@ -896,35 +864,34 @@ pub(crate) fn run(
     }
 
     // 2. The PNG candidates: unfiltered, the grain-meter filter (full
-    //    plane, plugin defaults), and the luma-only ladder. The strong
-    //    rungs (sigma 4/5/6) are measured too - and paid for - only when
-    //    the grain meter says the film is VERY noisy AND VShip can score
-    //    them (the size trade-off needs both the byte and the detail
-    //    columns; see NOISY_EXTEND_PCT).
+    //    plane, plugin defaults), and the luma-only ladder. Rungs 2..5
+    //    are always measured: the Denoise page renders one 1:1 picture
+    //    per rung and the user picks on SEEING it, so every strength
+    //    worth offering needs its size column. The top rung (sigma 6)
+    //    joins on films the grain meter marks VERY noisy
+    //    (>= NOISY_EXTEND_PCT), where a strong denoise is worth offering.
     let probe_call = af::fft3d_probe_call(2.0, 3, false);
     let y2_call = af::fft3d_probe_call(2.0, 5, true);
     let y3_call = af::fft3d_probe_call(3.0, 5, true);
     let y4_call = af::fft3d_probe_call(4.0, 5, true);
     let y5_call = af::fft3d_probe_call(5.0, 5, true);
     let y6_call = af::fft3d_probe_call(6.0, 5, true);
-    let base_candidates: [(&str, &str); 4] = [
+    let base_candidates: [(&str, &str); 6] = [
         ("off", ""),
         ("probe", &probe_call),
         ("y2", &y2_call),
         ("y3", &y3_call),
-    ];
-    let strong_candidates: [(&str, &str, f64); 3] = [
-        ("y4", &y4_call, 4.0),
-        ("y5", &y5_call, 5.0),
-        ("y6", &y6_call, 6.0),
+        ("y4", &y4_call),
+        ("y5", &y5_call),
     ];
     let resize = af::probe_resize_target(req.width, req.height);
-    let can_extend = req.vship_dll.is_file();
-    // Worst case on the bar: the strong rounds count in the total even
-    // when the grain meter later skips them (the skip then advances the
-    // bar in one honest labelled step instead of lying by omission).
-    let png_runs = picks.len() * (base_candidates.len() + usize::from(can_extend) * 3);
-    let qual_runs = if can_extend { picks.len() * 5 } else { 0 };
+    let can_score = req.vszip_dll.is_file();
+    // Worst case on the bar: the sigma-6 PNG round and its XPSNR round
+    // count even when the grain meter later skips them (the skip then
+    // advances the bar in one honest labelled step instead of lying by
+    // omission).
+    let png_runs = picks.len() * (base_candidates.len() + 1);
+    let qual_runs = if can_score { picks.len() * 5 } else { 0 };
     let total = windows.len() + png_runs + qual_runs;
     let mut png = std::collections::BTreeMap::<&str, Vec<u64>>::new();
     let mut done = windows.len();
@@ -946,80 +913,70 @@ pub(crate) fn run(
         )?;
         png.insert(name, sizes);
     }
-    // The grain meter just became known (off vs probe): very noisy films
-    // climb the size ladder, the others keep the bench's short probe.
+    // The grain meter just became known (off vs probe): only very noisy
+    // films get the top rung measured - and offered on the pictures.
     let grain = af::png_shrink_pct(
         png.get("off").map(Vec::as_slice).unwrap_or_default(),
         png.get("probe").map(Vec::as_slice).unwrap_or_default(),
     );
-    let extend = can_extend && grain.is_some_and(|g| g >= af::NOISY_EXTEND_PCT);
-    if can_extend && !extend {
-        done += picks.len() * 6; // the skipped strong PNG + detail rounds
+    let extend = grain.is_some_and(|g| g >= af::NOISY_EXTEND_PCT);
+    if extend {
+        let sizes = png_round(
+            req,
+            &slot,
+            send,
+            &tmp,
+            &source,
+            &picks,
+            frames_cap,
+            resize,
+            "y6",
+            &y6_call,
+            windows.len(),
+            &mut done,
+            total,
+        )?;
+        png.insert("y6", sizes);
+    } else {
+        done += picks.len() * (1 + usize::from(can_score)); // the skipped sigma-6 PNG + XPSNR rounds
         send(WorkerEvent::AutofitProgress {
             done,
             total,
             label: format!(
-                "sigma 4..6 not measured: {:.1}% of grain, under the {:.0}% very-noisy limit",
+                "sigma 6 not measured: {:.1}% of grain, under the {:.0}% very-noisy limit",
                 grain.unwrap_or_default(),
                 af::NOISY_EXTEND_PCT
             ),
         });
     }
-    if extend {
-        for (name, call, _) in strong_candidates {
-            let sizes = png_round(
-                req,
-                &slot,
-                send,
-                &tmp,
-                &source,
-                &picks,
-                frames_cap,
-                resize,
+
+    // 3. The XPSNR ladder column (vs-zip, filtered vs unfiltered, one
+    //    run per measured rung). Descriptive only since the verdict bench
+    //    (autofit's module header), but a useful read-out next to the
+    //    pictures; optional - without vs-zip the ladder just has no dB.
+    let mut xpsnr = std::collections::BTreeMap::<&str, Vec<f64>>::new();
+    if can_score {
+        for (name, call, sigma) in [
+            ("y2", &y2_call, 2.0),
+            ("y3", &y3_call, 3.0),
+            ("y4", &y4_call, 4.0),
+            ("y5", &y5_call, 5.0),
+            ("y6", &y6_call, 6.0),
+        ] {
+            if name == "y6" && !extend {
+                continue;
+            }
+            xpsnr.insert(
                 name,
-                call,
-                windows.len(),
-                &mut done,
-                total,
-            )?;
-            png.insert(name, sizes);
+                qual_round(
+                    req, &slot, send, &tmp, &source, &picks, frames_cap, name, call, sigma,
+                    &mut done, total,
+                )?,
+            );
         }
     }
 
-    // 3. The detail probe (SSIMULACRA2 filtered vs unfiltered). Optional:
-    //    without VShip the decision still works, at the safe sigma.
-    let (qual_y2, qual_y3, qual_y4, qual_y5, qual_y6) = if req.vship_dll.is_file() {
-        let q2 = qual_round(
-            req, &slot, send, &tmp, &source, &picks, frames_cap, "y2", &y2_call, 2.0, &mut done,
-            total,
-        )?;
-        let q3 = qual_round(
-            req, &slot, send, &tmp, &source, &picks, frames_cap, "y3", &y3_call, 3.0, &mut done,
-            total,
-        )?;
-        let (q4, q5, q6) = if extend {
-            let mut strong = Vec::new();
-            for (name, call, sigma) in strong_candidates {
-                strong.push(qual_round(
-                    req, &slot, send, &tmp, &source, &picks, frames_cap, name, call, sigma,
-                    &mut done, total,
-                )?);
-            }
-            let mut it = strong.into_iter();
-            (
-                it.next().unwrap_or_default(),
-                it.next().unwrap_or_default(),
-                it.next().unwrap_or_default(),
-            )
-        } else {
-            (Vec::new(), Vec::new(), Vec::new())
-        };
-        (q2, q3, q4, q5, q6)
-    } else {
-        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
-    };
-
-    // 4. Decide, cache, report.
+    // 4. Suggest, cache, report.
     let m = af::ProbeMeasurements {
         frames: picks.clone(),
         png_off: png.remove("off").unwrap_or_default(),
@@ -1029,17 +986,16 @@ pub(crate) fn run(
         png_y4: png.remove("y4").unwrap_or_default(),
         png_y5: png.remove("y5").unwrap_or_default(),
         png_y6: png.remove("y6").unwrap_or_default(),
-        qual_y2,
-        qual_y3,
-        qual_y4,
-        qual_y5,
-        qual_y6,
+        xpsnr_y2: xpsnr.remove("y2").unwrap_or_default(),
+        xpsnr_y3: xpsnr.remove("y3").unwrap_or_default(),
+        xpsnr_y4: xpsnr.remove("y4").unwrap_or_default(),
+        xpsnr_y5: xpsnr.remove("y5").unwrap_or_default(),
+        xpsnr_y6: xpsnr.remove("y6").unwrap_or_default(),
     };
     let decision = af::decide(&m);
-    // 4b. The 1:1 comparison pictures (cached with the fit): reference /
-    //     recommended / one step too strong. Optional by design - every
-    //     failure path just ends without them, clean films have nothing
-    //     to compare ("no denoiser" IS the advice).
+    // 4b. The 1:1 comparison pictures (cached with the fit): the reference
+    //     plus one per measured rung. Optional by design - every failure
+    //     path just ends without them.
     let samples = render_samples(
         req, &slot, send, &tmp, &source, &sig, &picks, frames_cap, total, &decision,
     );
@@ -1067,6 +1023,9 @@ pub(crate) fn run(
         cached: false,
         frames: picks,
         samples: samples.map(|(info, paths)| AutofitSamples { info, paths }),
+        source: source.clone(),
+        signature: sig.clone(),
+        cache_dir: req.cache_dir.clone(),
     };
     send(WorkerEvent::AutofitDone(Ok(report.clone())));
     Ok(report)
@@ -1088,19 +1047,19 @@ pub(crate) struct AutofitState {
     /// the entry's reference picture, see `load_autofit_sample_tex`).
     pub sample_tex: Option<AutofitSampleTex>,
     pub sample_key: Option<std::path::PathBuf>,
-    /// Which of the three comparison pictures the single frame shows
-    /// (0 = reference, 1 = recommended, 2 = too strong). The buttons on
-    /// the page flip this so the SAME window can be compared in place.
+    /// Which comparison picture the single frame shows (index into the
+    /// report's `samples.info.kinds`: 0 = reference, then one per
+    /// measured rung). The buttons on the page flip this so the SAME
+    /// window can be compared in place.
     pub sample_sel: usize,
 }
 
-/// The three comparison textures, one per picture - any may be missing
-/// (e.g. an entry whose pictures were deleted by hand).
+/// The comparison textures, one per picture (same order as
+/// `AutofitSamples::paths`) - any may be missing (e.g. an entry whose
+/// pictures were deleted by hand).
 #[derive(Default)]
 pub(crate) struct AutofitSampleTex {
-    pub off: Option<egui::TextureHandle>,
-    pub best: Option<egui::TextureHandle>,
-    pub over: Option<egui::TextureHandle>,
+    pub pics: Vec<Option<egui::TextureHandle>>,
 }
 
 impl AutofitState {
@@ -1124,27 +1083,50 @@ impl EssenCoderApp {
         ctx: &egui::Context,
         samples: &AutofitSamples,
     ) {
-        let mut tex = AutofitSampleTex::default();
-        for (slot, path) in [&mut tex.off, &mut tex.best, &mut tex.over]
-            .into_iter()
-            .zip(&samples.paths)
-        {
-            *slot = std::fs::read(path)
-                .ok()
-                .and_then(|bytes| essencoder_core::crop::parse_ppm(&bytes))
-                .map(|f| {
-                    let image =
-                        egui::ColorImage::from_rgb([f.width as usize, f.height as usize], &f.rgb);
-                    ctx.load_texture(
-                        "essencoder-autofit-sample",
-                        image,
-                        egui::TextureOptions::NEAREST,
-                    )
-                });
-        }
-        self.encode.autofit.sample_tex = Some(tex);
+        let pics = samples
+            .paths
+            .iter()
+            .map(|path| {
+                std::fs::read(path)
+                    .ok()
+                    .and_then(|bytes| essencoder_core::crop::parse_ppm(&bytes))
+                    .map(|f| {
+                        let image = egui::ColorImage::from_rgb(
+                            [f.width as usize, f.height as usize],
+                            &f.rgb,
+                        );
+                        ctx.load_texture(
+                            "essencoder-autofit-sample",
+                            image,
+                            egui::TextureOptions::NEAREST,
+                        )
+                    })
+            })
+            .collect();
+        self.encode.autofit.sample_tex = Some(AutofitSampleTex { pics });
         self.encode.autofit.sample_key = Some(samples.paths[0].clone());
-        self.encode.autofit.sample_sel = 0;
+        // Open on the remembered pick (the reference when never picked):
+        // the cached decision travels in the report this entry belongs to.
+        let sel = self
+            .encode
+            .autofit
+            .report
+            .as_ref()
+            .and_then(|r| r.decision.chosen)
+            .map_or(0, |sigma| {
+                let want = if sigma <= 0.0 {
+                    "off".to_string()
+                } else {
+                    format!("s{sigma:.0}")
+                };
+                samples
+                    .info
+                    .kinds
+                    .iter()
+                    .position(|k| *k == want)
+                    .unwrap_or(0)
+            });
+        self.encode.autofit.sample_sel = sel;
     }
 
     /// Launch the auto FFT3D probe on a worker thread (Denoise page
@@ -1187,10 +1169,17 @@ impl EssenCoderApp {
             );
             return;
         };
-        // VShip is optional: no SSIMULACRA2, the decision falls back to
-        // the safe sigma 2 (the page says so under the button).
-        let vship_dll = essencoder_tools::binary_path(&self.manifest, &tools_dir, "vship", "")
-            .unwrap_or_else(|| PathBuf::from("libvship-missing.dll"));
+        // vs-zip (the XPSNR ladder column) is optional: the plugins
+        // folder of the bundled VapourSynth carries it as
+        // plugins/vszip/vszip.dll; without it the ladder has no dB
+        // numbers, which changes nothing else (descriptive column).
+        let vszip_dll = vs_root
+            .join("lib")
+            .join("site-packages")
+            .join("vapoursynth")
+            .join("plugins")
+            .join("vszip")
+            .join("vszip.dll");
         let crop = self.encode.settings.filters.crop;
         let st = &mut self.encode.autofit;
         st.running = true;
@@ -1208,7 +1197,7 @@ impl EssenCoderApp {
             vspipe,
             vs_root,
             fft3d_dll,
-            vship_dll,
+            vszip_dll,
             index: lsmas_index_file(&source),
             crop: crop
                 .is_active()

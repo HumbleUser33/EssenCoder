@@ -34,11 +34,6 @@
       "v4.3.1-fgs_hotfix-Essential": {
         "SVT-AV1-4.3.1-fgs_hotfix-Essential-Windows_Optimized.zip": "cf0280116811b876ca644a1a722a1a991d7d09fad64b2c68b85e9d349ec600bb"
       }
-    },
-    "vship": {
-      "v5.1.2": {
-        "FFVship_Vulkan.zip": "52fdf68a84c8999b6749721dd5b04b9ef144eec8c847503639b395ab310cb8a9"
-      }
     }
   }
 }

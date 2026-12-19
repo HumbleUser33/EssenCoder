@@ -29,8 +29,8 @@ use serde::Deserialize;
 
 /// Table shape: `tool id` -> release tag -> asset name -> sha256 (hex,
 /// lowercase). The tag is part of the key because unversioned asset names
-/// (`FFVship_Vulkan.zip`, `Windows_x86-64_ffms2_znver2.tar.xz`) are reused
-/// from release to release.
+/// (`Windows_x86-64_ffms2_znver2.tar.xz`) are reused from release to
+/// release.
 #[derive(Debug, Deserialize)]
 struct PinFile {
     #[allow(dead_code)]
@@ -412,7 +412,6 @@ mod tests {
             "svt-fg",
             "dovi_tool",
             "hdr10plus_tool",
-            "vship",
             "mkvmerge",
         ] {
             assert!(

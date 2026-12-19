@@ -23,9 +23,9 @@ pub(crate) fn vapoursynth_paths() -> Option<(PathBuf, PathBuf)> {
     vspipe.is_file().then_some((vspipe, root))
 }
 
-/// The tools updater installs `fft3dneocl.dll` (in `tools/vapoursynth/plugins`)
-/// and `libvship.dll` (in `tools/vship`); vspipe loads plugins from the
-/// package folder. Keep the runtime copies fresh after an updater install.
+/// The tools updater installs `fft3dneocl.dll` (in `tools/vapoursynth/plugins`);
+/// vspipe loads plugins from the package folder. Keep the runtime copy
+/// fresh after an updater install.
 pub(crate) fn refresh_vapoursynth_plugins(vs_root: &Path) -> Vec<String> {
     let mut notes = Vec::new();
     let tools_root = essencoder_tools::paths::tools_dir();
@@ -35,13 +35,10 @@ pub(crate) fn refresh_vapoursynth_plugins(vs_root: &Path) -> Vec<String> {
         .join("vapoursynth")
         .join("plugins");
     // (updater install dir, plugin file) pairs.
-    let sources = [
-        (
-            tools_root.join("vapoursynth").join("plugins"),
-            "fft3dneocl.dll",
-        ),
-        (tools_root.join("vship"), "libvship.dll"),
-    ];
+    let sources = [(
+        tools_root.join("vapoursynth").join("plugins"),
+        "fft3dneocl.dll",
+    )];
     for (src_dir, name) in sources {
         let src = src_dir.join(name);
         if !src.is_file() {

@@ -74,9 +74,10 @@ impl EssenCoderApp {
                                 ),
                             )
                             .on_hover_text(
-                                "samples the film's brightness, runs FFT3D variants on 5 frames\n\
-                                 and decides (grain meter + detail scores, bench-calibrated)\n\
-                                 takes about 2 minutes, cached per film and crop",
+                                "samples the film's brightness, runs the FFT3D strengths on 5\n\
+                                 frames and shows one 1:1 picture per strength so YOU pick -\n\
+                                 takes about 2 minutes, cached per film and crop; your pick\n\
+                                 is remembered for this film (re-analysis is one click)",
                             )
                             .clicked()
                         {
@@ -122,52 +123,60 @@ impl EssenCoderApp {
                         } else {
                             ""
                         };
-                        let quals = match (d.qual_y2, d.qual_y3) {
-                            (Some(a), Some(b)) => {
-                                format!(", detail kept {a:.0}/100 and {b:.0}/100")
-                            }
-                            (Some(a), None) | (None, Some(a)) => {
-                                format!(", detail kept {a:.0}/100")
-                            }
-                            (None, None) => String::new(),
-                        };
                         ui.weak(format!(
-                            "measured on frames {}{cached}{quals}",
+                            "measured on frames {}{cached}",
                             rep.frames
                                 .iter()
                                 .map(|f| f.to_string())
                                 .collect::<Vec<_>>()
                                 .join(", ")
                         ));
+                        // What "Use this strength" applies right now: the
+                        // user's pick for this film, else the suggestion.
+                        let active = d.chosen.unwrap_or(if d.denoise { d.sigma } else { 0.0 });
                         if !d.ladder.is_empty() {
-                            // The size trade-off columns behind the verdict
-                            // (PNG bytes = bitrate proxy), chosen sigma starred.
+                            // The columns behind the pictures (PNG bytes =
+                            // bitrate proxy; XPSNR dB, descriptive only).
                             ui.weak(format!(
-                                "ladder size saved / detail kept: {}",
-                                af::ladder_line(&d.ladder, d.sigma)
+                                "measured rungs (complexity removed / XPSNR): {}",
+                                af::ladder_line(&d.ladder, active)
                             ));
                         }
                         ui.horizontal(|ui| {
                             if ui
                                 .add_enabled(
                                     !self.encode.autofit.running,
-                                    egui::Button::new("Apply to settings"),
+                                    theme::primary_button(
+                                        format!("{} Use this strength", theme::icon::CHECK),
+                                        true,
+                                    ),
                                 )
                                 .on_hover_text(
-                                    "writes the choice below: luma-only FFT3D with bt 5\n\
-                                     (or switches the denoiser off for a clean film)",
+                                    "writes the strength selected on the pictures below\n\
+                                     (luma-only FFT3D with bt 5; Reference = the denoiser\n\
+                                     off) and remembers it for this film - the next\n\
+                                     analysis of this movie opens on your pick",
                                 )
                                 .clicked()
                             {
                                 want_apply = true;
                             }
-                            ui.weak(
-                                "(the settings stay manual afterwards - the analysis is one-shot)",
-                            );
+                            if let Some(sigma) = d.chosen {
+                                ui.weak(format!(
+                                    "(your pick: {})",
+                                    if sigma <= 0.0 {
+                                        "no denoiser".to_string()
+                                    } else {
+                                        format!("luma-only sigma {sigma:.1}")
+                                    }
+                                ));
+                            }
                         });
                         // The 1:1 comparison pictures: the same window of
-                        // the same frame, three strengths - so the sigma
-                        // ladder can be SEEN, not just read. A new report
+                        // the same frame, once per measured strength - the
+                        // strength is picked on SEEING it, the numbers only
+                        // decorate (docs/autofit-verdicts.md: no metric
+                        // reproduced the judged strengths). A new report
                         // asks for its textures (loaded after this
                         // closure, the disk read must not sit in the
                         // report borrow); they draw on the next frame.
@@ -180,24 +189,10 @@ impl EssenCoderApp {
                                 let info = &samples.info;
                                 ui.weak(format!(
                                     "same {}x{} source pixels of frame {}, 1:1 (where the \
-                                     grain and the detail are strongest) - switch with the \
-                                     buttons to compare in place:",
+                                     grain and the detail are strongest) - click through the \
+                                     strengths to compare in place, then Use this strength:",
                                     info.region[2], info.region[3], info.frame
                                 ));
-                                let best_caption =
-                                    format!("recommended: luma-only sigma {:.1}", d.sigma);
-                                let over_caption = match info.over_qual {
-                                    Some(q) => format!(
-                                        "too strong: sigma {:.1} - keeps {q:.0}/100 detail{}",
-                                        info.over_sigma,
-                                        if q < af::QUALITY_MIN {
-                                            format!(" (below the {:.0} bar)", af::QUALITY_MIN)
-                                        } else {
-                                            String::new()
-                                        }
-                                    ),
-                                    None => format!("too strong: sigma {:.1}", info.over_sigma),
-                                };
                                 // 1:1 like the crop preview: real pixels
                                 // at any Windows display scaling.
                                 let ppp = ui.ctx().pixels_per_point().max(0.1);
@@ -206,23 +201,52 @@ impl EssenCoderApp {
                                     info.region[3] as f32 / ppp,
                                 );
                                 // One picture at a time in a single fixed
-                                // frame: the three buttons swap the image
-                                // INSIDE the same rectangle, so switching
-                                // between strengths is an in-place A/B the
-                                // eye can hold - not three windows to scan
+                                // frame: the buttons swap the image INSIDE
+                                // the same rectangle, so switching between
+                                // strengths is an in-place A/B the eye can
+                                // hold - not a row of windows to scan
                                 // across. The frame size never changes, so
                                 // the pixels stay under the cursor.
-                                let sel = self.encode.autofit.sample_sel.min(2);
-                                let labels = ["Reference", "Recommended", "Too strong"];
-                                ui.horizontal(|ui| {
-                                    for (i, name) in labels.iter().enumerate() {
-                                        let tip = match i {
-                                            0 => "the raw film, grain and all",
-                                            1 => "the recommended FFT3D settings",
-                                            _ => "one sigma stronger: the detail loss that ruled it out",
+                                let sel = self
+                                    .encode
+                                    .autofit
+                                    .sample_sel
+                                    .min(info.kinds.len().saturating_sub(1));
+                                ui.horizontal_wrapped(|ui| {
+                                    for (i, kind) in info.kinds.iter().enumerate() {
+                                        let sigma = af::sample_sigma(kind);
+                                        let point = d
+                                            .ladder
+                                            .iter()
+                                            .find(|p| (p.sigma - sigma).abs() < 0.05);
+                                        let (name, tip) = if i == 0 {
+                                            (
+                                                "Reference".to_string(),
+                                                "the raw film, grain and all (no denoiser)"
+                                                    .to_string(),
+                                            )
+                                        } else {
+                                            let size_txt = point.map_or_else(
+                                                String::new,
+                                                |p| format!(" (-{:.0}%)", p.shrink_pct),
+                                            );
+                                            (
+                                                format!("sigma {sigma:.1}{size_txt}"),
+                                                format!(
+                                                    "FFT3D luma-only sigma {sigma:.1} (bt 5){}",
+                                                    point.map_or_else(
+                                                        String::new,
+                                                        |p| format!(
+                                                            " - removes {:.1}% of the frame \
+                                                             complexity",
+                                                            p.shrink_pct
+                                                        )
+                                                    )
+                                                )
+                                            )
                                         };
                                         if ui
-                                            .selectable_label(sel == i, *name)
+                                            .selectable_label(sel == i, &name)
                                             .on_hover_text(tip)
                                             .clicked()
                                         {
@@ -230,17 +254,30 @@ impl EssenCoderApp {
                                         }
                                     }
                                 });
-                                let caption = match sel {
-                                    0 => "no denoiser (reference)",
-                                    1 => best_caption.as_str(),
-                                    _ => over_caption.as_str(),
+                                let kind = &info.kinds[sel];
+                                let caption = if sel == 0 {
+                                    "no denoiser (reference) - what the film looks like as-is"
+                                        .to_string()
+                                } else {
+                                    let sigma = af::sample_sigma(kind);
+                                    match d.ladder.iter().find(|p| (p.sigma - sigma).abs() < 0.05) {
+                                        Some(p) => format!(
+                                            "FFT3D luma-only sigma {:.1} - removes {:.1}% of the \
+                                             frame complexity{} (what Apply writes)",
+                                            p.sigma,
+                                            p.shrink_pct,
+                                            p.qual.map_or_else(
+                                                String::new,
+                                                |q| format!(", XPSNR {q:.1} dB")
+                                            ),
+                                        ),
+                                        None => format!(
+                                            "FFT3D luma-only sigma {sigma:.1} (what Apply writes)"
+                                        ),
+                                    }
                                 };
                                 ui.label(caption);
-                                let texture = match sel {
-                                    0 => tex.off.as_ref(),
-                                    1 => tex.best.as_ref(),
-                                    _ => tex.over.as_ref(),
-                                };
+                                let texture = tex.pics.get(sel).and_then(|t| t.as_ref());
                                 match texture {
                                     Some(t) => {
                                         let (rect, _) =
@@ -564,11 +601,36 @@ impl EssenCoderApp {
             self.cancel_autofit();
         }
         if want_apply {
-            // The apply is a copy of the stored decision (the frame closures
-            // above must not hold the settings borrow across a call).
+            // "Use this strength" = the strength SELECTED on the pictures
+            // (the automatic suggestion when the report has no pictures):
+            // write it to the settings AND remember it on the cache entry,
+            // so the next analysis of this film opens on the pick. The
+            // frame closures above must not hold the settings borrow
+            // across these calls, hence the deferred clone.
             if let Some(rep) = self.encode.autofit.report.clone() {
-                essencoder_core::autofit::apply_decision(
-                    &rep.decision,
+                let sigma = match rep
+                    .samples
+                    .as_ref()
+                    .and_then(|s| s.info.kinds.get(self.encode.autofit.sample_sel))
+                {
+                    Some(kind) => essencoder_core::autofit::sample_sigma(kind),
+                    None if rep.decision.denoise => rep.decision.sigma,
+                    None => 0.0,
+                };
+                // Best effort: an unwritable entry (disk full, entry
+                // dropped by hand) must not lose the click - the settings
+                // get the strength anyway, only the memory fails.
+                let _ = essencoder_core::autofitcache::record_choice(
+                    &rep.cache_dir,
+                    &rep.source,
+                    &rep.signature,
+                    Some(sigma),
+                );
+                if let Some(r) = &mut self.encode.autofit.report {
+                    r.decision.chosen = Some(sigma);
+                }
+                essencoder_core::autofit::apply_choice(
+                    (sigma > 0.0).then_some(sigma),
                     &mut self.encode.settings.filters.denoise,
                 );
             }

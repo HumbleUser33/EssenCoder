@@ -4,9 +4,11 @@
 //! 5-frame windows through vspipe and the metric plugin - minutes per
 //! movie. Its answer depends only on the source (pixels and crop
 //! geometry), the HDR-ness of the feed and the analysis tools (ffmpeg,
-//! vspipe + the FFT3D plugin, VShip) - never on the final CRF or any
+//! vspipe + the FFT3D plugin, vs-zip) - never on the final CRF or any
 //! other encode setting. Re-encoding the same movie must not pay for it
-//! again, so each finished probe lands here.
+//! again, so each finished probe lands here - together with the user's
+//! strength pick for that film ([`record_choice`]), which turns the next
+//! analysis of the same movie into one click.
 //!
 //! Files live in `data/autofitcache/` (portable): one `.json` payload
 //! per probe plus one stamp. An entry is valid only while the source's
@@ -66,8 +68,8 @@ fn data_name(source: &Path, signature: &str) -> String {
 }
 
 /// Where one 1:1 comparison picture lives next to its fit (`kind` is
-/// off / best / over). Same key as the payload, so a fit and its
-/// pictures always come and go together - `clear` removes both.
+/// `off` or a ladder rung `s2`..`s6`). Same key as the payload, so a fit
+/// and its pictures always come and go together - `clear` removes both.
 pub fn sample_path(cache_dir: &Path, source: &Path, signature: &str, kind: &str) -> PathBuf {
     let stem = data_name(source, signature).replace(".json", "");
     cache_dir.join(format!("{stem}.sample-{kind}.ppm"))
@@ -174,6 +176,35 @@ pub fn store(
     Ok(data)
 }
 
+/// Store the user's strength pick on the cached fit (`Some(0.0)` = "no
+/// denoiser", `None` = reset to the automatic suggestion): the payload is
+/// rewritten with `decision.chosen`, the stamp untouched - the pick
+/// belongs to the same (source, tools, signature) entry, and a hit serves
+/// it back as the pre-selected strength. The probe measured minutes; the
+/// pick click must never re-run anything. A missing or corrupt payload is
+/// an error (the next probe writes a whole entry anyway).
+pub fn record_choice(
+    cache_dir: &Path,
+    source: &Path,
+    signature: &str,
+    sigma: Option<f64>,
+) -> std::io::Result<()> {
+    let data = cache_dir.join(data_name(source, signature));
+    let text = std::fs::read_to_string(&data)?;
+    let mut fit: Fit = serde_json::from_str(&text).map_err(std::io::Error::other)?;
+    fit.decision.chosen = sigma;
+    let tmp = cache_dir.join(format!(
+        "{}.tmp-{}",
+        data_name(source, signature),
+        std::process::id()
+    ));
+    std::fs::write(
+        &tmp,
+        serde_json::to_vec_pretty(&fit).map_err(std::io::Error::other)?,
+    )?;
+    std::fs::rename(&tmp, &data)
+}
+
 /// Deletes every cached fit and stamp. Returns the number of payloads
 /// removed. The folder itself stays (empty): it is the app's own data
 /// folder, not user content.
@@ -251,7 +282,7 @@ mod tests {
         let tmp = TmpDir::new(name);
         let source = tmp.0.join("movie.mkv");
         write(&source, b"mkv bytes");
-        let tools: Vec<PathBuf> = ["ffmpeg.exe", "vspipe.exe", "fft3dneocl.dll", "libvship.dll"]
+        let tools: Vec<PathBuf> = ["ffmpeg.exe", "vspipe.exe", "fft3dneocl.dll", "vszip.dll"]
             .iter()
             .map(|t| {
                 let p = tmp.0.join(t);
@@ -270,8 +301,8 @@ mod tests {
             png_probe: vec![850_000, 850_000],
             png_y2: vec![900_000, 900_000],
             png_y3: vec![800_000, 800_000],
-            qual_y2: vec![90.0, 90.0],
-            qual_y3: vec![80.0, 80.0],
+            xpsnr_y2: vec![90.0, 90.0],
+            xpsnr_y3: vec![80.0, 80.0],
             ..Default::default()
         };
         Fit {
@@ -312,9 +343,9 @@ mod tests {
         // Any rewrite touches the mtime: the source stamp no longer matches.
         write(&source, b"re-cut mkv bytes");
         assert!(lookup(&cache, &source, &tool_refs(&tools), sig).is_none());
-        // VShip updated: its scores may move (fresh entry for it first).
+        // vs-zip updated: its XPSNR numbers may move (fresh entry for it first).
         store(&cache, &source, &tool_refs(&tools), sig, &fit()).unwrap();
-        write(&tools[3], b"vship v2 longer");
+        write(&tools[3], b"vszip v2 longer");
         assert!(lookup(&cache, &source, &tool_refs(&tools), sig).is_none());
     }
 
@@ -351,22 +382,59 @@ mod tests {
         f.samples = Some(SampleInfo {
             frame: 1200,
             region: [960, 540, 480, 270],
-            over_sigma: 3.0,
-            over_qual: Some(68.3),
+            kinds: vec!["off".to_string(), "s2".to_string(), "s3".to_string()],
         });
         store(&cache, &source, &tool_refs(&tools), "s", &f).unwrap();
         let got = lookup(&cache, &source, &tool_refs(&tools), "s").unwrap();
         assert_eq!(got.samples, f.samples);
         // The picture paths follow the entry key (same file stem).
-        let p = sample_path(&cache, &source, "s", "over");
+        let p = sample_path(&cache, &source, "s", "s3");
         assert!(p
             .file_name()
             .unwrap()
             .to_string_lossy()
-            .ends_with(".sample-over.ppm"));
+            .ends_with(".sample-s3.ppm"));
         write(&p, b"P6 2 2 255 pixel data");
         assert_eq!(clear(&cache).unwrap(), 1);
         assert!(!p.exists(), "a cleared entry leaves no orphan pictures");
+    }
+
+    #[test]
+    fn record_choice_survives_a_lookup_and_can_reset() {
+        let (_tmp, source, tools, cache) = fixture("choice");
+        let sig = "s";
+        store(&cache, &source, &tool_refs(&tools), sig, &fit()).unwrap();
+        assert_eq!(
+            lookup(&cache, &source, &tool_refs(&tools), sig)
+                .unwrap()
+                .decision
+                .chosen,
+            None
+        );
+        record_choice(&cache, &source, sig, Some(4.0)).unwrap();
+        let got = lookup(&cache, &source, &tool_refs(&tools), sig).unwrap();
+        assert_eq!(got.decision.chosen, Some(4.0));
+        // The measured fit is untouched under the pick.
+        assert_eq!(got.measurements, fit().measurements);
+        // "no denoiser" and the reset travel the same way.
+        record_choice(&cache, &source, sig, Some(0.0)).unwrap();
+        assert_eq!(
+            lookup(&cache, &source, &tool_refs(&tools), sig)
+                .unwrap()
+                .decision
+                .chosen,
+            Some(0.0)
+        );
+        record_choice(&cache, &source, sig, None).unwrap();
+        assert_eq!(
+            lookup(&cache, &source, &tool_refs(&tools), sig)
+                .unwrap()
+                .decision
+                .chosen,
+            None
+        );
+        // No entry: an honest error, never a silent write.
+        assert!(record_choice(&cache, &source, "other-sig", Some(3.0)).is_err());
     }
 
     #[test]

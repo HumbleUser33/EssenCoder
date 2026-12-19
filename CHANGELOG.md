@@ -2,6 +2,36 @@
 
 All notable changes to EssenCoder, newest release first.
 
+## 0.6.6 - 2026-12-19
+
+- **Opening a movie now builds its source index right away, in the
+  background.** Until now the first encode of a long film paid for the
+  source index (LSMAS `.lwi`) inside its own preflight - several silent
+  minutes before the first frame. The Video page now shows a "Source index"
+  row that builds it while you set the other options, with real
+  percentage, speed and ETA, and every feature that needs the index waits
+  for it instead of rebuilding it. Two tools never work on one index at the
+  same time (that corrupts it), and a half-written index is never trusted -
+  it is detected and rebuilt.
+- **"Analyze film" on the Denoise page became a strength picker with
+  pictures.** Three measured attempts to pick the denoise strength
+  automatically (XPSNR bars, SSIMULACRA2 experiments, and 25 s real encodes
+  of 8 films judged by eye - see `docs/autofit-verdicts.md`) showed that no
+  metric ranks films the way the eye does. The probe now measures every
+  strength (sigma 2 to 5, plus 6 on very grainy films) and shows one
+  magnified 1:1 picture per strength in the same fixed frame: click through
+  them, and "Use this strength" writes your choice and REMEMBERS it for
+  that film - the next analysis opens on your pick. The measured numbers
+  stay as information (size saved, XPSNR dB); the automatic suggestion is
+  deliberately the softest strength, and clean films are still suggested
+  off - but the pictures are there in both cases, so a borderline reading
+  can be overruled.
+- **VShip is no longer shipped.** Its GPU metric was the last reason to
+  carry it; the analysis that used it now measures size + XPSNR (the same
+  metric Auto-Boost scoring uses) and the pictures do the judging. Install
+  size and one external download less; a fresh VapourSynth setup is one
+  component smaller.
+
 ## 0.6.5 - 2026-12-19
 
 - **The grain analysis now starts beside the fast pass, not just beside the

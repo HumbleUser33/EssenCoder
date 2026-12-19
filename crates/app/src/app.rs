@@ -1487,30 +1487,36 @@ mod tests {
             rgb: vec![9; 320 * 180 * 3],
         });
         // Denoise page Auto section with a finished probe (from the cache):
-        // the verdict line, the measured-frames note, the Apply button -
-        // and the 1:1 comparison pictures, with their textures pre-loaded
-        // (same key) so the three-image row draws.
+        // the suggestion line, the measured-frames note, the ladder, the
+        // "Use this strength" picker - and the 1:1 comparison pictures
+        // (reference + one per measured rung), with their textures
+        // pre-loaded (same key) so the picker row draws.
         app.encode.autofit.report = Some(autofit_pass::AutofitReport {
             decision: essencoder_core::autofit::AutoFitDecision {
                 denoise: true,
-                sigma: 3.0,
+                sigma: 2.0,
                 shrink_pct: 12.8,
-                qual_y2: Some(90.1),
-                qual_y3: Some(82.0),
+                xpsnr_y2: Some(43.1),
+                xpsnr_y3: Some(41.2),
                 ladder: vec![
                     essencoder_core::autofit::LadderPoint {
                         sigma: 2.0,
                         shrink_pct: 11.0,
-                        qual: Some(90.1),
+                        qual: Some(43.1),
                     },
                     essencoder_core::autofit::LadderPoint {
                         sigma: 3.0,
                         shrink_pct: 15.6,
-                        qual: Some(82.0),
+                        qual: Some(41.2),
+                    },
+                    essencoder_core::autofit::LadderPoint {
+                        sigma: 4.0,
+                        shrink_pct: 20.4,
+                        qual: Some(39.5),
                     },
                 ],
-                reason: "grainy film (-12.8% complexity): denoise the luma only, sigma 3.0"
-                    .to_string(),
+                chosen: Some(3.0),
+                reason: "grainy film (-12.8% grain): suggested luma-only sigma 2.0".to_string(),
             },
             cached: true,
             frames: vec![120, 480, 960, 1440, 1920],
@@ -1518,13 +1524,21 @@ mod tests {
                 info: essencoder_core::autofit::SampleInfo {
                     frame: 960,
                     region: [960, 540, 480, 270],
-                    over_sigma: 4.0,
-                    over_qual: Some(68.3),
+                    kinds: ["off", "s2", "s3", "s4"]
+                        .iter()
+                        .map(|k| k.to_string())
+                        .collect(),
                 },
-                paths: ["off", "best", "over"].map(|k| {
-                    std::path::PathBuf::from(format!("data/autofitcache/fake.sample-{k}.ppm"))
-                }),
+                paths: ["off", "s2", "s3", "s4"]
+                    .iter()
+                    .map(|k| {
+                        std::path::PathBuf::from(format!("data/autofitcache/fake.sample-{k}.ppm"))
+                    })
+                    .collect(),
             }),
+            source: std::path::PathBuf::from("Test-samples/fake.mkv"),
+            signature: "autofit-v3-crop=none-hdr=false".to_string(),
+            cache_dir: std::path::PathBuf::from("data/autofitcache"),
         });
         let ctx = crate::theme::test_context();
         let tex = |name: &str| {
@@ -1535,13 +1549,16 @@ mod tests {
             )
         };
         app.encode.autofit.sample_tex = Some(autofit_pass::AutofitSampleTex {
-            off: Some(tex("test-off")),
-            best: Some(tex("test-best")),
-            over: Some(tex("test-over")),
+            pics: ["test-off", "test-s2", "test-s3", "test-s4"]
+                .iter()
+                .map(|n| Some(tex(n)))
+                .collect(),
         });
         app.encode.autofit.sample_key = Some(std::path::PathBuf::from(
             "data/autofitcache/fake.sample-off.ppm",
         ));
+        // The picker opens on the remembered pick (sigma 3.0 = index 3).
+        app.encode.autofit.sample_sel = 3;
         for section in Section::ALL {
             app.section = section;
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {

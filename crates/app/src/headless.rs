@@ -13,7 +13,7 @@
 //! `--index-prewarm <source>`: builds the shared LSMAS source index, for
 //! the pre-warm checks.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 pub(crate) fn run(jobs_path: &Path, cancel_after: Option<u64>) -> i32 {
@@ -181,8 +181,16 @@ pub(crate) fn run_autofit(source: &Path, crop: Option<(u32, u32, u32, u32)>) -> 
         eprintln!("error: FFT3dNeoCL is not installed (Tools page)");
         return 2;
     };
-    // VShip is optional: without it the detail probe is skipped.
-    let vship_dll = bin("vship", "").unwrap_or_else(|| PathBuf::from("libvship-missing.dll"));
+    // vs-zip (the XPSNR ladder column) is optional: the plugins folder
+    // of the bundled VapourSynth carries it; without it the ladder has
+    // no dB numbers.
+    let vszip_dll = vs_root
+        .join("lib")
+        .join("site-packages")
+        .join("vapoursynth")
+        .join("plugins")
+        .join("vszip")
+        .join("vszip.dll");
     let info = match crate::app::probe_ffprobe(&ffprobe, source) {
         Ok(info) => info,
         Err(err) => {
@@ -195,7 +203,7 @@ pub(crate) fn run_autofit(source: &Path, crop: Option<(u32, u32, u32, u32)>) -> 
         vspipe,
         vs_root,
         fft3d_dll,
-        vship_dll,
+        vszip_dll,
         source: source.to_path_buf(),
         index: crate::app::lsmas_index_file(source),
         crop,
@@ -227,12 +235,14 @@ pub(crate) fn run_autofit(source: &Path, crop: Option<(u32, u32, u32, u32)>) -> 
             let d = &report.decision;
             let q = |v: Option<f64>| v.map_or_else(|| "n/a".to_string(), |v| format!("{v:.1}"));
             println!(
-                "AUTOFIT denoise={} sigma={} shrink={} qual_y2={} qual_y3={} cached={} frames={}",
+                "AUTOFIT denoise={} sigma={} shrink={} xpsnr_y2={} xpsnr_y3={} chosen={} \
+                 cached={} frames={}",
                 d.denoise as u8,
                 d.sigma,
                 d.shrink_pct,
-                q(d.qual_y2),
-                q(d.qual_y3),
+                q(d.xpsnr_y2),
+                q(d.xpsnr_y3),
+                q(d.chosen),
                 report.cached as u8,
                 report
                     .frames
@@ -243,8 +253,8 @@ pub(crate) fn run_autofit(source: &Path, crop: Option<(u32, u32, u32, u32)>) -> 
             );
             println!("AUTOFIT reason: {}", d.reason);
             if !d.ladder.is_empty() {
-                // One line per measured rung: size saved and detail kept,
-                // the chosen sigma starred (machine-readable, test-checked).
+                // One line per measured rung: complexity removed and XPSNR
+                // dB, the suggested rung starred (machine line, test-checked).
                 println!(
                     "AUTOFIT ladder {}",
                     essencoder_core::autofit::ladder_line(&d.ladder, d.sigma)
@@ -252,19 +262,15 @@ pub(crate) fn run_autofit(source: &Path, crop: Option<(u32, u32, u32, u32)>) -> 
             }
             if let Some(s) = &report.samples {
                 // Machine line for test-autofit.ps1: the 1:1 comparison
-                // pictures on disk (off, best, over - in that order).
+                // pictures on disk (reference + one per measured rung).
                 println!(
-                    "AUTOFIT samples frame={} region={},{},{}x{} over_sigma={} over_qual={} files={}",
+                    "AUTOFIT samples frame={} region={},{},{}x{} kinds={} files={}",
                     s.info.frame,
                     s.info.region[0],
                     s.info.region[1],
                     s.info.region[2],
                     s.info.region[3],
-                    s.info.over_sigma,
-                    s.info.over_qual.map_or_else(
-                        || "n/a".to_string(),
-                        |v| format!("{v:.1}")
-                    ),
+                    s.info.kinds.join(","),
                     s.paths
                         .iter()
                         .map(|p| p.display().to_string())

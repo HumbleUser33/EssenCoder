@@ -1,4 +1,5 @@
-//! Auto FFT3D fitting: choose the denoiser from a 5-frame probe, no encoder.
+//! Auto FFT3D fitting: measure the denoiser strengths on a 5-frame probe,
+//! no encoder - and let the user pick, with pictures.
 //!
 //! The bench (`Test-samples/Opti/bench2` + `bench3`, 2026-12-12, four real
 //! titles) measured which FFT3D settings actually pay for grain-dominated
@@ -8,20 +9,26 @@
 //! 1. ffmpeg `signalstats` over sampled windows of the film gives every
 //!    frame's mean luma; 5 frames at the 10/30/50/70/90 % brightness
 //!    quintiles are picked (far apart in time),
-//! 2. each candidate filter runs on a 5-frame window through vspipe; the
+//! 2. each candidate strength runs on a 5-frame window through vspipe; the
 //!    PNG byte size of the 1080p frame measures how much complexity
-//!    (grain) the filter removes, and SSIMULACRA2 filtered-vs-original
-//!    measures how much real detail it destroys (100 = untouched),
-//! 3. [`decide`] applies the bench rules: a film the default filter barely
-//!    shrinks is clean (skip); a grainy film gets luma-only `bt=5`,
-//!    sigma 3 when it still keeps enough detail, sigma 2 otherwise. A film
-//!    the grain meter marks VERY grainy (>= [`NOISY_EXTEND_PCT`]) also gets
-//!    the extended ladder sigma 4/5/6 measured, and the size in the
-//!    balance: a stronger rung is accepted while it keeps at least
-//!    [`QUALITY_FLOOR`] detail and saves at least [`TRADEOFF_GAIN_PCT`]
-//!    more frame complexity (PNG bytes = real bitrate) than the accepted
-//!    one. Full-plane sigma >= 4 and sharpen > 0.5 lost on every measured
-//!    title and are never chosen (see the bench reports).
+//!    (grain) the filter removes - the axis the meter reads correctly -
+//!    and XPSNR-Y (vs-zip) filtered-vs-original prints the dB distance
+//!    for information,
+//! 3. [`decide`] suggests: a film the meter marks clean
+//!    (<= [`CLEAN_SHRINK_PCT`]) is suggested off, anything else gets the
+//!    SOFTEST rung (user tie rule 2026-12-19: the gentlest strength when
+//!    several would be acceptable). Rungs 2..5 are always measured, 6 on a
+//!    film the grain meter marks VERY noisy (>= [`NOISY_EXTEND_PCT`]).
+//!
+//! The numbers no longer DECIDE the strength: the verdict bench of
+//! 2026-12-19 (`docs/autofit-verdicts.md`, 8 films judged on real 25 s
+//! encodes) proved no metric - grain meter, XPSNR-Y, temporal flicker -
+//! orders films the way the eye wants them (Ghostbusters and Endgame sit
+//! 0.24 dB apart at sigma 3 with opposite verdicts). So the probe renders
+//! one 1:1 comparison picture per measured strength, the user picks once
+//! per film on the Denoise page, and the pick is remembered in the
+//! autofit cache. Full-plane sigma >= 4 and sharpen > 0.5 lost on every
+//! measured bench title and are never suggested.
 
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -228,9 +235,10 @@ pub fn probe_png_vpy(
     lines.join("\n")
 }
 
-/// `.vpy` for one SSIMULACRA2 run: filtered vs the same window
-/// unfiltered, at native resolution (the bench measured there; VShip
-/// `numStream=2` is required at 4K).
+/// `.vpy` for one XPSNR run: filtered vs the same window unfiltered, at
+/// native resolution (the bench measured there). vs-zip exposes
+/// `XPSNR_Y`/`XPSNR_U`/`XPSNR_V` frame properties; only Y is read. The
+/// call style matches the Auto-Boost scoring (`filters::render_boost_vpy`).
 pub fn probe_qual_vpy(
     source: &Path,
     index: Option<&Path>,
@@ -244,7 +252,7 @@ pub fn probe_qual_vpy(
     lines.push(filter_call.to_string());
     lines.push("if clip.format != ref.format:".to_string());
     lines.push("    clip = clip.resize.Bilinear(format=ref.format)".to_string());
-    lines.push("core.vship.SSIMULACRA2(ref, clip, numStream=2).set_output()".to_string());
+    lines.push("core.vszip.XPSNR(ref, clip, temporal=False).set_output()".to_string());
     lines.push(String::new());
     lines.join("\n")
 }
@@ -398,16 +406,21 @@ pub struct ProbeMeasurements {
     pub png_off: Vec<u64>,
     /// PNG bytes, full-plane sigma 2 = the bench's grain meter.
     pub png_probe: Vec<u64>,
-    /// PNG bytes, luma-only sigma 2 bt 5 (the default recommendation).
+    /// PNG bytes, luma-only sigma 2 bt 5 (the suggested rung on a grainy film).
     pub png_y2: Vec<u64>,
-    /// PNG bytes, luma-only sigma 3 bt 5 (the strong recommendation).
+    /// PNG bytes, luma-only sigma 3 bt 5 (one rung stronger, measured always).
     pub png_y3: Vec<u64>,
-    /// SSIMULACRA2 (0..100, 100 = identical to the unfiltered frame).
-    pub qual_y2: Vec<f64>,
-    pub qual_y3: Vec<f64>,
-    /// The extended ladder (sigma 4/5/6 luma-only, measured only for very
-    /// noisy films with VShip): PNG bytes + SSIMULACRA2. Empty = not
-    /// measured (serde default so pre-ladder cache entries still load).
+    /// XPSNR_Y (dB, higher = closer to the unfiltered frame). Descriptive
+    /// only since 2026-12-19 - see the module header and
+    /// `docs/autofit-verdicts.md`: the dB level follows how grainy the
+    /// source is, so no threshold on it reproduces a human OK/bad line.
+    #[serde(default)]
+    pub xpsnr_y2: Vec<f64>,
+    #[serde(default)]
+    pub xpsnr_y3: Vec<f64>,
+    /// The extended ladder (sigma 4/5/6 luma-only, measured when the grain
+    /// meter is over the very-noisy limit): PNG bytes + XPSNR_Y. Empty =
+    /// not measured (serde default so pre-ladder cache entries load).
     #[serde(default)]
     pub png_y4: Vec<u64>,
     #[serde(default)]
@@ -415,11 +428,11 @@ pub struct ProbeMeasurements {
     #[serde(default)]
     pub png_y6: Vec<u64>,
     #[serde(default)]
-    pub qual_y4: Vec<f64>,
+    pub xpsnr_y4: Vec<f64>,
     #[serde(default)]
-    pub qual_y5: Vec<f64>,
+    pub xpsnr_y5: Vec<f64>,
     #[serde(default)]
-    pub qual_y6: Vec<f64>,
+    pub xpsnr_y6: Vec<f64>,
 }
 
 /// Average PNG shrink of one filtered candidate against the unfiltered
@@ -451,46 +464,43 @@ fn mean(v: &[f64]) -> Option<f64> {
     Some(v.iter().sum::<f64>() / v.len() as f64)
 }
 
-/// Below this shrink the bench says the film is clean: the filter only
-/// costs detail (Riddick: -17 % probe shrink yet +1 % real bitrate; the
-/// bench's calibrated rule was "does not shrink the sample PNGs by
-/// ~8-10 % -> skip the filter", 8 is the conservative end).
-pub const CLEAN_SHRINK_PCT: f64 = 8.0;
-/// A candidate the probe scores under this destroys too much detail
-/// (bench2: sigma 3 full-plane scored 68.5 and lost; the rule the bench
-/// calibrated to reject it).
-pub const QUALITY_MIN: f64 = 75.0;
+/// Below this shrink the film is clean: the filter only costs detail
+/// (bench2: Riddick's probe shrink yet +1 % real bitrate; the bench rule
+/// "does not shrink the sample PNGs by ~8-10 % -> skip", 8 is the
+/// conservative end). The verdict bench raised it to 8.5: the film judged
+/// "no filter at all" (Hope) measures 8.0, the gentlest one wanted
+/// (Endgame) 10.6 - and a wrong clean guess is only a wrong default
+/// button now, the pictures show every strength.
+pub const CLEAN_SHRINK_PCT: f64 = 8.5;
 /// The bench's free temporal upgrade across three titles.
 pub const AUTO_BT: i32 = 5;
 /// At this grain-meter reading the film is not just grainy but VERY
-/// grainy: the probe measures the extended ladder (sigma 4/5/6, PNG sizes
-/// and detail) so [`decide`] can trade detail for the extra bits saved.
-/// On a heavy-grain film a strong luma denoise often pays (user rule
-/// 2026-12-13). Above both measured bench titles (12.8 / 15.1 %), below
-/// genuinely grain-heavy film scans.
-pub const NOISY_EXTEND_PCT: f64 = 18.0;
-/// Hard visual floor of the size trade-off: a ladder rung keeping less
-/// detail than this is never accepted, however many bits it saves.
-pub const QUALITY_FLOOR: f64 = 55.0;
-/// A stronger ladder rung only earns its detail cost when it removes at
-/// least this many more points of frame complexity (PNG shrink) than the
-/// accepted one: on a grain-dominated film, PNG bytes track encoded
-/// bitrate, so these are real percentage points of movie saved.
-pub const TRADEOFF_GAIN_PCT: f64 = 4.0;
+/// noisy: the probe also measures the ladder's top rung (sigma 6), so the
+/// comparison pictures cover every strength worth offering there. The
+/// verdict bench's two very-grainy titles measure 30.8 % (See) and
+/// 40.2 % (synthetic) and wanted the strong rungs; every calmer film
+/// judged there (<= 10.9 %) is fully served by rungs 2..5.
+pub const NOISY_EXTEND_PCT: f64 = 30.0;
+/// vs-zip reports an infinite XPSNR (a bit-identical frame) as a `null`
+/// property; Auto-Boost scores cap every plane at 60 dB (upstream's
+/// `min(score, 60)`, `boost::XPSNR_PLANE_CAP`) - the probe shows the same
+/// cap instead of a hole in the ladder.
+pub const XPSNR_DB_CAP: f64 = 60.0;
 
 /// One measured rung of the sigma ladder: what this strength costs and
-/// what it saves (the size + detail columns the decision is made from).
+/// what it saves (the size + XPSNR columns behind the comparison
+/// pictures).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LadderPoint {
     pub sigma: f64,
     /// Frame complexity removed vs unfiltered (mean PNG shrink, %).
     pub shrink_pct: f64,
-    /// Detail kept (SSIMULACRA2 0..100; None without a VShip score).
+    /// XPSNR_Y (dB, None without a vs-zip score) - descriptive only.
     pub qual: Option<f64>,
 }
 
-/// One compact line for the page and the machine log, the chosen rung
-/// starred: `s2 -13.1% 81/100 | s3 -16.8% 68/100 | s4* -21.5% 58/100`.
+/// One compact line for the page and the machine log, the suggested rung
+/// starred: `s2* -13.1% 43.1dB | s3 -16.8% 41.2dB | s4 -21.5% 39.8dB`.
 pub fn ladder_line(ladder: &[LadderPoint], chosen: f64) -> String {
     ladder
         .iter()
@@ -502,7 +512,7 @@ pub fn ladder_line(ladder: &[LadderPoint], chosen: f64) -> String {
             };
             let q = p
                 .qual
-                .map_or_else(|| "-".to_string(), |v| format!("{v:.0}/100"));
+                .map_or_else(|| "-".to_string(), |v| format!("{v:.1}dB"));
             // Savings show as "-13.1%"; a rung that would ADD complexity
             // (never happens on a grainy film, but the line must lie)
             // shows "+2.4%".
@@ -517,73 +527,69 @@ pub fn ladder_line(ladder: &[LadderPoint], chosen: f64) -> String {
         .join(" | ")
 }
 
-/// What the auto analysis decided (and everything it based it on).
+/// What the auto analysis suggested (and everything it based it on).
+/// Since 2026-12-19 this is a SUGGESTION: the strength that applies is
+/// the user's pick (`chosen`) once they made one from the comparison
+/// pictures.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AutoFitDecision {
-    /// Run FFT3D at all (false = clean film).
+    /// Suggest running FFT3D at all (false = "no denoiser").
     pub denoise: bool,
-    /// 2.0..6.0 when `denoise` (luma-only; the strong rungs 4..6 only win
-    /// through the size trade-off on a very noisy film).
+    /// The suggested strength, 2.0..6.0 when `denoise` (luma-only; always
+    /// the SOFTEST measured rung - the user picks the real one).
     pub sigma: f64,
     /// The grain meter reading (%).
     pub shrink_pct: f64,
-    pub qual_y2: Option<f64>,
-    pub qual_y3: Option<f64>,
-    /// The measured ladder with the size + detail columns (empty for a
-    /// clean film or a probe that measured nothing; serde default so
-    /// decisions cached before the ladder existed still load).
+    /// Mean XPSNR_Y at sigma 2 / 3 in dB (descriptive only - the module
+    /// header says why no rule reads them as a verdict).
+    pub xpsnr_y2: Option<f64>,
+    pub xpsnr_y3: Option<f64>,
+    /// The measured ladder with the size + XPSNR columns (empty only when
+    /// the probe measured nothing; serde default so decisions cached
+    /// before the ladder existed still load).
     #[serde(default)]
     pub ladder: Vec<LadderPoint>,
+    /// The user's pick for this film (`None` = never picked, the
+    /// suggestion stands). `Some(0.0)` = picked "no denoiser".
+    #[serde(default)]
+    pub chosen: Option<f64>,
     /// One human-readable sentence for the Denoise page and the log.
     pub reason: String,
 }
 
-/// The bench rules (see the module header): clean -> skip; grainy ->
-/// luma-only bt 5, sigma 3 while it keeps at least [`QUALITY_MIN`]
-/// detail, sigma 2 otherwise (a failed qual probe falls back to sigma 2
-/// too - the conservative end of the ladder). On top: the size in the
-/// balance. Rungs above sigma 3 (measured only for very noisy films)
-/// climb over the quality bar as long as each step is watchable
-/// ([`QUALITY_FLOOR`]) and saves at least [`TRADEOFF_GAIN_PCT`] more
-/// frame complexity than the accepted rung - the first rung that fails
-/// stops the climb (a still bigger jump would cost more than it pays).
+/// The suggestion rule (see the module header): a film the grain meter
+/// marks clean (<= [`CLEAN_SHRINK_PCT`]) is suggested off, anything else
+/// gets the SOFTEST rung, luma-only `bt=5` - the user tie rule of
+/// 2026-12-19 ("the gentlest strength when several are acceptable").
+/// Everything the probe measured still travels in `ladder` (rungs 2..5,
+/// 6 when the worker measured it): the page renders one 1:1 picture per
+/// rung and the user picks over the pictures - no dB threshold decides
+/// anything anymore, none reproduced the judged verdicts
+/// (`docs/autofit-verdicts.md`).
 pub fn decide(m: &ProbeMeasurements) -> AutoFitDecision {
     let shrink = round1(grain_shrink_pct(m));
     let q = |v: &[f64]| mean(v).map(round1);
     if m.frames.is_empty() || m.png_off.iter().all(|b| *b == 0) {
         return AutoFitDecision {
             denoise: false,
-            sigma: 2.0,
+            sigma: 0.0,
             shrink_pct: shrink,
-            qual_y2: None,
-            qual_y3: None,
+            xpsnr_y2: None,
+            xpsnr_y3: None,
             ladder: Vec::new(),
+            chosen: None,
             reason: "the probe measured nothing - encode without the denoiser".to_string(),
         };
     }
-    if shrink < CLEAN_SHRINK_PCT {
-        return AutoFitDecision {
-            denoise: false,
-            sigma: 2.0,
-            shrink_pct: shrink,
-            qual_y2: q(&m.qual_y2),
-            qual_y3: q(&m.qual_y3),
-            ladder: Vec::new(),
-            reason: format!(
-                "clean film: the test filter only shrinks the sample frames by {shrink}% \
-                 (limit {CLEAN_SHRINK_PCT}%) - FFT3D would cost detail for nothing"
-            ),
-        };
-    }
-    // The ladder from whatever the probe measured (2/3 always; 4..6 only
-    // for a very noisy film with VShip - see the worker).
+    // The ladder from whatever the probe measured (2..5 always; 6 only
+    // over the very-noisy limit - see the worker).
     let mut ladder: Vec<LadderPoint> = Vec::new();
     for (sigma, png, qual) in [
-        (2.0, &m.png_y2, &m.qual_y2),
-        (3.0, &m.png_y3, &m.qual_y3),
-        (4.0, &m.png_y4, &m.qual_y4),
-        (5.0, &m.png_y5, &m.qual_y5),
-        (6.0, &m.png_y6, &m.qual_y6),
+        (2.0, &m.png_y2, &m.xpsnr_y2),
+        (3.0, &m.png_y3, &m.xpsnr_y3),
+        (4.0, &m.png_y4, &m.xpsnr_y4),
+        (5.0, &m.png_y5, &m.xpsnr_y5),
+        (6.0, &m.png_y6, &m.xpsnr_y6),
     ] {
         if let Some(shrink_at) = png_shrink_pct(&m.png_off, png) {
             ladder.push(LadderPoint {
@@ -593,129 +599,101 @@ pub fn decide(m: &ProbeMeasurements) -> AutoFitDecision {
             });
         }
     }
-    let q2 = q(&m.qual_y2);
-    let q3 = q(&m.qual_y3);
-    // Base rung: the bench's rule, strictly between sigma 2 and 3.
-    let Some(base_idx) = ladder
-        .iter()
-        .position(|p| (p.sigma - 3.0).abs() < 0.05 && p.qual.is_some_and(|v| v >= QUALITY_MIN))
-        .or_else(|| ladder.iter().position(|p| (p.sigma - 2.0).abs() < 0.05))
-    else {
-        return AutoFitDecision {
-            denoise: true,
-            sigma: 2.0,
-            shrink_pct: shrink,
-            qual_y2: q2,
-            qual_y3: q3,
-            ladder,
-            reason: format!(
-                "grainy film (-{shrink}% complexity): the PNG probe failed - \
-                 luma-only sigma 2.0 (the safe strength)"
-            ),
-        };
-    };
-    // The size trade-off climb over the extended rungs (sigma > 3 only;
-    // the 2/3 pair keeps the bench's calibrated bar). The walk starts at
-    // the first measured rung above 3 and steps up ONE rung at a time -
-    // even when the base was sigma 2 and rung 3 sat rejected under the
-    // bar, each rung must earn its cost against the rung actually
-    // accepted so far.
-    let mut idx = base_idx;
-    let mut traded = false;
-    let mut j = ladder.iter().position(|p| p.sigma > 3.001);
-    while let Some(k) = j {
-        let worth = ladder[k].qual.is_some_and(|v| v >= QUALITY_FLOOR)
-            && ladder[k].shrink_pct >= ladder[idx].shrink_pct + TRADEOFF_GAIN_PCT;
-        if !worth {
-            break;
-        }
-        idx = k;
-        traded = true;
-        j = (k + 1 < ladder.len()).then_some(k + 1);
-    }
-    let ch = &ladder[idx];
-    let reason = if traded {
-        // Quote the rung the climb departed from, with both numbers.
-        let prev = &ladder[base_idx];
-        format!(
-            "very grainy film (-{shrink}% grain): luma-only sigma {:.1} wins on size - it removes \
-             {:.1}% of the frame complexity (vs {:.1}% at sigma {:.1}) and keeps {:.0}/100 detail \
-             (floor {QUALITY_FLOOR:.0})",
-            ch.sigma,
-            ch.shrink_pct,
-            prev.shrink_pct,
-            prev.sigma,
-            ch.qual.unwrap_or_default()
-        )
-    } else if (ch.sigma - 3.0).abs() < 0.05 {
-        // The bench's standard win: sigma 3 clears the bar and nothing
-        // above it paid its way.
-        format!(
-            "grainy film (-{shrink}% complexity): denoise the luma only, sigma 3.0 - it keeps \
-             {:.0}/100 detail (bar {QUALITY_MIN:.0}), removes {:.1}% of the frame complexity and \
-             saves the most bits at that quality",
-            ch.qual.unwrap_or_default(),
-            ch.shrink_pct
-        )
-    } else {
-        // The safe rung 2: say why 3 did not make it.
-        format!(
-            "grainy film (-{shrink}% complexity): denoise the luma only, sigma 2.0, removing \
-             {:.1}% of the frame complexity{}",
-            ch.shrink_pct,
-            match q3 {
-                Some(v) => format!(
-                    " (sigma 3 would only keep {v:.0}/100 detail, \
-                                        below the bar {QUALITY_MIN:.0})"
-                ),
-                None => " (the detail probe failed - the safe strength)".to_string(),
-            }
-        )
-    };
-    AutoFitDecision {
-        denoise: true,
-        sigma: ch.sigma,
+    let q2 = q(&m.xpsnr_y2);
+    let q3 = q(&m.xpsnr_y3);
+    let out = |denoise: bool, sigma: f64, reason: String| AutoFitDecision {
+        denoise,
+        sigma,
         shrink_pct: shrink,
-        qual_y2: q2,
-        qual_y3: q3,
-        ladder,
+        xpsnr_y2: q2,
+        xpsnr_y3: q3,
+        ladder: ladder.clone(),
+        chosen: None,
         reason,
+    };
+    if shrink <= CLEAN_SHRINK_PCT {
+        return out(
+            false,
+            0.0,
+            format!(
+                "clean film: the test filter only shrinks the sample frames by {shrink}% \
+                 (limit {CLEAN_SHRINK_PCT}%) - FFT3D would cost detail for nothing. The \
+                 pictures below show the strengths anyway if you disagree."
+            ),
+        );
     }
+    let Some(softest) = ladder.iter().find(|p| (p.sigma - 2.0).abs() < 0.05) else {
+        return out(
+            false,
+            0.0,
+            format!(
+                "grainy film (-{shrink}% grain): the probe measured no usable strength - \
+                 encode without the denoiser"
+            ),
+        );
+    };
+    let rung = ladder.len() - 1;
+    out(
+        true,
+        softest.sigma,
+        format!(
+            "grainy film (-{shrink}% grain): suggested luma-only sigma 2.0 (the softest \
+             rung, removes {:.1}% of the frame complexity) - compare the pictures and pick \
+             your strength ({rung} rungs measured, up to sigma {:.0}); your pick is \
+             remembered for this film",
+            softest.shrink_pct, ladder[rung].sigma
+        ),
+    )
 }
 
 fn round1(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
 }
 
-/// Writes the decision into the settings the encode pipeline uses:
-/// luma-only planes, bt 5, no sharpen (the bench's recommendation
-/// exactly). Everything else (block size, GPU id, ...) keeps the user's.
-pub fn apply_decision(d: &AutoFitDecision, denoise: &mut DenoiseSettings) {
-    denoise.enabled = d.denoise;
-    if d.denoise {
-        denoise.sigma = d.sigma;
-        denoise.bt = AUTO_BT;
-        denoise.plane_y = true;
-        denoise.plane_u = false;
-        denoise.plane_v = false;
-        denoise.sharpen = 0.0;
+/// Writes a strength choice into the settings the encode pipeline uses:
+/// luma-only planes, bt 5, no sharpen (the bench's shape exactly).
+/// `Some(sigma)` turns the denoiser on at that strength, `None` (= the
+/// Reference picture, or a clean film) turns it off. Everything else
+/// (block size, GPU id, ...) keeps the user's.
+pub fn apply_choice(sigma: Option<f64>, denoise: &mut DenoiseSettings) {
+    match sigma {
+        Some(sigma) => {
+            denoise.enabled = true;
+            denoise.sigma = sigma;
+            denoise.bt = AUTO_BT;
+            denoise.plane_y = true;
+            denoise.plane_u = false;
+            denoise.plane_v = false;
+            denoise.sharpen = 0.0;
+        }
+        None => denoise.enabled = false,
     }
 }
 
-/// Mean of one numeric property over a `vspipe -j` JSON array
-/// (`[{"_SSIMULACRA2": 82.4, ...}, ...]`); `None` when the property is
+/// Mean of the XPSNR frame property over a `vspipe -j` JSON array
+/// (`[{"XPSNR_Y": 41.2, ...}, ...]`). vs-zip prints a `null` plane for a
+/// bit-identical frame (real infinity): counted as [`XPSNR_DB_CAP`],
+/// exactly like the Auto-Boost scorer. `None` when the property is
 /// nowhere (a plugin failure keeps vspipe exit 0 with odd props, so the
 /// caller must handle it).
-pub fn parse_props_mean(json: &str, key: &str) -> Option<f64> {
+pub fn parse_props_db_mean(json: &str, key: &str) -> Option<f64> {
     let value: serde_json::Value = serde_json::from_str(json).ok()?;
     let items = value.as_array()?;
     let mut sum = 0.0;
     let mut n = 0usize;
     for item in items {
-        if let Some(v) = item.get(key).and_then(|v| v.as_f64()) {
-            sum += v;
-            n += 1;
+        match item.get(key) {
+            Some(serde_json::Value::Null) => sum += XPSNR_DB_CAP,
+            Some(v) => {
+                if let Some(v) = v.as_f64() {
+                    sum += v;
+                } else {
+                    continue;
+                }
+            }
+            None => continue,
         }
+        n += 1;
     }
     (n > 0).then_some(sum / n as f64)
 }
@@ -740,39 +718,45 @@ pub fn representative_frame(picks: &[u64]) -> Option<u64> {
     picks.get(picks.len() / 2).copied()
 }
 
-/// The "too strong" strength to demonstrate beside the choice: one step
-/// above the decision - sigma 3 for the sigma-2 verdict (that IS the
-/// measured below-bar case), sigma 4 for a sigma-3 verdict (never
-/// selectable, pure demonstration).
-pub fn over_sigma(d: &AutoFitDecision) -> f64 {
-    d.sigma + 1.0
-}
-
-/// The filter calls of the two filtered pictures: recommended and too
-/// strong, luma-only bt 5 exactly like `apply_decision`. `None` for a
-/// clean film - the advice is "no denoiser", there is nothing to show.
-pub fn sample_calls(d: &AutoFitDecision) -> Option<(String, String, f64)> {
-    if !d.denoise {
+/// The kinds of pictures a finished probe renders, in order: `"off"`
+/// (the reference) then one per measured ladder rung:
+/// `["off", "s2", "s3", "s4", "s5", "s6"]`. Each kind is both the cache
+/// file suffix (`.sample-s4.ppm`) and the picker key. `None` when the
+/// ladder is empty (nothing was measured - nothing to show).
+pub fn sample_kinds(d: &AutoFitDecision) -> Option<Vec<String>> {
+    if d.ladder.is_empty() {
         return None;
     }
-    let best = fft3d_probe_call(d.sigma, AUTO_BT, true);
-    let over_s = over_sigma(d);
-    let over = fft3d_probe_call(over_s, AUTO_BT, true);
-    Some((best, over, over_s))
+    let mut kinds = vec!["off".to_string()];
+    kinds.extend(d.ladder.iter().map(|p| format!("s{:.0}", p.sigma)));
+    Some(kinds)
+}
+
+/// The strength a picture kind stands for (`"off"` = 0.0, `"s3"` = 3.0) -
+/// the picker's button -> setting map.
+pub fn sample_sigma(kind: &str) -> f64 {
+    kind.strip_prefix('s')
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(0.0)
+}
+
+/// The filter call behind one sample kind (`"off"` = no filter call at
+/// all, else luma-only bt 5 exactly like `apply_choice`).
+pub fn sample_filter_call(kind: &str) -> Option<String> {
+    let sigma = kind.strip_prefix('s')?.parse::<f64>().ok()?;
+    Some(fft3d_probe_call(sigma, AUTO_BT, true))
 }
 
 /// What a finished sample set carries alongside the fit (cached): which
-/// frame, where the crop sits, and how the "too strong" variant scored.
+/// frame, where the crop sits, and which kinds were rendered - the
+/// picture files derive their names from those.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SampleInfo {
     pub frame: u64,
     /// `x, y, w, h` of the crop inside the (user-cropped) frame.
     pub region: [u32; 4],
-    /// Sigma used for the "too strong" picture.
-    pub over_sigma: f64,
-    /// Detail kept at `over_sigma` (None: nothing measured it - sigma 4
-    /// without VShip).
-    pub over_qual: Option<f64>,
+    /// The rendered kinds, in order (see [`sample_kinds`]).
+    pub kinds: Vec<String>,
 }
 
 /// Pick the window of `out` size that best shows grain and detail in one
@@ -865,34 +849,46 @@ mod tests {
     }
 
     #[test]
-    fn the_samples_pair_the_choice_with_one_step_too_strong() {
+    fn the_sample_kinds_cover_the_reference_and_every_measured_rung() {
         let mut d = AutoFitDecision {
             denoise: true,
             sigma: 2.0,
             shrink_pct: 12.8,
-            qual_y2: Some(80.9),
-            qual_y3: Some(68.3),
-            ladder: Vec::new(),
+            xpsnr_y2: Some(43.1),
+            xpsnr_y3: Some(41.1),
+            ladder: vec![
+                LadderPoint {
+                    sigma: 2.0,
+                    shrink_pct: 10.0,
+                    qual: Some(43.1),
+                },
+                LadderPoint {
+                    sigma: 3.0,
+                    shrink_pct: 20.0,
+                    qual: Some(41.1),
+                },
+            ],
+            chosen: None,
             reason: String::new(),
         };
-        let (best, over, over_s) = sample_calls(&d).unwrap();
-        assert!(
-            best.contains("planes=[0]") && best.contains("sigma=2.0"),
-            "{best}"
+        assert_eq!(
+            sample_kinds(&d).unwrap(),
+            ["off".to_string(), "s2".to_string(), "s3".to_string()]
         );
+        assert_eq!(sample_filter_call("off"), None);
+        let s2 = sample_filter_call("s2").unwrap();
         assert!(
-            over.contains("planes=[0]") && over.contains("sigma=3.0"),
-            "{over}"
+            s2.contains("planes=[0]") && s2.contains("sigma=2.0"),
+            "{s2}"
         );
-        assert_eq!(over_s, 3.0);
-        // A sigma-3 verdict demonstrates sigma 4 (never selectable).
-        d.sigma = 3.0;
-        let (_, over, over_s) = sample_calls(&d).unwrap();
-        assert!(over.contains("sigma=4.0"), "{over}");
-        assert_eq!(over_s, 4.0);
-        // Clean film: nothing to show.
-        d.denoise = false;
-        assert!(sample_calls(&d).is_none());
+        let s3 = sample_filter_call("s3").unwrap();
+        assert!(
+            s3.contains("planes=[0]") && s3.contains("sigma=3.0"),
+            "{s3}"
+        );
+        // Nothing measured -> nothing to show (kinds None, never empty).
+        d.ladder.clear();
+        assert!(sample_kinds(&d).is_none());
     }
 
     #[test]
@@ -1139,7 +1135,7 @@ mod tests {
         assert!(!q.contains("std.Crop"), "{q}");
         assert!(q.contains("ref = clip"), "{q}");
         assert!(
-            q.contains("core.vship.SSIMULACRA2(ref, clip, numStream=2).set_output()"),
+            q.contains("core.vszip.XPSNR(ref, clip, temporal=False).set_output()"),
             "{q}"
         );
         // The unfiltered candidate has no filter line.
@@ -1183,47 +1179,50 @@ mod tests {
 
     fn m(shrink_probe: f64, q2: f64, q3: f64) -> ProbeMeasurements {
         // Five frames of off=1000 KB; the probe candidate shrinks by
-        // `shrink_probe` %; quals constant.
+        // `shrink_probe` %; XPSNR_Y constant.
         ProbeMeasurements {
             frames: vec![0, 600, 1200, 1800, 2400],
             png_off: vec![1_000_000; 5],
             png_probe: vec![(1000.0 - shrink_probe * 10.0) as u64 * 1000; 5],
             png_y2: vec![900_000; 5],
             png_y3: vec![800_000; 5],
-            qual_y2: vec![q2; 5],
-            qual_y3: vec![q3; 5],
+            xpsnr_y2: vec![q2; 5],
+            xpsnr_y3: vec![q3; 5],
             ..Default::default()
         }
     }
 
     #[test]
-    fn a_clean_film_skips_the_filter() {
+    fn a_clean_film_is_suggested_off_with_the_pictures_beneath() {
         let d = decide(&m(3.0, 90.0, 80.0));
         assert!(!d.denoise);
         assert!(d.reason.contains("clean film"), "{}", d.reason);
-        // Right below the bar: still clean; clearly above: grainy. (The
-        // exact boundary is not tested: byte sizes make the meter a
-        // float, and the rule's whole point is a soft threshold.)
-        assert!(!decide(&m(CLEAN_SHRINK_PCT - 0.1, 90.0, 80.0)).denoise);
+        // The ladder is still measured: the clean verdict is a default
+        // button, not a locked door - the pictures underneath let a
+        // borderline reading be overruled by the user.
+        assert_eq!(d.ladder.len(), 2);
+        // The film judged "no filter at all" measured 8.0 on the bench;
+        // the gentlest one wanted measured 10.6 - the boundary sits
+        // between the two.
+        assert!(!decide(&m(CLEAN_SHRINK_PCT, 90.0, 80.0)).denoise);
         assert!(decide(&m(CLEAN_SHRINK_PCT + 0.5, 90.0, 80.0)).denoise);
     }
 
     #[test]
-    fn grainy_film_picks_sigma3_while_it_stays_above_the_bar() {
-        let d = decide(&m(15.0, 92.0, 82.0));
+    fn a_grainy_film_is_suggested_the_softest_rung_whatever_scores_say() {
+        // The dB level used to pick between sigma 2 and 3: the verdict
+        // bench (docs/autofit-verdicts.md) proved no threshold reproduces
+        // the judged strengths, so the suggestion is the softest rung and
+        // the user picks over the comparison pictures.
+        let d = decide(&m(15.0, 50.0, 30.0));
         assert!(d.denoise);
-        assert_eq!(d.sigma, 3.0);
-        // sigma 3 under the bar drops to sigma 2, with the reason.
-        let d = decide(&m(15.0, 85.0, 74.9));
         assert_eq!(d.sigma, 2.0);
-        assert!(d.reason.contains("below the bar"), "{}", d.reason);
-        // And a failed sigma-3 probe falls back to sigma 2 safely.
-        let mut mm = m(15.0, 85.0, 82.0);
-        mm.qual_y3.clear();
-        let d = decide(&mm);
-        assert_eq!(d.sigma, 2.0);
-        assert!(d.reason.contains("probe failed"), "{}", d.reason);
-        assert_eq!(d.qual_y3, None);
+        assert!(d.reason.contains("softest"), "{}", d.reason);
+        // The measured XPSNR columns travel along (descriptive).
+        assert_eq!(d.xpsnr_y2, Some(50.0));
+        assert_eq!(d.xpsnr_y3, Some(30.0));
+        // Nobody picked yet: the suggestion stands.
+        assert_eq!(d.chosen, None);
     }
 
     #[test]
@@ -1234,69 +1233,29 @@ mod tests {
     }
 
     /// The m() helper's ladder: sigma 2 removes 10 %, sigma 3 removes
-    /// 20 %; extend it with the very-noisy rungs for these tests.
+    /// 20 %; extend it with the top rungs for these tests.
     fn extended_ladder(q4: f64, q5: f64, q6: f64) -> ProbeMeasurements {
-        let mut mm = m(20.0, 88.0, 70.0); // 3 misses the bar -> base sigma 2
-        mm.png_y4 = vec![838_000; 5]; // -16.2% (over rung 2's -10: +6.2)
-        mm.qual_y4 = vec![q4; 5];
-        mm.png_y5 = vec![807_000; 5]; // -19.3% (over rung 4: +3.1 only)
-        mm.qual_y5 = vec![q5; 5];
+        let mut mm = m(20.0, 88.0, 70.0);
+        mm.png_y4 = vec![838_000; 5]; // -16.2%
+        mm.xpsnr_y4 = vec![q4; 5];
+        mm.png_y5 = vec![807_000; 5]; // -19.3%
+        mm.xpsnr_y5 = vec![q5; 5];
         mm.png_y6 = vec![780_000; 5]; // -22.0%
-        mm.qual_y6 = vec![q6; 5];
+        mm.xpsnr_y6 = vec![q6; 5];
         mm
     }
 
     #[test]
-    fn size_wins_over_the_bar_when_the_extra_rungs_pay() {
+    fn every_measured_rung_lands_in_the_ladder_and_the_suggestion_stays_soft() {
+        // The picker's pictures are built from the measured ladder - all
+        // five rungs travel in it, whatever the dB columns say (no
+        // automatic climb since the verdict bench, 2026-12-19).
         let d = decide(&extended_ladder(60.0, 57.0, 56.0));
-        // Rung 4: 60/100 above the floor, +6.2 points of size -> accepted.
-        // Rung 5: only +3.1 (< 4) -> the climb stops at 4.
-        assert_eq!(d.sigma, 4.0);
-        assert!(d.reason.contains("wins on size"), "{}", d.reason);
-        assert!(d.reason.contains("luma"), "{}", d.reason);
         assert_eq!(d.ladder.len(), 5);
-        // Under the visual floor, even a big gain never wins.
-        let d = decide(&extended_ladder(54.9, 57.0, 56.0));
         assert_eq!(d.sigma, 2.0);
-        // A gain below TRADEOFF_GAIN_PCT (here +3.6) stays too.
-        let mut mm = extended_ladder(60.0, 57.0, 56.0);
-        mm.png_y4 = vec![864_000; 5];
-        assert_eq!(decide(&mm).sigma, 2.0);
-    }
-
-    #[test]
-    fn the_climb_never_jumps_over_a_rung_it_rejected() {
-        // If rung 4 fails, rung 5/6 are not even considered (each step
-        // must earn its own cost).
-        let d = decide(&extended_ladder(50.0, 74.0, 74.0));
-        assert_eq!(d.sigma, 2.0);
-    }
-
-    #[test]
-    fn a_rejected_sigma3_does_not_block_the_size_climb() {
-        // Very noisy film: rung 3 misses the 75 bar (base = sigma 2) but
-        // rung 4 keeps 74/100 AND saves 20 points - the climb starts at
-        // the first rung above 3 and weighs it against the ACCEPTED rung.
-        let mut mm = m(20.0, 88.0, 60.0); // rung 3: -20% size, 60/100
-        mm.png_y4 = vec![700_000; 5]; // -30%
-        mm.qual_y4 = vec![74.0; 5];
-        let d = decide(&mm);
-        assert_eq!(d.sigma, 4.0);
-        assert!(d.reason.contains("wins on size"), "{}", d.reason);
-        assert!(d.reason.contains("at sigma 2.0"), "{}", d.reason);
-    }
-
-    #[test]
-    fn the_ladder_line_shows_size_detail_and_the_choice() {
-        let d = decide(&m(15.0, 92.0, 82.0));
         assert_eq!(
             ladder_line(&d.ladder, d.sigma),
-            "s2 -10.0% 92/100 | s3* -20.0% 82/100"
-        );
-        let d = decide(&extended_ladder(60.0, 57.0, 56.0));
-        assert_eq!(
-            ladder_line(&d.ladder, d.sigma),
-            "s2 -10.0% 88/100 | s3 -20.0% 70/100 | s4* -16.2% 60/100 | s5 -19.3% 57/100 | s6 -22.0% 56/100"
+            "s2* -10.0% 88.0dB | s3 -20.0% 70.0dB | s4 -16.2% 60.0dB | s5 -19.3% 57.0dB | s6 -22.0% 56.0dB"
         );
     }
 
@@ -1309,41 +1268,43 @@ mod tests {
     }
 
     #[test]
-    fn a_decision_becomes_exactly_the_bench_settings() {
-        let mut d = decide(&m(20.0, 92.0, 82.0));
-        d.sigma = 3.0;
+    fn a_choice_becomes_exactly_the_bench_settings() {
         // Old manual values that must be reset by the apply.
         let mut denoise = DenoiseSettings {
             sharpen: 1.5,
             plane_u: true,
             ..Default::default()
         };
-        apply_decision(&d, &mut denoise);
+        apply_choice(Some(3.0), &mut denoise);
         assert!(denoise.enabled);
         assert_eq!(denoise.sigma, 3.0);
         assert_eq!(denoise.bt, AUTO_BT);
         assert!(denoise.plane_y && !denoise.plane_u && !denoise.plane_v);
         assert_eq!(denoise.sharpen, 0.0);
 
-        let clean = decide(&m(2.0, 90.0, 80.0));
+        // The Reference picture (or a clean film): the off switch.
         let mut denoise = DenoiseSettings {
             enabled: true,
             ..Default::default()
         };
-        apply_decision(&clean, &mut denoise);
+        apply_choice(None, &mut denoise);
         assert!(!denoise.enabled);
     }
 
     #[test]
-    fn vspipe_props_json_averages_the_scored_frames() {
+    fn xpsnr_props_average_the_frames_with_the_null_cap() {
         // Shape of `vspipe -j out.json x.vpy` output (one object/frame).
-        let json = r#"[{"_SSIMULACRA2": 82.4, "x": 1},
-                      {"_SSIMULACRA2": 83.6},
+        // vs-zip prints `null` for a bit-identical frame (real infinity):
+        // counted as XPSNR_DB_CAP, exactly like the Auto-Boost scorer.
+        let json = r#"[{"XPSNR_Y": 41.2, "XPSNR_U": 44.0},
+                      {"XPSNR_Y": 41.4},
+                      {"XPSNR_Y": null},
                       {"_OTHER": 1.0}]"#;
-        let v = parse_props_mean(json, "_SSIMULACRA2").unwrap();
-        assert!((v - 83.0).abs() < 1e-9, "{v}");
-        assert!(parse_props_mean("[]", "_SSIMULACRA2").is_none());
-        assert!(parse_props_mean("not json", "_SSIMULACRA2").is_none());
-        assert!(parse_props_mean(json, "_MISSING").is_none());
+        let v = parse_props_db_mean(json, "XPSNR_Y").unwrap();
+        let expect = (41.2 + 41.4 + XPSNR_DB_CAP) / 3.0;
+        assert!((v - expect).abs() < 1e-9, "{v}");
+        assert!(parse_props_db_mean("[]", "XPSNR_Y").is_none());
+        assert!(parse_props_db_mean("not json", "XPSNR_Y").is_none());
+        assert!(parse_props_db_mean(json, "XPSNR_MISSING").is_none());
     }
 }
