@@ -135,12 +135,27 @@ impl EssenCoderApp {
                         // user's pick for this film, else the suggestion.
                         let active = d.chosen.unwrap_or(if d.denoise { d.sigma } else { 0.0 });
                         if !d.ladder.is_empty() {
-                            // The columns behind the pictures (PNG bytes =
-                            // bitrate proxy; XPSNR dB, descriptive only).
+                            // The columns behind the pictures. Both numbers
+                            // are DESCRIPTIVE (docs/autofit-verdicts.md):
+                            // the % is measured lossless PNG bytes (a
+                            // bitrate proxy), the dB is the distance to the
+                            // unfiltered frame - neither ranks films.
                             ui.weak(format!(
-                                "measured rungs (complexity removed / XPSNR): {}",
+                                "measured rungs (PNG size saved / XPSNR): {}",
                                 af::ladder_line(&d.ladder, active)
-                            ));
+                            ))
+                            .on_hover_text(
+                                "PNG size saved: how much smaller the test frames are as\n\
+                                 lossless PNGs after the filter - the bytes an encoder\n\
+                                 would have to describe (a bitrate proxy, measured).\n\
+                                 XPSNR: how far the filtered frame sits from the\n\
+                                 unfiltered one, in dB. Higher = closer. It is NOT a\n\
+                                 quality score and has no good threshold: measured on\n\
+                                 judged films, Ghostbusters (looked bad) scored 41.3 dB\n\
+                                 and Endgame (looked good) 41.1 dB at the same strength.\n\
+                                 On a grainy film every denoise lowers it - the eye\n\
+                                 decides, the numbers only decorate.",
+                            );
                         }
                         ui.horizontal(|ui| {
                             if ui
@@ -230,20 +245,24 @@ impl EssenCoderApp {
                                                 String::new,
                                                 |p| format!(" (-{:.0}%)", p.shrink_pct),
                                             );
-                                            (
-                                                format!("sigma {sigma:.1}{size_txt}"),
-                                                format!(
-                                                    "FFT3D luma-only sigma {sigma:.1} (bt 5){}",
-                                                    point.map_or_else(
-                                                        String::new,
-                                                        |p| format!(
-                                                            " - removes {:.1}% of the frame \
-                                                             complexity",
-                                                            p.shrink_pct
-                                                        )
-                                                    )
-                                                )
-                                            )
+                                            let mut tip =
+                                                format!("FFT3D luma-only sigma {sigma:.1} (bt 5)");
+                                            if let Some(p) = point {
+                                                tip.push_str(&format!(
+                                                    "\nPNG size saved: the test frames' lossless \
+                                                     PNGs\nmeasure {:.1}% smaller - the bytes an \
+                                                     encoder\nhas to describe.",
+                                                    p.shrink_pct
+                                                ));
+                                            }
+                                            tip.push_str(
+                                                "\nXPSNR (the dB column above): how far the \
+                                                 filtered\nframe sits from the unfiltered one - \
+                                                 it says HOW\nMUCH changed, not whether it looks \
+                                                 good. There is\nno good dB value: judged films \
+                                                 measured 0.2 dB\napart the wrong way round.",
+                                            );
+                                            (format!("sigma {sigma:.1}{size_txt}"), tip)
                                         };
                                         if ui
                                             .selectable_label(sel == i, &name)
@@ -262,13 +281,16 @@ impl EssenCoderApp {
                                     let sigma = af::sample_sigma(kind);
                                     match d.ladder.iter().find(|p| (p.sigma - sigma).abs() < 0.05) {
                                         Some(p) => format!(
-                                            "FFT3D luma-only sigma {:.1} - removes {:.1}% of the \
-                                             frame complexity{} (what Apply writes)",
+                                            "FFT3D luma-only sigma {:.1} - the test frames' PNG \
+                                             size drops {:.1}%{} (what Apply writes)",
                                             p.sigma,
                                             p.shrink_pct,
                                             p.qual.map_or_else(
                                                 String::new,
-                                                |q| format!(", XPSNR {q:.1} dB")
+                                                |q| format!(
+                                                    ", XPSNR {q:.1} dB (distance to the raw \
+                                                     frame - descriptive)"
+                                                )
                                             ),
                                         ),
                                         None => format!(

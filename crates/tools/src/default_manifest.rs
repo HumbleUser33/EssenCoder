@@ -83,9 +83,21 @@ pub const DEFAULT_MANIFEST_JSON: &str = r#"{
 }
 "#;
 
+/// Tools a previous EssenCoder shipped and a later version dropped. Their
+/// manifest rows are removed from existing installs (the update function
+/// never deletes unknown ids - a hand-edited manifest stays untouched).
+/// The tool's own install folder goes too: it is app-managed (the updater
+/// wrote it), and with the row gone it would only sit there invisible.
+const RETIRED_TOOLS: &[(&str, &str)] = &[
+    // v0.6.6: the GPU SSIMULACRA2 metric lost its last user (the Denoise
+    // analysis now measures size + XPSNR, docs/autofit-verdicts.md).
+    ("vship", "vship"),
+];
+
 /// Writes the default manifest only if none exists. Never overwrites a
 /// manifest the user may have edited, but does append default tools that
-/// appeared in a newer app version (existing entries are left untouched).
+/// appeared in a newer app version (existing entries are left untouched)
+/// and removes the retired ones.
 pub fn ensure_default_manifest(path: &Path) -> anyhow::Result<()> {
     if !path.exists() {
         if let Some(parent) = path.parent() {
@@ -104,7 +116,16 @@ pub fn ensure_default_manifest(path: &Path) -> anyhow::Result<()> {
             added = true;
         }
     }
-    if added {
+    let mut removed = false;
+    for (id, folder) in RETIRED_TOOLS {
+        if tools.remove(*id).is_some() {
+            removed = true;
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::remove_dir_all(dir.join(folder));
+            }
+        }
+    }
+    if added || removed {
         let merged = essencoder_core::ToolManifest {
             schema_version: current.schema_version,
             tools,
@@ -136,5 +157,70 @@ mod tests {
         // an existing user's manifest keeps what it had, the real gate is
         // the mux itself, which keeps the video and warns.)
         assert!(!mkvmerge.optional);
+        // The shipped manifest must not name a retired tool (the migration
+        // would be pointless, and the pins test forbids the pins table).
+        assert!(!m.tools.contains_key("vship"));
+    }
+
+    #[test]
+    fn ensure_manifest_removes_retired_rows_and_keeps_the_rest() {
+        // An install from before v0.6.6: a vship row, a hand-added custom
+        // row, and the updater's tools\vship folder on disk.
+        let root = std::env::temp_dir().join("essencoder-manifest-retire");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("vship")).unwrap();
+        std::fs::write(root.join("vship").join("libvship.dll"), b"not a dll").unwrap();
+        let path = root.join("manifest.json");
+        std::fs::write(
+            &path,
+            r#"{
+  "schema_version": 1,
+  "tools": {
+    "svt-av1": {
+      "display_name": "SVT-AV1 (old)",
+      "repo": "someone/old",
+      "binaries": ["SvtAv1EncApp.exe"],
+      "optional": false,
+      "asset_glob": "*.tar.xz",
+      "variant_hints": [],
+      "install_dir": "svt-av1",
+      "version_args": ["--version"]
+    },
+    "vship": {
+      "display_name": "VShip (GPU SSIMULACRA2)",
+      "repo": "codeberg:Line-fr/Vship",
+      "binaries": ["libvship.dll"],
+      "optional": true,
+      "asset_glob": "*.zip",
+      "variant_hints": [],
+      "install_dir": "vship",
+      "version_args": []
+    },
+    "my-tool": {
+      "display_name": "My hand-added tool",
+      "repo": "someone/else",
+      "binaries": ["my.exe"],
+      "optional": true,
+      "asset_glob": "*.zip",
+      "variant_hints": [],
+      "install_dir": "my-tool",
+      "version_args": []
+    }
+  }
+}"#,
+        )
+        .unwrap();
+        ensure_default_manifest(&path).unwrap();
+        let m = essencoder_core::ToolManifest::load(&path).unwrap();
+        // Retired: the row is gone AND its updater-managed folder.
+        assert!(!m.tools.contains_key("vship"), "vship row must be gone");
+        assert!(!root.join("vship").exists(), "the vship folder must go too");
+        // Hand-edited values survive untouched (the old display name stays).
+        assert_eq!(m.tools["svt-av1"].display_name, "SVT-AV1 (old)");
+        // Unknown (custom) ids are NOT retired tools - they stay.
+        assert!(m.tools.contains_key("my-tool"));
+        // New defaults appeared as before.
+        assert!(m.tools.contains_key("mkvmerge"));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
