@@ -1022,6 +1022,17 @@ pub(crate) fn spawn_worker(
             // gets its own bar (and Cancel, `run_prep_tool`): on a big file
             // that first index is real minutes, and a frozen bar there used
             // to look like a hang.
+            // Never two builders on one `.lwi`: if the Video page's
+            // pre-warm of this source is still running, wait for it. A
+            // finished pre-warm means the index exists, so this
+            // preflight stays only the usual warm check.
+            if !super::index_prewarm::wait_for_prewarm(&source, &cancel, |line| {
+                send(WorkerEvent::EncodeLine(line))
+            }) {
+                clean_dyn_temps(&dyn_temps);
+                fail_cancelled("the source-index pre-warm", &output);
+                return;
+            }
             let index_first_run = !lsmas_index_file(&source).is_some_and(|p| p.exists());
             if let Some(idx) = lsmas_index_file(&source) {
                 send(WorkerEvent::EncodeLine(format!(

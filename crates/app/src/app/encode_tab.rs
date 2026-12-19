@@ -1010,7 +1010,11 @@ impl EssenCoderApp {
     }
 
     /// Called from the event drain for probe results.
-    pub(super) fn handle_probe(&mut self, result: Result<Box<VideoInfo>, String>) {
+    pub(super) fn handle_probe(
+        &mut self,
+        result: Result<Box<VideoInfo>, String>,
+        ctx: &egui::Context,
+    ) {
         match result {
             Ok(info) => {
                 self.encode.probe_error = None;
@@ -1071,8 +1075,18 @@ impl EssenCoderApp {
                     self.encode.audio_pass.error = None;
                     self.encode.audio_pass.label.clear();
                 }
+                // Pre-warm the shared LSMAS index in the background (its
+                // row is on the Video page): on a long film that is real
+                // minutes off the first encode's preflight. No-op when a
+                // warm index exists, VapourSynth is missing, or the
+                // source is a .vpy (no LSMAS in that chain).
+                let frame_total = info.frame_count.filter(|n| *n > 0);
+                let prewarm_source = self.encode.source.clone();
                 self.encode.info = Some(*info);
                 self.push_log("source probed");
+                if let Some(source) = prewarm_source {
+                    super::index_prewarm::start_for_source(source, frame_total, &self.tx, ctx);
+                }
             }
             Err(error) => {
                 self.encode.probe_error = Some(format!("probe failed: {error}"));

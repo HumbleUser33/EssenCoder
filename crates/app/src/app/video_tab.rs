@@ -8,6 +8,7 @@ use eframe::egui;
 use essencoder_core::encode::Container;
 use essencoder_core::probe::{Track, VideoInfo};
 
+use super::index_prewarm;
 use super::page_paths::default_output;
 use super::progress_ui::fmt_secs;
 use super::vs_probe::probe_ffprobe;
@@ -56,6 +57,9 @@ impl EssenCoderApp {
                 });
                 if let Some(err) = &self.encode.probe_error {
                     ui.colored_label(theme::danger(), err);
+                }
+                if let Some(src) = &self.encode.source {
+                    index_row(ui, src);
                 }
                 let Some(info) = &self.encode.info else {
                     ui.weak(
@@ -131,6 +135,10 @@ impl EssenCoderApp {
         self.encode.crop.msg = None;
         self.encode.crop.pan_x = 0.5;
         self.encode.crop.pan_y = 0.5;
+        // The source-index pre-warm belongs to the previous film (its
+        // `.lwi` is for another file): stop a running one. Its thread
+        // removes any partial index the killed child left behind.
+        index_prewarm::stop_current();
         self.encode.source = Some(path.clone());
         self.encode.info = None;
         self.encode.mkv_tracks = None;
@@ -469,4 +477,73 @@ fn fmt_size(bytes: Option<u64>) -> String {
     } else {
         format!("{:.0} KB", b / 1024.0)
     }
+}
+
+/// The shared LSMAS source index of the loaded film and its background
+/// pre-warm: a real percent/fps/ETA bar while building (with Cancel),
+/// "ready" when warm, and an honest plain line when nothing will build
+/// it automatically (no VapourSynth, or the pre-warm was stopped).
+fn index_row(ui: &mut egui::Ui, source: &Path) {
+    let slot = index_prewarm::active_slot().filter(|s| s.source() == source);
+    ui.horizontal(|ui| {
+        ui.label("Source index:").on_hover_text(
+            "EssenCoder builds the shared LSMAS source index in the \
+                 background when a film is opened, so the first encode \
+                 starts at full speed. Every later run reuses it; it is \
+                 cleared on the Tools page.",
+        );
+        match slot {
+            Some(slot) if !slot.done() => {
+                let st = slot.row();
+                if st.percent > 0 {
+                    ui.add(
+                        egui::ProgressBar::new(st.percent as f32 / 100.0)
+                            .desired_width(140.0)
+                            .text(format!("{}%", st.percent)),
+                    );
+                } else {
+                    ui.weak("starting...");
+                }
+                let mut bits: Vec<String> = Vec::new();
+                if let (Some(done), Some(total)) = (st.frames_done, st.frames_total) {
+                    bits.push(format!("{done} / {total}"));
+                }
+                if st.fps > 0.5 {
+                    bits.push(format!("{:.0} fps", st.fps));
+                }
+                if let Some(eta) = st.eta_secs {
+                    bits.push(format!("ETA {}", fmt_secs(eta)));
+                }
+                ui.weak(bits.join("  "));
+                if ui.button("Cancel").clicked() {
+                    slot.request_cancel();
+                }
+                // Percent lines are minutes apart on a slow disk; the
+                // ETA and the bar must still move between them.
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(1000));
+            }
+            Some(slot) => {
+                match slot.row().finished {
+                    Some(Ok(_)) => ui.weak("ready"),
+                    Some(Err(ref why)) if why == "cancelled" => {
+                        ui.weak("cancelled - the first encode will build it")
+                    }
+                    Some(Err(why)) => {
+                        ui.colored_label(theme::warning(), format!("pre-warm failed: {why}"))
+                    }
+                    None => ui.weak("ready"),
+                };
+            }
+            None => {
+                if super::lsmas_index_file(source).is_some_and(|p| p.exists()) {
+                    ui.weak("ready");
+                } else if super::vapoursynth_paths().is_none() {
+                    ui.weak("not started - VapourSynth is not installed (Tools page)");
+                } else {
+                    ui.weak("will be built at the first encode");
+                }
+            }
+        };
+    });
 }

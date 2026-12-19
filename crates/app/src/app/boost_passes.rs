@@ -234,6 +234,13 @@ fn index_prime(
     vpy: &Path,
     quiet: bool,
 ) -> Result<std::process::Output, String> {
+    // Never two builders on one `.lwi`: the Video page may be
+    // pre-warming this very source - let it finish first.
+    if !super::index_prewarm::wait_for_prewarm(ctx.source, ctx.cancel, |line| {
+        (ctx.send)(WorkerEvent::EncodeLine(line))
+    }) {
+        return Err(CANCELLED.to_string());
+    }
     let first_run = !super::vs_probe::lsmas_index_file(ctx.source).is_some_and(|p| p.exists());
     (ctx.send)(WorkerEvent::EncodeProgress(if first_run {
         essencoder_core::progress::stage_start_first_run(0, ProgressStage::Indexing)

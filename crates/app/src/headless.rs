@@ -9,7 +9,9 @@
 //! Also hosts `--autofit <source>`: runs the auto FFT3D fitting probe
 //! (`app::autofit_pass`) synchronously and prints the verdict, for the
 //! `test-autofit.ps1` end-to-end script. And `--crop-detect <source>`:
-//! runs the Crop page's black-bar detection, for `test-crop.ps1`.
+//! runs the Crop page's black-bar detection, for `test-crop.ps1`. And
+//! `--index-prewarm <source>`: builds the shared LSMAS source index, for
+//! the pre-warm checks.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -568,4 +570,55 @@ fn print_audio_gain(l: &essencoder_core::encode::Loudness, t: &essencoder_core::
         ));
     }
     println!("   {}", parts.join("  |  "));
+}
+
+/// `--index-prewarm <source>`: build the shared LSMAS `.lwi` exactly as
+/// the Video page's background pre-warm does, synchronously and with no
+/// window (end-to-end scripts): cold build, an interrupted partial, the
+/// warm re-run. Prints `INDEX ready frames=N seconds=X path=...` /
+/// `INDEX already-ready path=...` / `INDEX failed: ...`.
+pub(crate) fn run_index_prewarm(source: &Path) -> i32 {
+    let Some(index_path) = crate::app::lsmas_index_file(source) else {
+        eprintln!(
+            "error: no index path for {} (is it a readable file?)",
+            source.display()
+        );
+        return 2;
+    };
+    let Some((vspipe, vs_root)) = crate::app::vapoursynth_paths() else {
+        eprintln!("error: VapourSynth (vspipe) is not installed");
+        return 2;
+    };
+    if index_path.exists() {
+        // Do not trust the mere existence: a killed pre-warm can leave a
+        // partial file (a hard process kill skips the cleanup). Running
+        // the check anyway costs about a second when the index is truly
+        // warm, and lets LSMAS reject + rebuild a partial one right here
+        // - so an `INDEX ready` verdict always follows a real read.
+        println!(
+            "INDEX file present, verifying with vspipe: {}",
+            index_path.display()
+        );
+    }
+    let t = std::time::Instant::now();
+    let result = crate::app::index_prewarm::run_blocking(
+        source.to_path_buf(),
+        index_path.clone(),
+        vspipe,
+        vs_root,
+    );
+    match result {
+        Ok(frames) => {
+            println!(
+                "INDEX ready frames={frames} seconds={:.1} path={}",
+                t.elapsed().as_secs_f64(),
+                index_path.display()
+            );
+            0
+        }
+        Err(why) => {
+            eprintln!("INDEX failed: {why}");
+            1
+        }
+    }
 }

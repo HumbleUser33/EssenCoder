@@ -762,6 +762,11 @@ pub(crate) fn run(
     if !req.fft3d_dll.is_file() {
         return Err("FFT3dNeoCL (the FFT3D plugin) is not installed - use the Tools page".into());
     }
+    // Never two builders on one `.lwi`: wait out the Video page's
+    // pre-warm of this source before the probe's own `vspipe` steps.
+    if !super::index_prewarm::wait_for_prewarm(&req.source, &req.cancel, |_| {}) {
+        return Err("cancelled".to_string());
+    }
     let slot = PidSlot {
         pids: &req.pids,
         cancel: &req.cancel,

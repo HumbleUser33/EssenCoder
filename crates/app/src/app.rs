@@ -13,6 +13,7 @@ mod encode_worker;
 mod grain_pass;
 mod grain_tab;
 mod hdr_extract;
+pub(crate) mod index_prewarm;
 mod muxing_tab;
 mod page_paths;
 mod prep;
@@ -69,6 +70,9 @@ pub enum WorkerEvent {
     CropDetect(Result<Option<essencoder_core::crop::CropSettings>, String>),
     /// One decoded full-frame preview.
     CropPreview(Result<essencoder_core::crop::CroppedFrame, String>),
+    /// The source-index pre-warm printed a new percent line: repaint only,
+    /// the Video page row reads the live state from the pre-warm slot.
+    PrewarmProgress,
     EncodeLine(String),
     /// Exact command line of the final pass (for the "Command line" block).
     CommandLine(String),
@@ -719,10 +723,11 @@ impl EssenCoderApp {
                     self.scan_busy = false;
                     self.push_log("scanned tools/ folder");
                 }
-                WorkerEvent::Probe(result) => self.handle_probe(result),
+                WorkerEvent::Probe(result) => self.handle_probe(result, ctx),
                 WorkerEvent::MkvIdentify(tracks) => self.encode.mkv_tracks = Some(tracks),
                 WorkerEvent::CropDetect(result) => self.handle_crop_detect(result),
                 WorkerEvent::CropPreview(result) => self.handle_crop_preview(result),
+                WorkerEvent::PrewarmProgress => {}
                 WorkerEvent::AutofitProgress { done, total, label } => {
                     self.handle_autofit_progress(done, total, label);
                 }
@@ -973,6 +978,46 @@ mod tests {
         assert_eq!(app.section, Section::Muxing);
         assert!(!app.open_page("nope"));
         assert_eq!(app.section, Section::Muxing, "a bad name keeps the page");
+    }
+
+    /// The Video page's source-index row must render every state without
+    /// a window: building (bar + fps + ETA + Cancel), pre-warmed ready,
+    /// a failed pre-warm, and a cancelled one - the states a user can
+    /// catch the moment a movie opens.
+    #[test]
+    fn video_page_renders_source_index_states() {
+        let src = std::path::PathBuf::from("Z:\\essencoder-prewarm-render-test.mkv");
+        let cases = vec![
+            (43u8, 812.5f64, None),
+            (100, 812.5, Some(Ok(266_165u64))),
+            (
+                12,
+                0.0,
+                Some(Err("the indexer stopped reporting (gave up)".to_string())),
+            ),
+            (7, 0.0, Some(Err("cancelled".to_string()))),
+        ];
+        for (percent, fps, finished) in cases {
+            let _slot = index_prewarm::install_test_slot(&src, percent, fps, finished);
+            let mut app = EssenCoderApp::default();
+            app.encode.source = Some(src.clone());
+            let ctx = crate::theme::test_context();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 700.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let ctx = ui.ctx().clone();
+                egui::CentralPanel::default().show(ui, |ui| {
+                    app.page(ui, &ctx, Section::Video);
+                });
+            });
+            out.textures_delta.clear();
+        }
+        index_prewarm::stop_current();
     }
 
     /// The Encode page must end at the bottom of the window, never past it:

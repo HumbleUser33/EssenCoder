@@ -451,6 +451,36 @@ pub fn set_below_normal_priority(child: &std::process::Child) {
     }
 }
 
+/// [`set_below_normal_priority`] for a child whose `Child` handle the
+/// caller never holds - only the pid, reported by the spawn hook of the
+/// cancellable runners (the source-index pre-warm). Best effort like the
+/// handle version; returns whether the class actually changed.
+pub fn set_below_normal_priority_pid(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{
+            OpenProcess, SetPriorityClass, BELOW_NORMAL_PRIORITY_CLASS, PROCESS_SET_INFORMATION,
+        };
+        // SAFETY: standard OpenProcess/SetPriorityClass pair; the handle
+        // is closed right after and every failure leaves the child as it
+        // was (best effort).
+        unsafe {
+            let Ok(handle) = OpenProcess(PROCESS_SET_INFORMATION, false, pid) else {
+                return false;
+            };
+            let ok = SetPriorityClass(handle, BELOW_NORMAL_PRIORITY_CLASS).is_ok();
+            let _ = CloseHandle(handle);
+            ok
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
 /// True when the pid still names a live process. Used to sweep temp
 /// folders left behind by killed runs (a killed process never runs its
 /// cleanup). A recycled pid answers alive: harmless, callers only sweep

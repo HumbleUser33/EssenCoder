@@ -37,6 +37,9 @@ fn main() -> eframe::Result {
         println!("  EssenCoder.exe --headless <jobs.json> [--cancel-after <secs>]");
         println!("      run one queued job with no window (tests, batches)");
         println!("      exit code: 0 ok, 1 failure, 2 usage error, 3 cancelled");
+        println!("  EssenCoder.exe --index-prewarm <file>");
+        println!("      build the shared LSMAS source index (the Video page's");
+        println!("      background pre-warm) with no window - for the test scripts");
         std::process::exit(0);
     }
 
@@ -120,6 +123,17 @@ fn main() -> eframe::Result {
             .and_then(|p| args.get(p + 1))
             .and_then(|v| v.parse::<u32>().ok());
         std::process::exit(headless::run_audio_gain(Path::new(path), only));
+    }
+
+    // `--index-prewarm <source>`: build the shared LSMAS source index with
+    // no window - the Video page's background pre-warm run synchronously,
+    // for the end-to-end scripts (prints INDEX ...).
+    if let Some(pos) = args.iter().position(|arg| arg == "--index-prewarm") {
+        let Some(path) = args.get(pos + 1) else {
+            eprintln!("usage: EssenCoder --index-prewarm <source>");
+            std::process::exit(2);
+        };
+        std::process::exit(headless::run_index_prewarm(Path::new(path)));
     }
 
     // `--page <name>`: which sidebar page to open on (see Section::from_name).
