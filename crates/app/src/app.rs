@@ -283,9 +283,10 @@ pub struct EssenCoderApp {
     /// `SetThreadExecutionState` is currently held (a scheduled queue
     /// start is waiting or an encode runs); flipped only on transitions.
     keep_awake: bool,
-    /// The X was clicked while an encode ran: the confirmation dialog is
-    /// open and the window close has been cancelled (see `close_guard`).
-    confirm_close: bool,
+    /// The X was clicked while work ran: the confirmation dialog is open,
+    /// the window close has been cancelled, and the value is the line that
+    /// names the work (see `close_guard` / `running_work`).
+    confirm_close: Option<&'static str>,
     /// A download nothing could vouch for: `(plan, sha256)`, kept on disk so
     /// confirming installs it without downloading again (see `pins`).
     pending_fingerprint: Option<(UpdatePlan, String)>,
@@ -361,7 +362,7 @@ impl Default for EssenCoderApp {
             // "one scan at a time" guard skip the very first scan.
             scan_busy: false,
             keep_awake: false,
-            confirm_close: false,
+            confirm_close: None,
             pending_fingerprint: None,
             log: Vec::new(),
             section: Section::Tools,
@@ -861,14 +862,33 @@ impl eframe::App for EssenCoderApp {
         egui::CentralPanel::default()
             .frame(frame)
             .show(ui, |ui| self.page(ui, &ctx, self.section));
-        if self.confirm_close {
+        if self.confirm_close.is_some() {
             self.close_confirm_ui(&ctx);
         }
     }
 }
 
 impl EssenCoderApp {
-    /// The red X must never silently kill a running encode: the close is
+    /// What is running right now, in the few words the close dialog needs,
+    /// or `None` when the app is idle. The audio encode (the Audio page's
+    /// button, or a job's own pass beside the encoder) and the film analysis
+    /// are real work too: minutes of children, lost silently if the window
+    /// just vanished.
+    fn running_work(&self) -> Option<&'static str> {
+        if self.encode.running {
+            Some("An encode is running")
+        } else if self.queue.running_id.is_some() {
+            Some("A queue job is running")
+        } else if self.encode.audio_pass.running {
+            Some("The audio encode is running")
+        } else if self.encode.autofit.running {
+            Some("The film analysis is running")
+        } else {
+            None
+        }
+    }
+
+    /// The red X must never silently kill running work: the close is
     /// cancelled and the confirmation dialog opens instead (the egui
     /// `confirm_exit` example's pattern - `close_requested` +
     /// `ViewportCommand::CancelClose`). An idle app closes straight away.
@@ -877,9 +897,9 @@ impl EssenCoderApp {
         if !ctx.input(|i| i.viewport().close_requested()) {
             return;
         }
-        if self.encode.running || self.queue.running_id.is_some() {
+        if let Some(what) = self.running_work() {
+            self.confirm_close = Some(what);
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.confirm_close = true;
             ctx.request_repaint();
         }
     }
@@ -889,15 +909,20 @@ impl EssenCoderApp {
     /// can draw it without a `Frame`.
     fn close_confirm_ui(&mut self, ctx: &egui::Context) {
         let mut quit = false;
-        egui::Window::new(theme::heading("Encode in progress"))
+        let Some(what) = self.confirm_close else {
+            return;
+        };
+        egui::Window::new(theme::heading("Work in progress"))
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                ui.label("An encode is running.\nQuitting now kills it and the result is lost.");
+                ui.label(format!(
+                    "{what}.\nQuitting now kills it and the result is lost."
+                ));
                 ui.horizontal(|ui| {
                     if ui.add(egui::Button::new(theme::strong("Stay"))).clicked() {
-                        self.confirm_close = false;
+                        self.confirm_close = None;
                     }
                     if ui
                         .add(egui::Button::new(
@@ -910,14 +935,15 @@ impl EssenCoderApp {
                 });
             });
         if quit {
-            self.confirm_close = false;
+            self.confirm_close = None;
             // The same paths the Cancel buttons use: the encode and the
             // queue children all die with their pids before we exit, so
             // no orphan encoder keeps running after the window is gone.
             self.cancel_encode();
             self.cancel_queue();
             self.cancel_audio_pass();
-            self.push_log("quit with an encode running - children stopped");
+            self.cancel_autofit();
+            self.push_log("quit with work running - children stopped");
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
@@ -1708,14 +1734,25 @@ mod tests {
     /// exactly like eframe's `logic` pass does.
     #[test]
     fn close_x_while_encoding_cancels_and_opens_the_dialog() {
-        for (running, queue_job, name) in
-            [(true, false, "Encode-tab run"), (false, true, "queue job")]
-        {
+        for (running, queue_job, audio, analysis, name) in [
+            (true, false, false, false, "Encode-tab run"),
+            (false, true, false, false, "queue job"),
+            (false, false, true, false, "audio encode on the Audio page"),
+            (
+                false,
+                false,
+                false,
+                true,
+                "film analysis on the Denoise page",
+            ),
+        ] {
             let mut app = EssenCoderApp::default();
             app.encode.running = running;
             if queue_job {
                 app.queue.running_id = Some(7);
             }
+            app.encode.audio_pass.running = audio;
+            app.encode.autofit.running = analysis;
             let ctx = crate::theme::test_context();
             let mut input = egui::RawInput::default();
             input
@@ -1730,7 +1767,7 @@ mod tests {
                 .get(&egui::ViewportId::ROOT)
                 .is_some_and(|cmds| cmds.contains(&egui::ViewportCommand::CancelClose));
             assert!(cancelled, "{name}: the close must be cancelled");
-            assert!(app.confirm_close, "{name}: the dialog must open");
+            assert!(app.confirm_close.is_some(), "{name}: the dialog must open");
         }
     }
 
@@ -1753,7 +1790,7 @@ mod tests {
             .get(&egui::ViewportId::ROOT)
             .is_some_and(|cmds| cmds.contains(&egui::ViewportCommand::CancelClose));
         assert!(!cancelled, "an idle app must close");
-        assert!(!app.confirm_close);
+        assert!(app.confirm_close.is_none());
     }
 
     /// The dialog draws over the Encode page without panicking, and just
@@ -1762,7 +1799,7 @@ mod tests {
     fn close_confirm_dialog_renders() {
         let mut app = EssenCoderApp::default();
         app.encode.running = true;
-        app.confirm_close = true;
+        app.confirm_close = Some("An encode is running");
         let ctx = crate::theme::test_context();
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let ctx = ui.ctx().clone();
@@ -1772,7 +1809,10 @@ mod tests {
             app.close_confirm_ui(&ctx);
         });
         out.textures_delta.clear();
-        assert!(app.confirm_close, "no click: the dialog stays open");
+        assert!(
+            app.confirm_close.is_some(),
+            "no click: the dialog stays open"
+        );
     }
 
     /// An artifact nothing vouched for has to be presented clearly (its hash

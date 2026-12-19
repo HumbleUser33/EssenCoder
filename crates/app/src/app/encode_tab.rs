@@ -1123,7 +1123,7 @@ impl EssenCoderApp {
         self.encode.running = false;
         // The dialog (if open) said "an encode is running" - not true
         // anymore: the next X closes straight away.
-        self.confirm_close = false;
+        self.confirm_close = None;
         self.encode.grain_progress = None;
         self.encode.last_log = Some(log_path);
         self.encode.done_msg = Some(if cancelled {

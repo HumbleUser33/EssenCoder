@@ -771,7 +771,7 @@ impl EssenCoderApp {
         self.queue.running_id = None;
         // A running job just ended: a close-confirmation dialog that is
         // still open no longer describes the truth (see `close_guard`).
-        self.confirm_close = false;
+        self.confirm_close = None;
         let state = if report.cancelled {
             JobState::Cancelled
         } else if report.ok {
