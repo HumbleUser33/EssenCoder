@@ -12,6 +12,27 @@ pub(crate) fn vapoursynth_root() -> PathBuf {
     essencoder_tools::paths::tools_dir().join("vapoursynth")
 }
 
+/// Honest wording for `mkv_tracks == None`, shared by the Encode-page
+/// command preview and the Muxing page. The `--identify` scan runs on the
+/// probe thread before ffprobe returns, so a probe that finished without
+/// tracks means the scan failed (or was never attempted). The mux always
+/// re-scans at run time, so this never costs an encode - saying "install
+/// mkvmerge" when it is installed just sent users hunting (0.7.0 audit).
+pub(crate) fn mkv_scan_msg(info_known: bool) -> &'static str {
+    let installed = essencoder_tools::paths::tools_dir()
+        .join("mkvmerge")
+        .join("mkvmerge.exe")
+        .is_file();
+    if !installed {
+        "mkvmerge is missing - install it on the Tools page (it writes the MKV)."
+    } else if !info_known {
+        "mkvmerge is scanning the source tracks - the full command appears in a second."
+    } else {
+        "mkvmerge's source-track scan did not finish - re-open the source; the encode \
+         itself is unaffected (the real command is built at run time)."
+    }
+}
+
 /// (vspipe.exe, install root) when VapourSynth is set up.
 pub(crate) fn vapoursynth_paths() -> Option<(PathBuf, PathBuf)> {
     let root = vapoursynth_root();

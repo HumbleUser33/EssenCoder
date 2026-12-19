@@ -78,10 +78,7 @@ impl EssenCoderApp {
                     return;
                 }
                 if self.encode.mkv_tracks.is_none() {
-                    ui.weak(
-                        "mkvmerge has not scanned this source yet (install mkvmerge on the \
-                         Tools page, then re-open the file).",
-                    );
+                    ui.weak(super::vs_probe::mkv_scan_msg(true));
                     return;
                 }
                 // -- assemble the plan the same way the worker does ------

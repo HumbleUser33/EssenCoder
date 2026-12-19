@@ -21,7 +21,7 @@ use super::page_paths::{dyn_meta_temp_path, mux_temp_path, test_output_for, vpy_
 use super::progress_ui::{
     describe_filters, fmt_secs, grain_progress_ui, pre_stage_ui, progress_text,
 };
-use super::vs_probe::lsmas_index_file;
+use super::vs_probe::{lsmas_index_file, mkv_scan_msg};
 use super::{spawn_worker, EssenCoderApp};
 use crate::theme;
 
@@ -630,8 +630,7 @@ impl EssenCoderApp {
             // mkvmerge --identify; the preview uses the same scan the probe
             // thread ran (same ids), and says so while it is pending.
             let mux_line = match &self.encode.mkv_tracks {
-                None => "mkvmerge (track scan pending: install mkvmerge and re-open the source)"
-                    .to_string(),
+                None => mkv_scan_msg(self.encode.info.is_some()).to_string(),
                 Some(tracks) => {
                     let tids = |kind: &str| {
                         tracks
@@ -771,6 +770,10 @@ impl EssenCoderApp {
         }
         if self.queue.running_id.is_some() {
             self.push_log("the queue is running an encode - use Cancel to stop it");
+            self.encode.done_msg = Some((
+                "The queue is running an encode - cancel it first".into(),
+                true,
+            ));
             return;
         }
         // A custom option the app must own (input, output, progress) would
@@ -779,6 +782,7 @@ impl EssenCoderApp {
             custom_args_problem(&parse_custom_args(&self.encode.settings.custom_args))
         {
             self.push_log(format!("ERROR: {problem}"));
+            self.encode.done_msg = Some((problem.clone(), true));
             return;
         }
         let Some(source) = self.encode.source.clone() else {
@@ -811,6 +815,10 @@ impl EssenCoderApp {
         };
         if output.is_empty() {
             self.push_log("ERROR: output path is empty");
+            self.encode.done_msg = Some((
+                "The output path is empty - set a file name above".into(),
+                true,
+            ));
             return;
         }
         let output = PathBuf::from(output);
@@ -826,6 +834,10 @@ impl EssenCoderApp {
             "",
         ) else {
             self.push_log("ERROR: SvtAv1EncApp.exe not found - install it on the Tools page");
+            self.encode.done_msg = Some((
+                "SvtAv1EncApp.exe not found - install it on the Tools page".into(),
+                true,
+            ));
             return;
         };
 
@@ -1116,7 +1128,7 @@ impl EssenCoderApp {
         self.encode.last_log = Some(log_path);
         self.encode.done_msg = Some(if cancelled {
             ("Encode cancelled.".to_string(), false)
-        } else if let Some(w) = warning {
+        } else if let Some(w) = warning.as_ref() {
             // Finished usable, degraded: the mux safety net kept the video
             // (red like an error so it is not missed, but it says DONE).
             (format!("Done WITH WARNING: {w}"), true)
@@ -1135,6 +1147,15 @@ impl EssenCoderApp {
         });
         self.push_log(if cancelled {
             "encode cancelled".to_string()
+        } else if let Some(w) = &warning {
+            // app.log is the file the user is asked for when diagnosing:
+            // a bare "finished" here would contradict the red "Done WITH
+            // WARNING" the screen showed, and hide the kept-file path.
+            format!(
+                "encode finished WITH WARNING: {} ({:.1} MB) - {w}",
+                output.display(),
+                size_bytes as f64 / 1e6
+            )
         } else {
             format!(
                 "encode {}: {} ({:.1} MB)",
