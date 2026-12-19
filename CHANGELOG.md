@@ -2,7 +2,7 @@
 
 All notable changes to EssenCoder, newest release first.
 
-## 0.6.6 - 2026-12-19
+## 0.6.7 - 2026-12-19
 
 - **Opening a movie now builds its source index right away, in the
   background.** Until now the first encode of a long film paid for the
@@ -26,11 +26,27 @@ All notable changes to EssenCoder, newest release first.
   deliberately the softest strength, and clean films are still suggested
   off - but the pictures are there in both cases, so a borderline reading
   can be overruled.
+- **The picker pictures can now be panned.** Until now each strength showed
+  one small 1:1 window auto-chosen where the grain is strongest - nowhere
+  else on the frame could be inspected. Two sliders (like the Crop page's
+  preview) now move that window over the WHOLE frame: on the first move the
+  app quietly renders the full frame for each strength in the background
+  (a few seconds each, and only until you close the app), the view starts
+  exactly on the measured grain region, and a button returns to it. Any
+  strength without a finished full-frame picture simply keeps its small
+  one - nothing about the analysis changes.
+- **The picker numbers say what they measure.** "Removes 10.7% of the frame
+  complexity" sounded like a quality judgement: it is the lossless PNG byte
+  size of the test frames - what an encoder has to describe, a better
+  file-size forecast than a beauty score. And the dB column is now labelled
+  as a distance: measured films sat 0.2 dB apart with the better-looking
+  one ON TOP, which is exactly why the pictures do the picking.
 - **VShip is no longer shipped.** Its GPU metric was the last reason to
   carry it; the analysis that used it now measures size + XPSNR (the same
   metric Auto-Boost scoring uses) and the pictures do the judging. Install
   size and one external download less; a fresh VapourSynth setup is one
-  component smaller.
+  component smaller - and existing installs lose the now-useless VShip row
+  from the Tools page by themselves (anything you added by hand stays).
 
 ## 0.6.5 - 2026-12-19
 
