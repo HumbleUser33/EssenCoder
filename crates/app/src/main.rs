@@ -37,6 +37,15 @@ fn main() -> eframe::Result {
         println!("  EssenCoder.exe --headless <jobs.json> [--cancel-after <secs>]");
         println!("      run one queued job with no window (tests, batches)");
         println!("      exit code: 0 ok, 1 failure, 2 usage error, 3 cancelled");
+        println!("  EssenCoder.exe --autofit <file> [--autofit-crop l,t,r,b]");
+        println!("      the Denoise page's film analysis with no window - prints");
+        println!("      the AUTOFIT machine line (the test-autofit.ps1 script)");
+        println!("  EssenCoder.exe --crop-detect <file> [--crop-detect-at <secs>]");
+        println!("      the Crop page's black-bar detection with no window -");
+        println!("      prints the raw CROPDETECT lines and the merged borders");
+        println!("  EssenCoder.exe --audio-gain <file> [--audio-gain-at <index>]");
+        println!("      measure audio track(s) and print the gain each volume");
+        println!("      target would apply - no encode (check-audio-gain.ps1)");
         println!("  EssenCoder.exe --index-prewarm <file>");
         println!("      build the shared LSMAS source index (the Video page's");
         println!("      background pre-warm) with no window - for the test scripts");

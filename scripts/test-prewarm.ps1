@@ -153,7 +153,7 @@ cmd /c "`"$exe`" --headless `"$jobFile`"" 1> $outFile 2> (Join-Path $work 'reuse
 $t4 = ((Get-Content $outFile -ErrorAction SilentlyContinue) -join "`n")
 Check ($LASTEXITCODE -eq 0 -and $t4 -match 'FINAL ok=true') 'piped encode ok' "exit=$LASTEXITCODE"
 Check ($t4 -match 'source index:') 'the encode names the shared index'
-Check ($t4 -notmatch 'waiting for the source-index pre-warm') 'no wait without a running pre-warm'
+Check ($t4 -notmatch 'waiting for the source index') 'no wait without a running pre-warm'
 Check ((Get-Item $lwiPath).Length -eq $fullSize) 'the index survived the encode untouched' "size=$((Get-Item $lwiPath).Length) B"
 Check ((Test-Path $out4) -and ((Get-Item $out4).Length -gt 5000)) 'reuse.webm written' "size=$((Get-Item $out4 -ErrorAction SilentlyContinue).Length) B"
 Log ""

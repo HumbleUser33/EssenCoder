@@ -688,7 +688,11 @@ impl EssenCoderApp {
                     self.plans = plans;
                     self.checked = true;
                     self.update_check_busy = false;
-                    self.push_log(format!("update check finished: {count} tool(s) available"));
+                    self.push_log(if count == 0 {
+                        "update check finished: every tool is up to date".to_string()
+                    } else {
+                        format!("update check finished: {count} tool(s) have an update")
+                    });
                 }
                 WorkerEvent::Progress { bytes } => {
                     self.progress_bytes = bytes;

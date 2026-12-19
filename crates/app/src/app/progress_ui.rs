@@ -34,17 +34,17 @@ pub(crate) fn fmt_secs(total: f64) -> String {
 pub(crate) fn grain_progress_ui(ui: &mut egui::Ui, p: EncodeProgress, width: Option<f32>) {
     let (total, done) = (p.frames_total, p.frames_done);
     if p.stage == essencoder_core::progress::ProgressStage::GrainScenes && total == 0 {
-        // Scene-cut detection is still inside the FFMS2 open + index: it
-        // prints nothing before frame counting begins (measured: minutes
-        // on a 30 GB file even when it runs well), so sweep - and say
-        // which phase this is. From the tool's first progress line on
+        // Feed start-up: the frames normally arrive through the app's own
+        // vspipe pipe (item 64), and neither the pipe's first frame nor
+        // the fallback's own index-build shows a counter yet. Sweep - and
+        // say which phase this is. From the tool's first progress line on
         // (`SVT_SCD_PROGRESS`, `fgtable::scd_progress_line`) this same
         // lane renders the real counter below.
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(90));
         let frac = (ui.input(|i| i.time) as f32 % 1.5) / 1.5;
         let mut bar = egui::ProgressBar::new(frac)
-            .text("grain analysis - scene cuts: opening and indexing the source")
+            .text("grain analysis - scene cuts: preparing the source feed")
             .fill(theme::lane_grain());
         if let Some(w) = width {
             bar = bar.desired_width(w);
@@ -164,10 +164,11 @@ pub(crate) fn progress_text(p: &EncodeProgress, total: u64, done: u64) -> String
             .to_string();
     }
     if p.stage == essencoder_core::progress::ProgressStage::GrainScenes && total == 0 {
-        // The detector is still opening and indexing the source file:
-        // the tool reports nothing before frame counting begins
-        // (measured: minutes on a 30 GB movie even when it runs well).
-        return "detecting scene cuts - opening and indexing the source (the counter starts after)"
+        // The feed has not delivered frame 0 yet: the pipe must start its
+        // decoder (or the file-mode fallback rebuild its own index -
+        // minutes on a 30 GB movie), and the tool prints nothing before
+        // the frame loop.
+        return "detecting scene cuts - preparing the source feed (the counter starts after)"
             .to_string();
     }
     let stage_label = match p.stage {
@@ -313,7 +314,7 @@ mod tests {
             0,
             0,
         );
-        assert!(t.starts_with("detecting scene cuts - opening"), "{t}");
+        assert!(t.starts_with("detecting scene cuts - preparing"), "{t}");
         assert!(!t.contains("ETA"), "{t}");
     }
 

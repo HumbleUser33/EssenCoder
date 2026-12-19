@@ -30,7 +30,7 @@ pub const DEFAULT_MANIFEST_JSON: &str = r#"{
       "version_args": ["--version"]
     },
     "ffmpeg": {
-      "display_name": "FFmpeg / ffprobe (mux + audio encode: Opus, FLAC, R128 gain)",
+      "display_name": "FFmpeg / ffprobe (probe, audio encode, HDR extraction)",
       "repo": "BtbN/FFmpeg-Builds",
       "binaries": ["bin/ffmpeg.exe", "bin/ffprobe.exe"],
       "optional": false,
@@ -94,6 +94,23 @@ const RETIRED_TOOLS: &[(&str, &str)] = &[
     ("vship", "vship"),
 ];
 
+/// Display names a previous app version wrote for a tool it still ships.
+/// An existing `tools/manifest.json` keeps its own wording forever (the
+/// merge only ever ADDS tools), so a row whose label drifted wrong - the
+/// MKV assembly moved from ffmpeg to mkvmerge in 0.5.0 - would stay wrong
+/// on every updated install. Each entry: tool id, the exact stale labels
+/// this app wrote, the correct one. A name the user typed by hand matches
+/// none of the listed strings and is never touched.
+const DISPLAY_NAME_FIXUPS: &[(&str, &[&str], &str)] = &[(
+    "ffmpeg",
+    &[
+        "FFmpeg / ffprobe",
+        "FFmpeg / ffprobe (mux + audio encode: Opus, FLAC, loudnorm)",
+        "FFmpeg / ffprobe (mux + audio encode: Opus, FLAC, R128 gain)",
+    ],
+    "FFmpeg / ffprobe (probe, audio encode, HDR extraction)",
+)];
+
 /// Writes the default manifest only if none exists. Never overwrites a
 /// manifest the user may have edited, but does append default tools that
 /// appeared in a newer app version (existing entries are left untouched)
@@ -125,7 +142,16 @@ pub fn ensure_default_manifest(path: &Path) -> anyhow::Result<()> {
             }
         }
     }
-    if added || removed {
+    let mut renamed = false;
+    for (id, stale, correct) in DISPLAY_NAME_FIXUPS {
+        if let Some(info) = tools.get_mut(*id) {
+            if stale.iter().any(|s| *s == info.display_name) {
+                info.display_name = (*correct).to_string();
+                renamed = true;
+            }
+        }
+    }
+    if added || removed || renamed {
         let merged = essencoder_core::ToolManifest {
             schema_version: current.schema_version,
             tools,
@@ -221,6 +247,32 @@ mod tests {
         assert!(m.tools.contains_key("my-tool"));
         // New defaults appeared as before.
         assert!(m.tools.contains_key("mkvmerge"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn ensure_manifest_renames_stale_labels_and_keeps_hand_names() {
+        // The MKV assembly moved from ffmpeg to mkvmerge in 0.5.0; an
+        // install from before that still calls the row "... mux ...".
+        let root = std::env::temp_dir().join("essencoder-manifest-labels");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("manifest.json");
+        let mut m = essencoder_core::ToolManifest::from_json(DEFAULT_MANIFEST_JSON).unwrap();
+        m.tools.get_mut("ffmpeg").unwrap().display_name =
+            "FFmpeg / ffprobe (mux + audio encode: Opus, FLAC, loudnorm)".to_string();
+        m.tools.get_mut("mkvmerge").unwrap().display_name = "My mux".to_string();
+        std::fs::write(&path, m.to_json_pretty().unwrap()).unwrap();
+
+        ensure_default_manifest(&path).unwrap();
+        let after = essencoder_core::ToolManifest::load(&path).unwrap();
+        // The label this app itself wrote gets corrected...
+        assert_eq!(
+            after.tools["ffmpeg"].display_name,
+            "FFmpeg / ffprobe (probe, audio encode, HDR extraction)"
+        );
+        // ...a name the user typed stays exactly as it is.
+        assert_eq!(after.tools["mkvmerge"].display_name, "My mux");
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

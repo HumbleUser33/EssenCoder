@@ -29,13 +29,14 @@ pub enum ProgressStage {
     /// Grain-table pre-analysis: the tool prints nothing per frame, so
     /// there is nothing a progress bar could show.
     GrainTable,
-    /// The scene-cut pre-pass (`SvtScdEssential`) that runs before the
-    /// grain-table estimation: a silent FFMS2 open + index of the whole
-    /// source file (minutes on a movie), then frame counting. The tool
-    /// reports per-frame only on a terminal, or when the app sets
-    /// `SVT_SCD_PROGRESS=1` (see `fgtable::scd_progress_line`) - so the
-    /// lane sweeps while it is still indexing and shows real frames
-    /// from its first line on.
+    /// The scene-cut pre-pass (`SvtScdEssential`) beside the grain-table
+    /// estimation. Its frames normally come from the app's own vspipe
+    /// feed (the raw-source `.vpy` on the shared `.lwi`, item 64); the
+    /// file-mode fallback re-opens the source with FFMS2 and re-indexes
+    /// it (minutes on a movie). Neither mode prints anything before the
+    /// frame loop, unless the app sets `SVT_SCD_PROGRESS=1` (see
+    /// `fgtable::scd_progress_line`) - so the lane sweeps until the
+    /// first line arrives, then shows real frames.
     GrainScenes,
     /// Dynamic HDR metadata extraction (`dovi_tool` / `hdr10plus_tool`).
     /// One silent child process: their progress bars hide themselves when
