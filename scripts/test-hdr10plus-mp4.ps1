@@ -3,9 +3,12 @@
 # hdr10plus_tool, like dovi_tool, refuses MP4 ("Invalid input file type").
 # The fix routes BOTH extractions through the ffmpeg Annex-B detour.
 #
-# The sample is cut from the user's real file (video-only stream copy, no
-# -ss: a copy cut from 0 always starts on a keyframe with its SEI). Each run
-# uses a unique file name so the metadata cache is cold for job A by design.
+# The sample is a permanent LOCAL file (Test-samples, gitignored): a 15 s
+# video-only stream copy of the user's real HDR10+ MP4, cut from 0 with no
+# -ss (a copy cut from 0 always starts on a keyframe with its SEI). Each run
+# cuts its own 12 s copy from it so the metadata cache is cold for job A.
+# Recreate it if missing (origin: E:\Transfert, a removable drive):
+#   ffmpeg -t 15 -i "<the 19.8 GB original>" -map 0:v:0 -c copy -an -sn Test-samples\See-HDR10plus.mp4
 #
 # Checks: cold run logs both detours + the encoder flag; the output MKV
 # carries HDR10+ frame side data; no Annex-B temps survive; the warm run
@@ -14,12 +17,13 @@
 # Usage: powershell -ExecutionPolicy Bypass -File scripts\test-hdr10plus-mp4.ps1
 #            -Source <path>   override the sample source file
 param(
-    [string]$Source = 'E:\Transfert\You.Can.See.Everything.2026.2160p.AMZN.WEB-DL.DV.HDR10+.DDP5.1.Atmos.H265.MP4-BTM\You.Can.See.Everything.mp4',
+    [string]$Source = '',
     [switch]$Keep
 )
 $ErrorActionPreference = 'Stop'
 
 $root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
+if (-not $Source) { $Source = Join-Path $root 'Test-samples\See-HDR10plus.mp4' }
 $exe = Join-Path $root 'target\debug\EssenCoder.exe'
 $ffmpeg = Join-Path $root 'target\debug\tools\ffmpeg\bin\ffmpeg.exe'
 $ffprobe = Join-Path $root 'target\debug\tools\ffmpeg\bin\ffprobe.exe'
@@ -70,7 +74,9 @@ Write-Host "== EssenCoder HDR10+-in-MP4 test =="
 foreach ($f in @($exe, $ffmpeg, $ffprobe)) {
     if (-not (Test-Path $f)) { throw "missing: $f (cargo build first)" }
 }
-if (-not (Test-Path $Source)) { throw "source not found: $Source" }
+if (-not (Test-Path $Source)) {
+    throw "source not found: $Source`n  recreate the local sample (see the header comment) or pass -Source <path>"
+}
 Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Path $work | Out-Null
 
