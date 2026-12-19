@@ -211,9 +211,10 @@ pub struct GrainSettings {
     /// Table mode: run `SvtScdEssential` first so the estimation resets
     /// on scene cuts (recommended, cheap: one fast pre-analysis pass).
     pub table_scene_cuts: bool,
-    /// Table (Auto) mode: run the pre-analysis concurrently with the
-    /// Auto-Boost scoring instead of after it, with its own progress bar
-    /// (opt-in; needs Auto-Boost on, otherwise it stays sequential).
+    /// Table (Auto) mode: run the pre-analysis (scene cuts + grain table)
+    /// concurrently with the whole Auto-Boost analysis - fast pass and
+    /// scoring - instead of after it, with its own progress bar (opt-in;
+    /// needs Auto-Boost on, otherwise it stays sequential).
     pub overlap_scoring: bool,
 }
 
@@ -254,11 +255,11 @@ impl GrainSettings {
     }
 
     /// True when the grain-table pre-analysis may overlap the Auto-Boost
-    /// scoring stage: the option is ticked, Auto-Boost is enabled, the
-    /// analysis is really needed (see `table_analysis_needed`) and the
-    /// strength is Auto (the Diff strength writes a multi-gigabyte denoised
-    /// copy and saturates the GPU - it always stays sequential). Single
-    /// source of truth: the UI must not re-derive it.
+    /// analysis (fast pass + scoring): the option is ticked, Auto-Boost is
+    /// enabled, the analysis is really needed (see `table_analysis_needed`)
+    /// and the strength is Auto (the Diff strength writes a multi-gigabyte
+    /// denoised copy and saturates the GPU - it always stays sequential).
+    /// Single source of truth: the UI must not re-derive it.
     pub fn overlap_scoring_active(&self, boost_enabled: bool, fft3d_enabled: bool) -> bool {
         self.overlap_scoring
             && boost_enabled

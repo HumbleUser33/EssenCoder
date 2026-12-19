@@ -214,20 +214,22 @@ impl EssenCoderApp {
                                          scales it for the whole video.",
                                     );
                                     ui.end_row();
-                                    ui.label("Overlap scoring");
+                                    ui.label("Overlap analysis");
                                     ui.checkbox(
                                         &mut self.encode.settings.grain.overlap_scoring,
-                                        "run under the Auto-Boost scoring",
+                                        "run beside the fast pass and scoring",
                                     )
                                     .on_hover_text(
                                         "Runs the grain analysis at the same time as the\n\
-                                         Auto-Boost scoring instead of after it: the job\n\
-                                         ends earlier and the analysis gets its own\n\
-                                         progress bar under the scoring one. Needs\n\
-                                         Auto-Boost enabled and FFT3D on (with no\n\
-                                         denoiser the analysis does not run at all); on\n\
-                                         a resume with cached scores the analysis stays\n\
-                                         sequential.",
+                                         whole Auto-Boost analysis (fast pass and\n\
+                                         scoring) instead of after it: the job ends\n\
+                                         earlier and the analysis gets its own progress\n\
+                                         bar. Needs Auto-Boost enabled and FFT3D on\n\
+                                         (with no denoiser the analysis does not run at\n\
+                                         all); on a resume with cached scores the\n\
+                                         analysis stays sequential. With \"parallel fast\n\
+                                         pass\" also on, several more processes run at\n\
+                                         once - the grain ones stay at low priority.",
                                     );
                                     if !self.encode.settings.boost.enabled {
                                         ui.label(

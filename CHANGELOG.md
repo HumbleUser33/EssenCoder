@@ -4,6 +4,15 @@ All notable changes to EssenCoder, newest release first.
 
 ## Unreleased
 
+- **The grain analysis now starts beside the fast pass, not just beside the
+  scoring.** With the Grain page option on ("Overlap analysis", Auto-Boost +
+  FFT3D), the scene-cut detection and the grain table start at the very
+  beginning of the Auto-Boost analysis instead of waiting for the scoring:
+  they only ever read the source file, so the fast pass's tens of minutes
+  are no longer spent in front of them. On the Cyrano sample the final pass
+  could begin ~50 s earlier; on a 3 h movie, 45-75 min (first encode only -
+  the caches make later ones free). Results are unchanged: each tool still
+  analyses the whole film in one process.
 - **Scene-cut detection shows real progress (the "frozen 0%" mystery solved).**
   The grain analysis's first phase (detecting scene cuts) reads the whole movie
   file, and the detector tool prints nothing while it runs - on a 3 h 4K film

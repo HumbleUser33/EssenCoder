@@ -637,9 +637,9 @@ pub(crate) fn spawn_worker(
         // to the normal path. CRF rate control only; test samples skip it.
         let boost_runs =
             settings.boost.enabled && settings.rate_control == RateControl::Crf && sample.is_none();
-        // Grain under scoring (Grain page option): the Table-mode
-        // pre-analysis runs on a scoped thread beside the scoring stage.
-        // `run_stages` starts it right after the fast pass and the
+        // Grain under Auto-Boost (Grain page option): the Table-mode
+        // pre-analysis runs on a scoped thread beside the whole analysis.
+        // `run_stages` starts it at the entry, right after the
         // single-process LSMAS prime, so it never races index creation;
         // a resume on cached scores falls back to the sequential pass.
         // With no FFT3D in the pipeline the analysis is not needed at all
@@ -650,7 +650,7 @@ pub(crate) fn spawn_worker(
         let overlap_grain =
             boost_runs && svt_fg.is_some() && settings.grain.overlap_scoring_active(true, fft3d);
         let mut grain_table: Option<PathBuf> = None;
-        let mut grain_ran_under_scoring = false;
+        let mut grain_ran_in_overlap = false;
         if boost_runs {
             if let Some(fc) = frame_count {
                 send(WorkerEvent::EncodeTotalHint(fc));
@@ -699,17 +699,19 @@ pub(crate) fn spawn_worker(
                     let mut handle: Option<
                         std::thread::ScopedJoinHandle<'_, (Option<PathBuf>, Vec<PathBuf>)>,
                     > = None;
-                    // Called by run_stages right after the LSMAS prime:
-                    // from there the grain pass may read the source. It
-                    // owns its temp-file list (merged back after the join)
-                    // and reports on the grain event lane at low priority.
+                    // Called by run_stages at the analysis entry, right
+                    // after the LSMAS prime: from there the grain pass may
+                    // read the source. It owns its temp-file list (merged
+                    // back after the join) and reports on the grain event
+                    // lane at low priority.
                     let mut spawn_grain = || {
-                        // Logged only when the scoring entry really fires:
-                        // a resume with cached scores never spawns the
+                        // Logged only when the overlap really fires: a
+                        // resume with cached scores never spawns the
                         // thread, and the log must not claim an overlap
                         // that did not happen.
                         send(WorkerEvent::EncodeLine(
-                            "grain table: analysed under the Auto-Boost scoring (own progress bar)"
+                            "grain table: analysed beside the Auto-Boost fast pass and scoring \
+                             (own progress bar)"
                                 .to_string(),
                         ));
                         handle = Some(s.spawn(|| {
@@ -746,7 +748,7 @@ pub(crate) fn spawn_worker(
                         }));
                     };
                     let outcome = super::boost_passes::run_stages(&ctx, Some(&mut spawn_grain));
-                    grain_ran_under_scoring = handle.is_some();
+                    grain_ran_in_overlap = handle.is_some();
                     if outcome.is_err() {
                         // Scoring failed or was cancelled: cut the grain
                         // children short, or the scope's join would wait
@@ -821,13 +823,13 @@ pub(crate) fn spawn_worker(
         // AV1 grain table that the encoder embeds with `--fgs-table`. It
         // analyses every frame, so test encodes (with --skip) skip it, and
         // any problem just drops the grain, never the encode. An analysis
-        // that already ran under the scoring above left its result in
+        // that already ran beside the analysis above left its result in
         // `grain_table`; everything else (option off, resume on cached
         // scores, Difference strength) takes this sequential path.
         // `grain_analysis_needed` is false for Table/Auto with no FFT3D:
         // nothing runs here and the encoder's own `--film-grain -1` analysis
         // (already in the args) models the grain, as upstream's `-fg` does.
-        if !grain_ran_under_scoring {
+        if !grain_ran_in_overlap {
             grain_table = if grain_analysis_needed && sample.is_none() {
                 match svt_fg.as_ref() {
                     Some(fg) => {

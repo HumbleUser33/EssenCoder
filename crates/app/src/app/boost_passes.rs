@@ -759,32 +759,19 @@ fn run_fast_pass_segments(
 /// frames (ceil(nframes/step)); 0 disables the props polling (fallback to
 /// the stderr lines only). `jobs` > 1 splits the sampled frame range over
 /// that many vspipe processes (`-s`/`-e`); their props files are merged
-/// into `props.json` in chunk order. `primed` says the LSMAS indexes were
-/// already built single-process by the caller (the overlap path primes
-/// before starting the grain thread) and `run_metrics_parallel` may skip
-/// its own `vspipe --info`.
+/// into `props.json` in chunk order.
 fn run_metrics(
     ctx: &BoostContext,
     vpy: &Path,
     props: &Path,
     expected_samples: u64,
     jobs: usize,
-    primed: bool,
 ) -> Result<(), String> {
     let exe_root = vapoursynth_paths().ok_or(METRICS_NO_VS_MSG)?;
     let (exe, vs_root) = exe_root;
     let chunks = sample_chunks(expected_samples, jobs);
     if chunks.len() > 1 {
-        return run_metrics_parallel(
-            ctx,
-            &exe,
-            &vs_root,
-            vpy,
-            props,
-            expected_samples,
-            &chunks,
-            primed,
-        );
+        return run_metrics_parallel(ctx, &exe, &vs_root, vpy, props, expected_samples, &chunks);
     }
     run_metrics_single(ctx, &exe, &vs_root, vpy, props, expected_samples)
 }
@@ -989,12 +976,9 @@ fn run_metrics_parallel(
     props: &Path,
     expected_samples: u64,
     chunks: &[(u64, u64)],
-    primed: bool,
 ) -> Result<(), String> {
     let stage_start = Instant::now();
-    if !primed {
-        prime_lsmas_indices(ctx, exe, vs_root, vpy)?;
-    }
+    prime_lsmas_indices(ctx, exe, vs_root, vpy)?;
     let dir = props.parent().unwrap_or_else(|| Path::new("."));
     let chunk_files: Vec<PathBuf> = (0..chunks.len())
         .map(|i| dir.join(format!("props-{i}.json")))
@@ -1202,9 +1186,15 @@ fn zones_from_cache(ctx: &BoostContext, analysis: &Analysis) -> Option<Vec<Zone>
     Some(zones)
 }
 
+/// Runs the whole analysis: resume or cache lookup first, then fast pass,
+/// scoring, zone maths. `on_analysis_start` (grain-under-Auto-Boost) fires
+/// once at the entry, right after the shared source index was prepared
+/// single-process and before the fast pass begins - the grain thread then
+/// reads nothing but the source, and its result is joined by the worker
+/// before the final pass.
 pub fn run_stages(
     ctx: &BoostContext,
-    mut on_scoring_start: Option<&mut dyn FnMut()>,
+    mut on_analysis_start: Option<&mut dyn FnMut()>,
 ) -> Result<Vec<Zone>, String> {
     let boost = ctx.settings.boost;
     // The analysis depends on the source, the encoder and what the fast
@@ -1283,6 +1273,46 @@ pub fn run_stages(
     }
     std::fs::create_dir_all(&dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
     state.signature = cache_key.clone().unwrap_or_default();
+
+    // Overlap hook (2026-12-19): the grain chain - scene-cut detection,
+    // then the grain table - depends on nothing this pipeline produces,
+    // only on the source file, so it starts HERE, beside the fast pass,
+    // instead of waiting for the scoring entry: on a movie the fast pass
+    // is tens of minutes of wall time the grain can already be using.
+    // It fires only when an analysis stage will really run (`stage < 2`):
+    // a resume whose fast pass AND scoring are already done leaves nothing
+    // to overlap, and the log must not claim an overlap that did not
+    // happen - that job takes the sequential grain path instead.
+    // The grain feed reads the source through the same shared LSMAS
+    // `.lwi`, and concurrent index *creation* corrupts it (roadmap
+    // item 8), so build that index once, single-process, right first -
+    // which also warms it for the fast pass feed (its own `--info` prime
+    // after this is warm and costs a moment). With no VapourSynth the
+    // grain has no pipe either (FFMS2 reads the file directly), so the
+    // hook can fire as-is.
+    if state.stage < 2 {
+        if let Some(spawn) = on_analysis_start.as_mut() {
+            if let Some((exe, vs_root)) = vapoursynth_paths() {
+                if let Some(vpy) = ctx.encode_vpy {
+                    let out = index_prime(ctx, &exe, &vs_root, vpy, true)?;
+                    if !out.status.success() {
+                        let err = String::from_utf8_lossy(&out.stderr);
+                        let first = err
+                            .lines()
+                            .map(str::trim)
+                            .find(|l| !l.is_empty() && !l.starts_with("Frame:"))
+                            .unwrap_or("vspipe exited without a message");
+                        return Err(format!("could not build the LSMAS indexes: {first}"));
+                    }
+                    (ctx.send)(WorkerEvent::EncodeLine(
+                        "LSMAS source index prepared (single process) - the grain analysis starts beside the fast pass"
+                            .to_string(),
+                    ));
+                }
+            }
+            spawn();
+        }
+    }
 
     if state.stage < 1 {
         let _ = std::fs::remove_file(&fastpass);
@@ -1382,20 +1412,13 @@ pub fn run_stages(
             budget,
         );
         std::fs::write(&vpy, &script).map_err(|e| format!("writing metrics.vpy: {e}"))?;
-        // Overlap hook: the grain thread reads the source through the same
-        // LSMAS `.lwi` the scoring script uses, and concurrent index
-        // *creation* corrupts it (roadmap item 8) - so build every index
-        // once, here, single-process, before the thread starts. With no
-        // VapourSynth there is no grain pipe either (FFMS2 reads the file
-        // directly), so the hook can fire as-is.
-        let mut primed = false;
-        if let Some(spawn) = on_scoring_start.as_mut() {
-            if let Some((exe, vs_root)) = vapoursynth_paths() {
-                prime_lsmas_indices(ctx, &exe, &vs_root, &vpy)?;
-                primed = true;
-            }
-            spawn();
-        }
+        // The overlap hook (grain thread) already fired at the analysis
+        // entry, before the fast pass, beside which the whole grain chain
+        // now runs. The metrics script also reads `fastpass.ivf`, whose
+        // LSMAS index is new - `run_metrics_parallel` primes it (and the
+        // shared source index, warm by now) single-process before its
+        // workers (concurrent index creation corrupts them - roadmap
+        // item 8).
         let step_words = match step {
             1 => "every frame".to_string(),
             2 => "every 2nd frame".to_string(),
@@ -1423,7 +1446,7 @@ pub fn run_stages(
         )));
         // One scored frame per step (vspipe -p counts these too).
         let expected_samples = state.nframes.div_ceil(step);
-        run_metrics(ctx, &vpy, &props, expected_samples, jobs, primed)?;
+        run_metrics(ctx, &vpy, &props, expected_samples, jobs)?;
         if std::fs::metadata(&props).map(|m| m.len()).unwrap_or(0) == 0 {
             return Err("the metrics pass produced no scores (empty props.json)".to_string());
         }

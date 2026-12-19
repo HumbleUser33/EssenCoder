@@ -58,8 +58,8 @@ pub const MAX_SCORING_JOBS: usize = 8;
 /// plateaued past two workers (1/2/4/6 = 26.5/39.7/39.3/38.2
 /// sampled-fps aggregate), and the 2026-12-09 real-job follow-up found
 /// auto=2 no better end to end while it visibly slows the grain-table
-/// analysis that can run beside the scoring (`docs/grain-scoring-
-/// overlap.md`) - so auto is a single worker. A manual count stays
+/// analysis that runs beside the fast pass and the scoring
+/// (`docs/grain-scoring-overlap.md`) - so auto is a single worker. A manual count stays
 /// honoured (up to `MAX_SCORING_JOBS`, under the VRAM ceiling): sessions
 /// do vary, and many-core users can climb.
 pub const GPU_SCORING_AUTO_WORKERS: usize = 1;
