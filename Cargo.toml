@@ -19,6 +19,15 @@ essencoder-core = { path = "crates/core" }
 essencoder-runner = { path = "crates/runner" }
 essencoder-tools = { path = "crates/tools" }
 
+# Debug info as line tables only: the full CodeView pdbs of this app
+# (egui + windows) are ~300 MB each, and Cargo's layout-v5 keeps one per
+# build generation under target\debug\build with no garbage collection -
+# 50 GB of stale symbols measured 2026-12-20. Crashes still show the
+# line of the panic; stepping through dependency code is what is lost,
+# and all diagnosis here happens through the app log anyway.
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.release]
 opt-level = 3
 lto = "fat"
