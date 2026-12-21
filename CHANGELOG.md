@@ -2,7 +2,7 @@
 
 All notable changes to EssenCoder, newest release first.
 
-## Unreleased
+## 0.8.0 - 2026-12-21
 
 - **The Grain page moved below Auto-Boost** in the sidebar - the order
   the work really happens in (the grain table is analysed beside the
