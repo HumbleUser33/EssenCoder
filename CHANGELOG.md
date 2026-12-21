@@ -2,7 +2,7 @@
 
 All notable changes to EssenCoder, newest release first.
 
-## Unreleased
+## 0.8.5 - 2026-12-21
 
 - **The HDR page's Chroma siting row now says what auto really is**:
   `auto (unknown - encoder default)` instead of `nothing sent` - the
@@ -63,7 +63,9 @@ All notable changes to EssenCoder, newest release first.
   job file's tagged format, so `jobs.json` rejected the whole list the
   moment one job failed - the queue came back empty after a restart.
   The state's shape changed (same data, saveable now) and a round-trip
-  test pins every job state.
+  test pins every job state. An unreadable queue file is announced the
+  same way now: it used to look like an empty queue, and the next save
+  would have replaced it without a word.
 - **The strength picker shows your own settings too.** After an analysis, a
   new **Your settings** picture joins the Reference and the measured
   strengths: the same frame and the same window, filtered by the FFT3D
