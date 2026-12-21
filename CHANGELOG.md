@@ -27,6 +27,14 @@ All notable changes to EssenCoder, newest release first.
   Measured end to end on a real HDR10 cut (`scripts/test-hdr-static.ps1`,
   20 checks: the flags reach the encoder, the file carries both blocks
   back; the test fails with the old parse).
+- **The AV1 page's custom-options box tells the truth.** Its gray
+  example was `--hierarchical-tier 2` - a flag the encoder does not
+  have (it is `--hierarchical-levels`). The example now shows two real
+  options, and the text above the box says that while it is empty
+  nothing extra is sent. New button below: **Open the colour & HDR
+  metadata help (Appendix A.2)** - the encoder's own number lists for
+  the color primaries / transfer / matrix / range / chroma siting
+  options, in Notepad, exactly like the full-help button.
 
 ## 0.8.0 - 2026-12-21
 

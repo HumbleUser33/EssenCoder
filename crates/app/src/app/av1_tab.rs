@@ -69,6 +69,7 @@ fn crf_slider(ui: &mut egui::Ui, crf: &mut f64) -> egui::Response {
 impl EssenCoderApp {
     pub(super) fn av1_tab(&mut self, ui: &mut egui::Ui) {
         let mut want_help = false;
+        let mut want_color_help = false;
 
         egui::ScrollArea::vertical()
             .id_salt("av1_scroll")
@@ -261,17 +262,6 @@ impl EssenCoderApp {
                     } else {
                         ui.weak(format!("{} argument(s)", parsed.len()));
                     }
-                    if ui
-                        .button("Open the full encoder help")
-                        .on_hover_text(
-                            "Runs the installed SvtAv1EncApp with --full-help, saves the text \
-                             next to the app and opens it in Notepad - so the options you read \
-                             are exactly the ones of the encoder you encode with.",
-                        )
-                        .clicked()
-                    {
-                        want_help = true;
-                    }
                     let can_preview = !self.encode.running
                         && self.encode.source.is_some()
                         && !self.encode.output.trim().is_empty();
@@ -305,20 +295,51 @@ impl EssenCoderApp {
                     egui::Label::new(
                         egui::RichText::new(
                             "The app's own defaults are its tuned trade-off (see the Speed \
-                             hover) - only add something here when you know why. What you \
-                             type is passed to the encoder last, and the encoder keeps the \
-                             last value it sees, so a custom option overrides the app's own \
-                             (for instance \"--crf 26\" here wins over the CRF slider).",
+                             hover) - only add something here when you know why. While the box \
+                             is empty nothing extra is sent - the gray text inside it is only \
+                             an example. What you type is passed to the encoder last, and the \
+                             encoder keeps the last value it sees, so a custom option overrides \
+                             the app's own (for instance \"--crf 26\" here wins over the CRF \
+                             slider).",
                         )
                         .weak()
                         .small(),
                     )
                     .wrap_mode(egui::TextWrapMode::Wrap),
                 );
+                // The encoder's own texts, generated from the installed build -
+                // two buttons rather than long labels in the row above, which
+                // would not fit the 1024 window.
+                ui.horizontal(|ui| {
+                    if ui
+                        .button("Open the full encoder help")
+                        .on_hover_text(
+                            "Runs the installed SvtAv1EncApp with --full-help, saves the text \
+                             next to the app and opens it in Notepad - so the options you read \
+                             are exactly the ones of the encoder you encode with.",
+                        )
+                        .clicked()
+                    {
+                        want_help = true;
+                    }
+                    if ui
+                        .button("Open the colour & HDR metadata help (Appendix A.2)")
+                        .on_hover_text(
+                            "Runs the installed SvtAv1EncApp with --color-help: the exact \
+                             number lists for --color-primaries, --transfer-characteristics, \
+                             --matrix-coefficients, --color-range and \
+                             --chroma-sample-position (Appendix A.2 of the encoder's user \
+                             guide). Saves the text next to the app and opens it in Notepad.",
+                        )
+                        .clicked()
+                    {
+                        want_color_help = true;
+                    }
+                });
                 ui.add_sized(
                     [ui.available_width().max(300.0), 46.0],
                     egui::TextEdit::multiline(&mut self.encode.settings.custom_args)
-                        .hint_text("--hierarchical-tier 2  --enable-overlays 0"),
+                        .hint_text("--keyint 300  --enable-overlays 0"),
                 );
                 if let Some(problem) = custom_args_problem(&parsed) {
                     ui.colored_label(theme::danger(), problem);
@@ -384,6 +405,9 @@ impl EssenCoderApp {
 
         if want_help {
             self.open_encoder_help();
+        }
+        if want_color_help {
+            self.open_color_help();
         }
     }
 
@@ -695,32 +719,72 @@ impl EssenCoderApp {
         match essencoder_runner::run_capture(Command::new(&encoder).arg("--full-help")) {
             Ok(out) => {
                 let text = String::from_utf8_lossy(&out.stdout).into_owned();
-                let path = essencoder_tools::paths::data_dir().join("encoder-full-help.txt");
-                let help = match std::fs::create_dir_all(essencoder_tools::paths::data_dir())
-                    .and_then(|()| std::fs::write(&path, &text))
-                {
-                    Ok(()) => Ok(path),
-                    Err(why) => Err(format!("writing the help file: {why}")),
-                };
-                match help {
-                    Ok(path) => {
-                        let shown = path.display().to_string();
-                        self.av1.msg = match Command::new("notepad.exe").arg(&path).spawn() {
-                            Ok(_) => Some((format!("full help opened - {shown}"), false)),
-                            Err(why) => Some((format!("could not open Notepad: {why}"), true)),
-                        };
-                        self.push_log(format!("encoder full help written to {shown}"));
-                    }
-                    Err(why) => {
-                        self.av1.msg = Some((why.clone(), true));
-                        self.push_log(format!("ERROR: {why}"));
-                    }
-                }
+                self.show_encoder_help_text(&text, "encoder-full-help.txt", "full help");
             }
             Err(why) => {
                 let msg = format!("running --full-help failed: {why}");
                 self.av1.msg = Some((msg.clone(), true));
                 self.push_log(format!("ERROR: {msg}"));
+            }
+        }
+    }
+
+    /// The encoder's `--color-help` - Appendix A.2 of its user guide, the
+    /// exact number lists for the colour and HDR metadata flags (the ones
+    /// the HDR page's combos hide behind names). Same file + Notepad path
+    /// as the full help; no packaged fallback: the lists belong to the
+    /// installed build, and reading them without an encoder makes no sense.
+    fn open_color_help(&mut self) {
+        let encoder = essencoder_tools::binary_path(
+            &self.manifest,
+            &essencoder_tools::paths::tools_dir(),
+            "svt-av1",
+            "",
+        );
+        let Some(encoder) = encoder else {
+            self.av1.msg = Some((
+                "SvtAv1EncApp.exe not found - install the encoder on the Tools page \
+                 to read its exact colour option list"
+                    .to_string(),
+                true,
+            ));
+            return;
+        };
+        match essencoder_runner::run_capture(Command::new(&encoder).arg("--color-help")) {
+            Ok(out) => {
+                let text = String::from_utf8_lossy(&out.stdout).into_owned();
+                self.show_encoder_help_text(&text, "encoder-color-help.txt", "colour & HDR help");
+            }
+            Err(why) => {
+                let msg = format!("running --color-help failed: {why}");
+                self.av1.msg = Some((msg.clone(), true));
+                self.push_log(format!("ERROR: {msg}"));
+            }
+        }
+    }
+
+    /// Shared tail of both help buttons: save the text under `data/`, open
+    /// it in Notepad, say so in the page line and the log.
+    fn show_encoder_help_text(&mut self, text: &str, file_name: &str, label: &str) {
+        let path = essencoder_tools::paths::data_dir().join(file_name);
+        let help = match std::fs::create_dir_all(essencoder_tools::paths::data_dir())
+            .and_then(|()| std::fs::write(&path, text))
+        {
+            Ok(()) => Ok(path),
+            Err(why) => Err(format!("writing the help file: {why}")),
+        };
+        match help {
+            Ok(path) => {
+                let shown = path.display().to_string();
+                self.av1.msg = match Command::new("notepad.exe").arg(&path).spawn() {
+                    Ok(_) => Some((format!("{label} opened - {shown}"), false)),
+                    Err(why) => Some((format!("could not open Notepad: {why}"), true)),
+                };
+                self.push_log(format!("encoder {label} written to {shown}"));
+            }
+            Err(why) => {
+                self.av1.msg = Some((why.clone(), true));
+                self.push_log(format!("ERROR: {why}"));
             }
         }
     }
