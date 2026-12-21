@@ -42,7 +42,7 @@ impl EssenCoderApp {
             .show(ui, |ui| {
                 ui.label(
                     "A profile stores the settings of the Audio, Subtitles, Crop, Denoise, \
-                     Resize, AV1, Grain, Auto-Boost and Muxing pages - audio choices included, \
+                     Resize, AV1, Auto-Boost, Grain and Muxing pages - audio choices included, \
                      so a shared profile also changes which tracks another movie's file keeps. \
                      It never stores the source file, the output name, or the Auto-Boost zones \
                      of a given video.",

@@ -148,8 +148,8 @@ enum Section {
     Denoise,
     Resize,
     Av1,
-    Grain,
     AutoBoost,
+    Grain,
     Muxing,
     Encode,
     Profiles,
@@ -165,8 +165,8 @@ impl Section {
         Section::Denoise,
         Section::Resize,
         Section::Av1,
-        Section::Grain,
         Section::AutoBoost,
+        Section::Grain,
         Section::Muxing,
         Section::Encode,
         Section::Profiles,
@@ -987,9 +987,11 @@ fn section_hint(section: Section) -> &'static str {
 mod tests {
     use super::*;
 
-    /// The sidebar IS the pipeline, so its order is worth pinning: Muxing
-    /// sits right before Encode (the last look at the tracks before the file
-    /// is written), and each page appears exactly once.
+    /// The sidebar IS the pipeline, so its order is worth pinning: Auto-Boost
+    /// comes before Grain (the grain table is analysed beside the Auto-Boost
+    /// pass, so the page follows when it runs), Muxing sits right before
+    /// Encode (the last look at the tracks before the file is written), and
+    /// each page appears exactly once.
     #[test]
     fn sidebar_order_is_the_pipeline() {
         let labels: Vec<&str> = Section::ALL.iter().map(|s| s.label()).collect();
@@ -1004,8 +1006,8 @@ mod tests {
                 "Denoise",
                 "Resize",
                 "AV1",
-                "Grain",
                 "Auto-Boost",
+                "Grain",
                 "Muxing",
                 "Encode",
                 "Profiles",

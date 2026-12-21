@@ -1,6 +1,6 @@
 //! The Encode page: single-encode actions, the queue, and the bottom strip
 //! (progress bar, command preview, encoder log). The settings live on their
-//! own sidebar pages (Video, Crop, Denoise, Resize, AV1, Grain, Auto-Boost).
+//! own sidebar pages (Video, Crop, Denoise, Resize, AV1, Auto-Boost, Grain).
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
