@@ -1043,6 +1043,36 @@ mod tests {
         assert_eq!(app.section, Section::Muxing, "a bad name keeps the page");
     }
 
+    /// Opening a movie is a hard boundary for the Denoise page: the film
+    /// analysis of the previous one (verdict, pictures, a running pass) and
+    /// the FFT3D tick must not follow the new file. The generation cell the
+    /// old threads hold is the mechanism: bumping it drops their late events.
+    #[test]
+    fn opening_a_new_source_resets_the_film_analysis() {
+        let mut app = EssenCoderApp::default();
+        app.encode.settings.filters.denoise.enabled = true;
+        app.encode.autofit.error = Some("leftover of the previous movie".to_string());
+        app.encode.autofit.running = true;
+        let old_cell = app.encode.autofit.pass_gen.clone();
+        let ctx = egui::Context::default();
+        app.open_source(&ctx, std::path::PathBuf::from("Z:\\another-movie.mkv"));
+        assert!(!app.encode.settings.filters.denoise.enabled);
+        assert!(!app.encode.autofit.running);
+        assert!(app.encode.autofit.report.is_none());
+        assert!(app.encode.autofit.error.is_none());
+        // The state carries a fresh cell (0); the cell a running thread of
+        // the previous movie holds was bumped, so its send wrapper now
+        // drops everything it still emits.
+        assert_eq!(
+            app.encode
+                .autofit
+                .pass_gen
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        assert_eq!(old_cell.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
     /// The Video page's source-index row must render every state without
     /// a window: building (bar + fps + ETA + Cancel), pre-warmed ready,
     /// a failed pre-warm, and a cancelled one - the states a user can

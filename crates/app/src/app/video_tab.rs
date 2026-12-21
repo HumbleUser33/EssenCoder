@@ -153,6 +153,30 @@ impl EssenCoderApp {
         // `.lwi` is for another file): stop a running one. Its thread
         // removes any partial index the killed child left behind.
         index_prewarm::stop_current();
+        // The film analysis (the Denoise page's "Analyze film") belongs to
+        // the previous movie like the crop does: its verdict, ladder and
+        // pictures describe another frame. Stop a running pass or master
+        // batch, drop the whole state, and switch FFT3D off - a denoiser
+        // tuned for another film is worse than none, and the grain table
+        // follows the same gate. The analysis CACHE survives: re-analysing
+        // this film later serves the stored fit and the recorded pick.
+        let had_analysis = {
+            let af = &self.encode.autofit;
+            af.running || af.masters_busy || af.report.is_some() || af.error.is_some()
+        };
+        let denoise_on = self.encode.settings.filters.denoise.enabled;
+        // Bump the old state's generation first (that is the cell the
+        // running threads compare against), then kill, then replace.
+        self.encode
+            .autofit
+            .pass_gen
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.cancel_autofit();
+        self.encode.autofit = Default::default();
+        self.encode.settings.filters.denoise.enabled = false;
+        if had_analysis || denoise_on {
+            self.push_log("denoise page: FFT3D off, film analysis reset for the new source");
+        }
         self.encode.source = Some(path.clone());
         self.encode.info = None;
         self.encode.mkv_tracks = None;

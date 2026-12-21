@@ -1166,6 +1166,20 @@ pub(crate) struct AutofitState {
     /// Why the last master batch gave up (a muted line by the sliders -
     /// the picker works without masters, so it never goes to `error`).
     pub masters_note: Option<String>,
+    /// Generation counter shared with every running pass: `open_source`
+    /// bumps it when a new movie arrives, and the thread's send wrapper
+    /// drops all further events of a pass started before the bump (the
+    /// killed children still emit a final error, which must not appear
+    /// on another film's page). A reset state carries a fresh cell.
+    pub pass_gen: Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// Generation guard for the analysis threads (see
+/// `AutofitState::pass_gen`): events of generation `my_gen` are forwarded
+/// only while the shared cell still carries that value - after a
+/// `open_source` bump, the killed children's final reports are dropped.
+fn autofit_forward(gen: &std::sync::atomic::AtomicU64, my_gen: u64) -> bool {
+    gen.load(std::sync::atomic::Ordering::Relaxed) == my_gen
 }
 
 /// The full-frame masters of one report, kinds in the report's order.
@@ -1375,9 +1389,17 @@ impl EssenCoderApp {
         };
         let tx = self.tx.clone();
         let ctx = ctx.clone();
+        // Generation guard (see AutofitState::pass_gen): if the user
+        // opens another movie mid-analysis, the reset bumps the cell and
+        // this thread's further events - including the killed child's
+        // final error - never reach the new source's state.
+        let gen = st.pass_gen.clone();
+        let my_gen = gen.load(std::sync::atomic::Ordering::Relaxed);
         std::thread::spawn(move || {
             let send = |ev: WorkerEvent| {
-                tx.send(ev).ok();
+                if autofit_forward(&gen, my_gen) {
+                    tx.send(ev).ok();
+                }
                 ctx.request_repaint();
             };
             let result = run(&req, &send);
@@ -1532,9 +1554,15 @@ impl EssenCoderApp {
         let frame = samples.info.frame;
         let tx = self.tx.clone();
         let ctx = ctx.clone();
+        // Same generation guard as start_autofit: a batch of the previous
+        // movie may not report into the new source's state.
+        let gen = st.pass_gen.clone();
+        let my_gen = gen.load(std::sync::atomic::Ordering::Relaxed);
         std::thread::spawn(move || {
             let send = |ev: WorkerEvent| {
-                tx.send(ev).ok();
+                if autofit_forward(&gen, my_gen) {
+                    tx.send(ev).ok();
+                }
                 ctx.request_repaint();
             };
             let result = render_masters(&req, frame, &kinds, selected, &send);
@@ -1593,5 +1621,24 @@ impl EssenCoderApp {
             st.masters = None;
             st.masters_note = Some(why);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The open_source reset must silence a pass that is still winding
+    /// down: its generation no longer matches the shared cell, so every
+    /// further event - the killed child's final error included - is
+    /// dropped before it can touch the new movie's state.
+    #[test]
+    fn a_stale_generation_silences_the_old_pass() {
+        let cell = std::sync::atomic::AtomicU64::new(7);
+        assert!(autofit_forward(&cell, 7));
+        cell.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        assert!(!autofit_forward(&cell, 7));
+        // A pass started after the reset carries the new value and lives.
+        assert!(autofit_forward(&cell, 8));
     }
 }
