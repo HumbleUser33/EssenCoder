@@ -86,18 +86,6 @@ All notable changes to EssenCoder, newest release first.
   frame count, the same file within the noise a plain repeat already has,
   and a run that costs exactly the hold; cancelled while frozen - the
   encoder resumed before the kill, no orphan process.
-- **A Pause button on a running encode.** It freezes the encoder process
-  itself, so the filter pipeline feeding it fills the pipe and stops with
-  it, and Resume picks the work up on the very frame it left: the file is
-  not touched while paused and nothing is lost. It appears next to Cancel
-  on the Encode page and in the queue's toolbar, the progress bar reads
-  `paused - ...` while frozen, and the button is dead until the final
-  encode really runs (freezing the Auto-Boost analysis would only make the
-  wait longer). Cancel always wins: it unfreezes the encoder first, so a
-  pause can never hold a job hostage nor leave a frozen process behind.
-  Measured (`scripts/test-pause.ps1`): the same job plain, then paused -
-  the paused file comes out identical and the run costs exactly the hold;
-  cancelled while frozen, no orphan encoder process survives.
 
 ## 0.8.0 - 2026-12-21
 
