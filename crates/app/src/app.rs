@@ -1659,7 +1659,9 @@ mod tests {
                 info: essencoder_core::autofit::SampleInfo {
                     frame: 960,
                     region: [960, 540, 480, 270],
-                    kinds: ["off", "s2", "s3", "s4"]
+                    // The measured kinds plus the app-side "Your settings"
+                    // slot (rendered on click, no cached file).
+                    kinds: ["off", "s2", "s3", "s4", "custom"]
                         .iter()
                         .map(|k| k.to_string())
                         .collect(),
@@ -1669,6 +1671,7 @@ mod tests {
                     .map(|k| {
                         std::path::PathBuf::from(format!("data/autofitcache/fake.sample-{k}.ppm"))
                     })
+                    .chain(std::iter::once(std::path::PathBuf::new()))
                     .collect(),
             }),
             source: std::path::PathBuf::from("Test-samples/fake.mkv"),
@@ -1687,6 +1690,8 @@ mod tests {
             pics: ["test-off", "test-s2", "test-s3", "test-s4"]
                 .iter()
                 .map(|n| Some(tex(n)))
+                // The "your settings" slot has no small cached picture.
+                .chain(std::iter::once(None))
                 .collect(),
         });
         app.encode.autofit.sample_key = Some(std::path::PathBuf::from(
@@ -1705,19 +1710,34 @@ mod tests {
                 std::path::PathBuf::new(),
                 std::path::PathBuf::new(),
                 std::path::PathBuf::from("data/autofit-masters/af-master-s4.ppm"),
+                // The "your settings" master: rendered on its own click.
+                std::path::PathBuf::new(),
             ],
-            tex: vec![None, None, None, {
-                // Half the fixture's frame is plenty: the draw cuts its
-                // window from the TEXTURE's resolution (pan 0.5/0.25 on
-                // a 1024x576 master lands inside, like on real footage).
-                let mut big = vec![7u8; 1024 * 576 * 3];
-                big[0] = 200;
-                Some(ctx.load_texture(
-                    "test-master-s4",
-                    egui::ColorImage::from_rgb([1024, 576], &big),
-                    egui::TextureOptions::NEAREST,
-                ))
-            }],
+            tex: vec![
+                None,
+                None,
+                None,
+                {
+                    // Half the fixture's frame is plenty: the draw cuts its
+                    // window from the TEXTURE's resolution (pan 0.5/0.25 on
+                    // a 1024x576 master lands inside, like on real footage).
+                    let mut big = vec![7u8; 1024 * 576 * 3];
+                    big[0] = 200;
+                    Some(ctx.load_texture(
+                        "test-master-s4",
+                        egui::ColorImage::from_rgb([1024, 576], &big),
+                        egui::TextureOptions::NEAREST,
+                    ))
+                },
+                None,
+            ],
+            custom_label: Some(
+                "FFT3D exactly as the encoder would run it now: FFT3D(clip, sigma=2.5, \
+                 planes=[0]) - Resize is deliberately NOT applied, so the pictures stay \
+                 pixel-aligned"
+                    .to_string(),
+            ),
+            full: true,
         });
         app.encode.autofit.pan_x = 0.5;
         app.encode.autofit.pan_y = 0.25;
@@ -1759,6 +1779,20 @@ mod tests {
         app.encode.autofit.error = None;
         app.encode.autofit.masters_busy = true;
         app.encode.autofit.label = "full-frame picture s2 (2 of 4)".to_string();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let ctx = ui.ctx().clone();
+            egui::CentralPanel::default().show(ui, |ui| {
+                app.page(ui, &ctx, Section::Denoise);
+            });
+        });
+        out.textures_delta.clear();
+        // The "Your settings" slot selected while it has no master of its
+        // own: its own Render button and the "(not rendered yet)" line
+        // draw, and the picker's apply button is disabled (that picture
+        // carries no measurable sigma - the unit test in autofit.rs pins
+        // `sample_filter_call(CUSTOM_KIND) == None`).
+        app.encode.autofit.masters_busy = false;
+        app.encode.autofit.sample_sel = 4;
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let ctx = ui.ctx().clone();
             egui::CentralPanel::default().show(ui, |ui| {

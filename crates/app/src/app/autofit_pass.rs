@@ -57,6 +57,11 @@ pub(crate) struct AutofitReq {
     /// PQ/HLG source: the PNGs go through the bench's tonemap chain.
     pub hdr: bool,
     pub cache_dir: PathBuf,
+    /// The live `core.fft3dneocl.FFT3D(...)` line for the "Your settings"
+    /// picture (from the Denoise page's current settings). Only the
+    /// full-frame batch reads it, for the `CUSTOM_KIND` slot; the probe
+    /// run itself leaves it empty.
+    pub custom_call: String,
     pub cancel: Arc<essencoder_runner::Cancel>,
     pub pids: Arc<Mutex<Vec<u32>>>,
 }
@@ -589,11 +594,17 @@ fn render_masters(
     frame: u64,
     kinds: &[String],
     selected: usize,
+    only: Option<usize>,
     send: &(dyn Fn(WorkerEvent) + Send + Sync),
 ) -> Result<(), String> {
     let dir = masters_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
-    sweep_masters_dir();
+    if only.is_none() {
+        // A covering batch owns the folder: it starts clean. A single-kind
+        // refresh (the "your settings" click) must NOT sweep - the other
+        // masters of the same report are still referenced by the page.
+        sweep_masters_dir();
+    }
     // vspipe resolves relative paths from its own working directory:
     // pin the absolute source (the same rule as the probe run itself).
     let source = std::path::absolute(&req.source).unwrap_or_else(|_| req.source.clone());
@@ -601,27 +612,43 @@ fn render_masters(
         pids: &req.pids,
         cancel: &req.cancel,
     };
-    let order: Vec<usize> = std::iter::once(selected)
-        .chain((0..kinds.len()).filter(|i| *i != selected))
-        .collect();
+    // `only` = the explicit click on one picture (the custom tab): render
+    // that one and nothing else, so checking "your settings" costs a
+    // single child. Otherwise: the selected kind first, then the rest.
+    let order: Vec<usize> = match only {
+        Some(i) if i < kinds.len() => vec![i],
+        _ => std::iter::once(selected)
+            .chain((0..kinds.len()).filter(|i| *i != selected))
+            .collect(),
+    };
     let mut ready = 0usize;
     for &i in &order {
         if req.cancel.is_cancelled() {
             return Err("cancelled".to_string());
         }
         let kind = &kinds[i];
+        let is_custom = kind == af::CUSTOM_KIND;
         send(WorkerEvent::AutofitProgress {
             done: ready,
-            total: kinds.len(),
+            total: order.len(),
             label: format!(
-                "full-frame picture {kind} ({} of {})",
+                "full-frame picture {} ({} of {})",
+                if is_custom { "your settings" } else { kind },
                 ready + 1,
-                kinds.len()
+                order.len()
             ),
         });
         let vpy = dir.join(format!("af-master-{kind}.vpy"));
         let ppm = dir.join(format!("af-master-{kind}.ppm"));
-        let call = af::sample_filter_call(kind).unwrap_or_default();
+        // The custom slot renders the ENCODER's own line (sigma, planes,
+        // everything from the Denoise page right now) - the ladder kinds
+        // keep their probe calls. `probe_sample_vpy` accepts "" (raw film,
+        // which is what a disabled denoiser means).
+        let call = if is_custom {
+            req.custom_call.clone()
+        } else {
+            af::sample_filter_call(kind).unwrap_or_default()
+        };
         // frame+5 keeps the denoiser's temporal context, exactly like
         // the small pictures (their window was cut by ffmpeg instead).
         if std::fs::write(
@@ -1161,6 +1188,11 @@ pub(crate) struct AutofitState {
     /// A master render batch is running (its children sit in
     /// `masters_pids`; the page's Cancel stops both passes).
     pub masters_busy: bool,
+    /// What the running batch covers: `true` = every picture kind (a pan
+    /// request), `false` = the single "your settings" render. Its completion
+    /// promotes `MastersState::full`, which is what tells a later pan that
+    /// the strengths are already on disk.
+    pub masters_scope_full: bool,
     pub masters_cancel: Arc<essencoder_runner::Cancel>,
     pub masters_pids: Arc<Mutex<Vec<u32>>>,
     /// Why the last master batch gave up (a muted line by the sliders -
@@ -1194,6 +1226,14 @@ pub(crate) struct MastersState {
     /// Per kind: the texture once uploaded (lazy - only the kinds the
     /// page actually shows get one).
     pub tex: Vec<Option<egui::TextureHandle>>,
+    /// The settings line this batch rendered its custom picture with
+    /// (shown as the caption - so a picture never claims settings it did
+    /// not use). `None` = never rendered.
+    pub custom_label: Option<String>,
+    /// A batch covering EVERY kind finished. A single-kind refresh (the
+    /// "your settings" click) does not set it, so panning later still
+    /// renders the kinds that batch skipped.
+    pub full: bool,
 }
 
 impl Default for MastersState {
@@ -1202,6 +1242,8 @@ impl Default for MastersState {
             key: PathBuf::new(),
             paths: Vec::new(),
             tex: Vec::new(),
+            custom_label: None,
+            full: false,
         }
     }
 }
@@ -1362,6 +1404,7 @@ impl EssenCoderApp {
         st.sample_sel = 0;
         st.masters = None;
         st.masters_busy = false;
+        st.masters_scope_full = false;
         st.masters_note = None;
         st.pan_x = 0.0;
         st.pan_y = 0.0;
@@ -1384,6 +1427,7 @@ impl EssenCoderApp {
             hdr: info.hdr.hdr10 || info.hdr.hlg,
             cache_dir: essencoder_core::caches::CacheKind::AutoFit
                 .dir(&essencoder_tools::paths::data_dir()),
+            custom_call: String::new(), // only the master batch uses it
             cancel: st.cancel.clone(),
             pids: st.pids.clone(),
         };
@@ -1446,9 +1490,17 @@ impl EssenCoderApp {
         st.running = false;
         st.label.clear();
         match result {
-            Ok(report) => {
+            Ok(mut report) => {
                 st.done = st.total;
                 st.error = None;
+                // Append the app-side "Your settings" picture after the
+                // measured kinds: no small picture (empty path - it only
+                // renders as a full frame on click), and it must never
+                // reach `sample_sigma` (see the "Use this strength"
+                // guard). The cache entry itself keeps the real kinds.
+                if let Some(s) = &mut report.samples {
+                    af::append_custom_kind(&mut s.info.kinds, &mut s.paths);
+                }
                 st.report = Some(report);
             }
             Err(why) => {
@@ -1464,17 +1516,26 @@ impl EssenCoderApp {
     /// keep drawing meanwhile; each strength becomes pannable as its
     /// event lands. The batch belongs to one report - dragging again
     /// after it finished never re-renders.
-    pub(super) fn start_autofit_masters(&mut self, ctx: &egui::Context) {
+    ///
+    /// `only` = the click on the "Your settings" picture: render that one
+    /// kind alone (a settings check must not cost the whole batch), and
+    /// on a re-click refresh it even when its master already exists -
+    /// that IS the documented way to see changed settings.
+    pub(super) fn start_autofit_masters(&mut self, ctx: &egui::Context, only: Option<usize>) {
         {
             let st = &self.encode.autofit;
             if st.masters_busy {
                 return;
             }
             // A batch already exists for the report whose textures are
-            // loaded: it either finished or is still running - leave it.
-            if let (Some(m), Some(key)) = (st.masters.as_ref(), st.sample_key.as_ref()) {
-                if m.key == *key {
-                    return;
+            // loaded AND it covered every kind: it either finished or is
+            // still running - leave it. (A single-kind refresh is explicitly
+            // asked for, so it goes through even then.)
+            if only.is_none() {
+                if let (Some(m), Some(key)) = (st.masters.as_ref(), st.sample_key.as_ref()) {
+                    if m.key == *key && m.full {
+                        return;
+                    }
                 }
             }
             if st.report.as_ref().and_then(|r| r.samples.clone()).is_none() {
@@ -1520,16 +1581,52 @@ impl EssenCoderApp {
             .join("vszip")
             .join("vszip.dll");
         let crop = self.encode.settings.filters.crop;
+        // The "Your settings" line is a snapshot of the page at click
+        // time (taken before the state borrow): the picture and its
+        // caption must say the same thing, even if a slider moves while
+        // the child renders.
+        let custom_call = self.encode.settings.filters.denoise.vpy_filter_line();
+        let custom_label = if custom_call.is_empty() {
+            "the denoiser is OFF right now - this is the raw film".to_string()
+        } else {
+            format!(
+                "FFT3D exactly as the encoder would run it now: {} - Resize is deliberately NOT applied, so the pictures stay pixel-aligned",
+                custom_call.trim_start_matches("clip = core.fft3dneocl.")
+            )
+        };
         let st = &mut self.encode.autofit;
         let kinds = samples.info.kinds.clone();
         let selected = st.sample_sel.min(kinds.len().saturating_sub(1));
-        st.masters = Some(MastersState {
-            key: samples.paths[0].clone(),
-            paths: vec![PathBuf::new(); kinds.len()],
-            tex: vec![None; kinds.len()],
-        });
+        let refresh_same = st
+            .masters
+            .as_ref()
+            .is_some_and(|m| m.key == samples.paths[0] && only.is_some());
+        if refresh_same {
+            // Single-picture refresh of the current batch: the OTHER
+            // masters stay valid; only the target slot goes stale.
+            if let Some(m) = st.masters.as_mut() {
+                if let Some(i) = only {
+                    if let Some(p) = m.paths.get_mut(i) {
+                        *p = PathBuf::new();
+                    }
+                    if let Some(t) = m.tex.get_mut(i) {
+                        *t = None;
+                    }
+                }
+                m.custom_label = Some(custom_label);
+            }
+        } else {
+            st.masters = Some(MastersState {
+                key: samples.paths[0].clone(),
+                paths: vec![PathBuf::new(); kinds.len()],
+                tex: vec![None; kinds.len()],
+                custom_label: Some(custom_label),
+                full: false,
+            });
+        }
         st.masters_note = None;
         st.masters_busy = true;
+        st.masters_scope_full = only.is_none();
         st.masters_cancel = Arc::new(essencoder_runner::Cancel::new());
         let req = AutofitReq {
             ffmpeg,
@@ -1548,6 +1645,7 @@ impl EssenCoderApp {
             duration_secs: info.duration_secs,
             hdr: info.hdr.hdr10 || info.hdr.hlg,
             cache_dir: rep.cache_dir,
+            custom_call,
             cancel: st.masters_cancel.clone(),
             pids: st.masters_pids.clone(),
         };
@@ -1565,7 +1663,7 @@ impl EssenCoderApp {
                 }
                 ctx.request_repaint();
             };
-            let result = render_masters(&req, frame, &kinds, selected, &send);
+            let result = render_masters(&req, frame, &kinds, selected, only, &send);
             send(WorkerEvent::AutofitMastersDone(result));
         });
     }
@@ -1615,11 +1713,25 @@ impl EssenCoderApp {
     pub(super) fn handle_autofit_masters_done(&mut self, result: Result<(), String>) {
         let st = &mut self.encode.autofit;
         st.masters_busy = false;
-        if let Err(why) = result {
-            // Never fatal: the picker keeps its small pictures. Say why
-            // beside the sliders so they do not simply look dead.
-            st.masters = None;
-            st.masters_note = Some(why);
+        match result {
+            Ok(()) => {
+                // A covering batch makes its report pannable everywhere; a
+                // single "your settings" render does not (the strengths the
+                // user never rendered must still arrive on the next pan).
+                if st.masters_scope_full {
+                    if let Some(m) = st.masters.as_mut() {
+                        m.full = true;
+                    }
+                }
+            }
+            Err(why) => {
+                // Never fatal: the picker keeps its small pictures. Say why
+                // beside the sliders so they do not simply look dead. The
+                // masters that DID render stay valid (a failed "your
+                // settings" refresh must not throw away the strengths on
+                // disk), only the slot that never completed stays empty.
+                st.masters_note = Some(why);
+            }
         }
     }
 }

@@ -745,6 +745,13 @@ pub fn sample_kinds(d: &AutoFitDecision) -> Option<Vec<String>> {
     Some(kinds)
 }
 
+/// A picture kind the APP appends after a report lands: not a ladder
+/// strength but "FFT3D with the settings the user has on the page right
+/// now" (rendered by the master batch with the encoder's own filter line).
+/// It has no cached small picture (empty path) and never feeds
+/// `sample_sigma` / "Use this strength" - it is what you already have.
+pub const CUSTOM_KIND: &str = "custom";
+
 /// The strength a picture kind stands for (`"off"` = 0.0, `"s3"` = 3.0) -
 /// the picker's button -> setting map.
 pub fn sample_sigma(kind: &str) -> f64 {
@@ -774,10 +781,24 @@ pub fn pan_for_region(region: (u32, u32, u32, u32), frame: (u32, u32)) -> (f32, 
 }
 
 /// The filter call behind one sample kind (`"off"` = no filter call at
-/// all, else luma-only bt 5 exactly like `apply_choice`).
+/// all, else luma-only bt 5 exactly like `apply_choice`). `None` for
+/// [`CUSTOM_KIND`]: the picture of the page's own settings is not a
+/// measured rung and has no probe call.
 pub fn sample_filter_call(kind: &str) -> Option<String> {
     let sigma = kind.strip_prefix('s')?.parse::<f64>().ok()?;
     Some(fft3d_probe_call(sigma, AUTO_BT, true))
+}
+
+/// Append [`CUSTOM_KIND`] to a finished sample set (idempotent). It has
+/// no cached file, so the paths list gets an empty entry of its own and
+/// both lists stay the same length - the page renders that picture as a
+/// full frame when it is clicked.
+pub fn append_custom_kind(kinds: &mut Vec<String>, paths: &mut Vec<std::path::PathBuf>) {
+    if kinds.iter().any(|k| k == CUSTOM_KIND) {
+        return;
+    }
+    kinds.push(CUSTOM_KIND.to_string());
+    paths.push(std::path::PathBuf::new());
 }
 
 /// What a finished sample set carries alongside the fit (cached): which
@@ -922,6 +943,27 @@ mod tests {
         // Nothing measured -> nothing to show (kinds None, never empty).
         d.ladder.clear();
         assert!(sample_kinds(&d).is_none());
+    }
+
+    #[test]
+    fn the_custom_picture_is_appended_once_and_is_no_rung() {
+        // The app-side "Your settings" picture joins the measured kinds
+        // after a report lands: idempotent, paths aligned, and it carries
+        // no probe call (so it can never be mistaken for a ladder rung).
+        assert!(sample_filter_call(CUSTOM_KIND).is_none());
+        let mut kinds = vec!["off".to_string(), "s2".to_string()];
+        let mut paths = vec![
+            std::path::PathBuf::from("a.ppm"),
+            std::path::PathBuf::from("b.ppm"),
+        ];
+        append_custom_kind(&mut kinds, &mut paths);
+        append_custom_kind(&mut kinds, &mut paths);
+        assert_eq!(
+            kinds,
+            ["off".to_string(), "s2".to_string(), CUSTOM_KIND.to_string()]
+        );
+        assert_eq!(paths.len(), 3);
+        assert!(paths[2].as_os_str().is_empty());
     }
 
     #[test]

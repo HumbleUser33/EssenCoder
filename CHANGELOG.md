@@ -64,6 +64,15 @@ All notable changes to EssenCoder, newest release first.
   moment one job failed - the queue came back empty after a restart.
   The state's shape changed (same data, saveable now) and a round-trip
   test pins every job state.
+- **The strength picker shows your own settings too.** After an analysis, a
+  new **Your settings** picture joins the Reference and the measured
+  strengths: the same frame and the same window, filtered by the FFT3D
+  settings you have on the page right now - exactly the line the encoder
+  would run. It renders on a click (one picture, a few seconds, no encode),
+  its caption quotes the filter line it was rendered with, and the Resize
+  page is deliberately left out so every picture stays on the same pixels.
+  "Use this strength" stays disabled while this picture is shown: it is
+  what you already have, not a strength to apply.
 
 ## 0.8.0 - 2026-12-21
 

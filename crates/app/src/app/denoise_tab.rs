@@ -51,6 +51,8 @@ impl EssenCoderApp {
         let mut new_pan: Option<(f32, f32)> = None;
         let mut want_master_tex: Option<usize> = None;
         let mut want_masters = false;
+        // The explicit render of the "Your settings" picture (one kind).
+        let mut want_custom: Option<usize> = None;
 
         egui::ScrollArea::vertical()
             .id_salt("denoise_scroll")
@@ -160,23 +162,51 @@ impl EssenCoderApp {
                             );
                         }
                         ui.horizontal(|ui| {
+                            // The "Your settings" picture is the denoiser the
+                            // page already runs, not a measured rung: applying
+                            // it would write a strength nobody measured (and
+                            // its kind has no sigma), so the button waits for
+                            // a Reference or a sigma button.
+                            let sel_custom = self
+                                .encode
+                                .autofit
+                                .report
+                                .as_ref()
+                                .and_then(|r| r.samples.as_ref())
+                                .and_then(|s| {
+                                    s.info.kinds.get(
+                                        self.encode
+                                            .autofit
+                                            .sample_sel
+                                            .min(s.info.kinds.len().saturating_sub(1)),
+                                    )
+                                })
+                                .is_some_and(|k| k == af::CUSTOM_KIND);
+                            let can_apply = !self.encode.autofit.running && !sel_custom;
+                            let apply_tip = if sel_custom {
+                                "\"Your settings\" shows what the page already applies - it is\n\
+                                 not a measured strength, so there is nothing to write.\n\
+                                 Pick Reference or a sigma button to apply and remember."
+                                    .to_string()
+                            } else {
+                                "Writes the strength selected on the pictures below\n\
+                                 (luma-only FFT3D with bt 5; Reference = the denoiser\n\
+                                 off) and remembers it for this film - the next\n\
+                                 analysis of this movie opens on your pick."
+                                    .to_string()
+                            };
                             if ui
                                 .add_enabled(
-                                    !self.encode.autofit.running,
+                                    can_apply,
                                     theme::primary_button(
                                         format!("{} Use this strength", theme::icon::CHECK),
                                         // The same flag as add_enabled: egui does not
                                         // dim an explicitly-filled button, so passing
                                         // `true` here left it amber while unclickable.
-                                        !self.encode.autofit.running,
+                                        can_apply,
                                     ),
                                 )
-                                .on_hover_text(
-                                    "Writes the strength selected on the pictures below\n\
-                                     (luma-only FFT3D with bt 5; Reference = the denoiser\n\
-                                     off) and remembers it for this film - the next\n\
-                                     analysis of this movie opens on your pick.",
-                                )
+                                .on_hover_text(apply_tip)
                                 .clicked()
                             {
                                 want_apply = true;
@@ -235,6 +265,48 @@ impl EssenCoderApp {
                                     .min(info.kinds.len().saturating_sub(1));
                                 ui.horizontal_wrapped(|ui| {
                                     for (i, kind) in info.kinds.iter().enumerate() {
+                                        if kind == af::CUSTOM_KIND {
+                                            // Not a measured rung: the
+                                            // denoiser with the sliders of
+                                            // THIS page, so a user who set
+                                            // FFT3D by hand can see what
+                                            // they have beside the probe's
+                                            // suggestions. No small picture
+                                            // exists for it (it renders as a
+                                            // full frame, on click only).
+                                            let has = st
+                                                .masters
+                                                .as_ref()
+                                                .filter(|m| m.key == samples.paths[0])
+                                                .and_then(|m| m.paths.get(i))
+                                                .is_some_and(|p| !p.as_os_str().is_empty());
+                                            let mut tip = String::from(
+                                                "FFT3D with the settings of this page right now \
+                                                 (Resize is\nnot applied, so every picture stays \
+                                                 on the same pixels).\nIt renders as a full frame, \
+                                                 a few seconds. It is not a\nmeasured strength, so \
+                                                 \"Use this strength\" ignores it.",
+                                            );
+                                            if let Some(label) = st
+                                                .masters
+                                                .as_ref()
+                                                .and_then(|m| m.custom_label.as_ref())
+                                            {
+                                                tip.push_str("\n\n");
+                                                tip.push_str(label);
+                                            }
+                                            if ui
+                                                .selectable_label(sel == i, "Your settings")
+                                                .on_hover_text(tip)
+                                                .clicked()
+                                            {
+                                                want_sample_sel = Some(i);
+                                                if !has {
+                                                    want_custom = Some(i);
+                                                }
+                                            }
+                                            continue;
+                                        }
                                         let sigma = af::sample_sigma(kind);
                                         let point = d
                                             .ladder
@@ -280,7 +352,35 @@ impl EssenCoderApp {
                                     }
                                 });
                                 let kind = &info.kinds[sel];
-                                let caption = if sel == 0 {
+                                let caption = if kind == af::CUSTOM_KIND {
+                                    // The line the batch really rendered
+                                    // with (never what the sliders say NOW,
+                                    // a picture must not claim settings it
+                                    // did not use).
+                                    st.masters
+                                        .as_ref()
+                                        .filter(|m| m.key == samples.paths[0])
+                                        .and_then(|m| m.custom_label.clone())
+                                        .unwrap_or_else(|| {
+                                            let live = self
+                                                .encode
+                                                .settings
+                                                .filters
+                                                .denoise
+                                                .vpy_filter_line();
+                                            if live.is_empty() {
+                                                "renders on the first click: the denoiser is OFF \
+                                                 right now, so this is the raw film"
+                                                    .to_string()
+                                            } else {
+                                                format!(
+                                                    "renders on the first click: {} (Resize not \
+                                                     applied, so the pictures stay pixel-aligned)",
+                                                    live.trim_start_matches("clip = core.fft3dneocl.")
+                                                )
+                                            }
+                                        })
+                                } else if sel == 0 {
                                     "no denoiser (reference) - what the film looks like as-is"
                                         .to_string()
                                 } else {
@@ -357,6 +457,31 @@ impl EssenCoderApp {
                                         pan_y = py;
                                         new_pan = Some((px, py));
                                         want_masters = true;
+                                    }
+                                    // "Your settings" is not a measured rung:
+                                    // its picture exists only once it was
+                                    // rendered, and re-renders on an explicit
+                                    // click after the sliders changed.
+                                    if kind == af::CUSTOM_KIND && !masters_running {
+                                        let has = masters
+                                            .and_then(|m| m.paths.get(sel))
+                                            .is_some_and(|p| !p.as_os_str().is_empty());
+                                        let label = if has {
+                                            "Update this picture"
+                                        } else {
+                                            "Render this picture"
+                                        };
+                                        if ui
+                                            .button(label)
+                                            .on_hover_text(
+                                                "renders the FFT3D settings of this page on this \
+                                                 one frame\n(a few seconds, no encoder, no \
+                                                 temporary next to your movie)",
+                                            )
+                                            .clicked()
+                                        {
+                                            want_custom = Some(sel);
+                                        }
                                     }
                                     if masters_running {
                                         ui.spinner();
@@ -442,7 +567,19 @@ impl EssenCoderApp {
                                         );
                                     }
                                     None => {
-                                        ui.weak("(picture unavailable)");
+                                        if kind == af::CUSTOM_KIND {
+                                            // Never a cached small picture:
+                                            // it only exists as a full frame.
+                                            if masters_running {
+                                                ui.weak("(rendering your settings...)");
+                                            } else {
+                                                ui.weak(
+                                                    "(not rendered yet - use the button above)",
+                                                );
+                                            }
+                                        } else {
+                                            ui.weak("(picture unavailable)");
+                                        }
                                     }
                                 }
                                 ui.weak(format!(
@@ -761,7 +898,12 @@ impl EssenCoderApp {
             self.load_autofit_master_tex(&ctx, sel);
         }
         if want_masters {
-            self.start_autofit_masters(&ctx);
+            self.start_autofit_masters(&ctx, None);
+        }
+        if let Some(i) = want_custom {
+            // One kind only: checking your own settings must not re-render
+            // the strengths that are already on disk.
+            self.start_autofit_masters(&ctx, Some(i));
         }
         if want_analyze {
             self.start_autofit(&ctx);
@@ -777,31 +919,37 @@ impl EssenCoderApp {
             // frame closures above must not hold the settings borrow
             // across these calls, hence the deferred clone.
             if let Some(rep) = self.encode.autofit.report.clone() {
-                let sigma = match rep
+                let sel_kind = rep
                     .samples
                     .as_ref()
-                    .and_then(|s| s.info.kinds.get(self.encode.autofit.sample_sel))
-                {
-                    Some(kind) => essencoder_core::autofit::sample_sigma(kind),
-                    None if rep.decision.denoise => rep.decision.sigma,
-                    None => 0.0,
-                };
-                // Best effort: an unwritable entry (disk full, entry
-                // dropped by hand) must not lose the click - the settings
-                // get the strength anyway, only the memory fails.
-                let _ = essencoder_core::autofitcache::record_choice(
-                    &rep.cache_dir,
-                    &rep.source,
-                    &rep.signature,
-                    Some(sigma),
-                );
-                if let Some(r) = &mut self.encode.autofit.report {
-                    r.decision.chosen = Some(sigma);
+                    .and_then(|s| s.info.kinds.get(self.encode.autofit.sample_sel));
+                if sel_kind.is_some_and(|k| k == essencoder_core::autofit::CUSTOM_KIND) {
+                    // Belt and braces: the button is already disabled for
+                    // this picture (it carries no measured sigma).
+                    self.push_log("denoise: \"your settings\" is not a strength to apply");
+                } else {
+                    let sigma = match sel_kind {
+                        Some(kind) => essencoder_core::autofit::sample_sigma(kind),
+                        None if rep.decision.denoise => rep.decision.sigma,
+                        None => 0.0,
+                    };
+                    // Best effort: an unwritable entry (disk full, entry
+                    // dropped by hand) must not lose the click - the settings
+                    // get the strength anyway, only the memory fails.
+                    let _ = essencoder_core::autofitcache::record_choice(
+                        &rep.cache_dir,
+                        &rep.source,
+                        &rep.signature,
+                        Some(sigma),
+                    );
+                    if let Some(r) = &mut self.encode.autofit.report {
+                        r.decision.chosen = Some(sigma);
+                    }
+                    essencoder_core::autofit::apply_choice(
+                        (sigma > 0.0).then_some(sigma),
+                        &mut self.encode.settings.filters.denoise,
+                    );
                 }
-                essencoder_core::autofit::apply_choice(
-                    (sigma > 0.0).then_some(sigma),
-                    &mut self.encode.settings.filters.denoise,
-                );
             }
         }
     }

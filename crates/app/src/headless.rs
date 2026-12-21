@@ -214,6 +214,9 @@ pub(crate) fn run_autofit(source: &Path, crop: Option<(u32, u32, u32, u32)>) -> 
         hdr: info.hdr.hdr10 || info.hdr.hlg,
         cache_dir: essencoder_core::caches::CacheKind::AutoFit
             .dir(&essencoder_tools::paths::data_dir()),
+        // The CLI never renders the "your settings" picture: it only wants
+        // the measured ladder and the probe's own pictures.
+        custom_call: String::new(),
         cancel: Arc::new(essencoder_runner::Cancel::new()),
         pids: Arc::new(Mutex::new(Vec::new())),
     };

@@ -119,6 +119,23 @@ impl Default for DenoiseSettings {
 }
 
 impl DenoiseSettings {
+    /// The exact `clip = core.fft3dneocl.FFT3D(...)` line the encode's
+    /// `.vpy` gets from these settings, `""` when the filter is off (the
+    /// single source of truth shared with `push_denoise`). The Denoise
+    /// page's "Your settings" picture renders with this line, so what it
+    /// shows is byte-for-byte what a real encode would apply.
+    pub fn vpy_filter_line(&self) -> String {
+        if !self.enabled {
+            return String::new();
+        }
+        let args = self.vpy_args();
+        if args.is_empty() {
+            "clip = core.fft3dneocl.FFT3D(clip)".to_string()
+        } else {
+            format!("clip = core.fft3dneocl.FFT3D(clip, {args})")
+        }
+    }
+
     /// Keyword arguments for the FFT3D call. Only non-default values are
     /// emitted, so the generated script stays readable and future plugin
     /// default changes do not silently alter old profiles.
@@ -621,14 +638,9 @@ fn push_crop(settings: &FilterSettings, lines: &mut Vec<String>) {
 }
 
 fn push_denoise(settings: &FilterSettings, lines: &mut Vec<String>) {
-    if !settings.denoise.enabled {
-        return;
-    }
-    let args = settings.denoise.vpy_args();
-    if args.is_empty() {
-        lines.push("clip = core.fft3dneocl.FFT3D(clip)".to_string());
-    } else {
-        lines.push(format!("clip = core.fft3dneocl.FFT3D(clip, {args})"));
+    let line = settings.denoise.vpy_filter_line();
+    if !line.is_empty() {
+        lines.push(line);
     }
 }
 
@@ -792,6 +804,31 @@ mod tests {
         s.denoise.enabled = true;
         let vpy = render_vpy(&source(), None, &s, 3840, 2160);
         assert!(vpy.contains("clip = core.fft3dneocl.FFT3D(clip)"), "{vpy}");
+    }
+
+    #[test]
+    fn fft3d_line_is_one_source_for_encode_and_picture() {
+        // The "Your settings" picture on the Denoise page renders with
+        // `vpy_filter_line()`; the encode writes its line through
+        // `push_denoise`. Both must produce THE SAME string, or the
+        // picture would lie about what the encode applies.
+        let mut s = FilterSettings::default();
+        s.denoise.enabled = true;
+        s.denoise.sigma = 2.5;
+        s.denoise.plane_u = false;
+        s.denoise.plane_v = false;
+        let line = s.denoise.vpy_filter_line();
+        assert!(line.contains("sigma=2.5"), "{line}");
+        assert!(line.contains("planes=[0]"), "{line}");
+        assert!(render_vpy(&source(), None, &s, 3840, 2160).contains(&line));
+        // Off = no line at all (the picture then is the raw film, and the
+        // encode really runs no filter).
+        s.denoise.enabled = false;
+        assert_eq!(s.denoise.vpy_filter_line(), "");
+        assert!(
+            !render_vpy(&source(), None, &s, 3840, 2160).contains("FFT3D"),
+            "disabled denoise must emit no filter line"
+        );
     }
 
     #[test]
