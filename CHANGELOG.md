@@ -42,6 +42,15 @@ All notable changes to EssenCoder, newest release first.
   one-slot nudges, and nothing about the file changes: a drag writes the
   same track order the arrows write (measured: the Muxing e2e passes
   unchanged). A plain click on a name is just a click, never a move.
+- **The Encode page's four log areas became one tabbed panel.** Command
+  line, Commands run this job, Encoder output and App log now take turns
+  in a single box that fills the rest of the window - each tab carries
+  its line count, every command still copies, and starting an encode
+  lands you on the encoder's own output. This also deleted the fragile
+  layout that measured the app log's height from the PREVIOUS frame (the
+  trick that once clipped the "App log" header under the window border):
+  one content at a time needs no measuring, it simply fills what is
+  left.
 
 ## 0.8.0 - 2026-12-21
 

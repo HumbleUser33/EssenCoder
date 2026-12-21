@@ -496,7 +496,7 @@ impl EssenCoderApp {
         if output.is_empty() {
             self.push_log("ERROR: output path is empty - nothing added");
             // Same rule as the Encode button: a refused click says so on
-            // the page, not only in the collapsed App log.
+            // the page, not only in the App log tab.
             self.encode.done_msg = Some((
                 "The output path is empty - nothing added to the queue".into(),
                 true,

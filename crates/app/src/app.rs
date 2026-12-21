@@ -1150,17 +1150,33 @@ mod tests {
 
     /// The Encode page must end at the bottom of the window, never past it:
     /// a past-the-edge layout clipped the "App log" header under the window
-    /// border once. Both app-log states are checked (open and closed) - the
-    /// layout measures the real rows, so the sum cannot overshoot anymore.
+    /// border once. The tabbed log panel fills the remaining height by
+    /// construction, so every tab is checked (the four contents are what the
+    /// panel draws, only one at a time).
     #[test]
     fn encode_page_never_overflows_the_window_bottom() {
-        for app_log_open in [false, true] {
+        for tab in [
+            encode_tab::LogTab::Command,
+            encode_tab::LogTab::Commands,
+            encode_tab::LogTab::Encoder,
+            encode_tab::LogTab::App,
+        ] {
             let mut app = EssenCoderApp::default();
+            app.encode.log_tab = tab;
             for i in 0..7 {
                 app.log.push(format!("[2026-12-07] app line {i}"));
             }
             for i in 0..40 {
                 app.encode.encoder_log.push(format!("encoder line {i}"));
+            }
+            for i in 0..6 {
+                app.encode.job_commands.push(encode_tab::JobCommand {
+                    label: format!("scoring {i}"),
+                    line: format!(
+                        "vspipe -c y4m s{0}.vpy - | SvtAv1EncApp --preset 10 -o out.ivf -",
+                        i
+                    ),
+                });
             }
             let ctx = crate::theme::test_context();
             let mut input = egui::RawInput::default();
@@ -1169,30 +1185,21 @@ mod tests {
                 egui::Pos2::ZERO,
                 egui::vec2(900.0, window_h),
             ));
-            // Same context for both frames: the app-log box sizes itself
-            // from the content height the previous frame measured.
-            for _ in 0..2 {
-                let mut out = ctx.run_ui(input.clone(), |ui| {
-                    let ctx = ui.ctx().clone();
-                    let id = ui.make_persistent_id("encode_app_log");
-                    let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
-                        &ctx, id, false,
+            let mut out = ctx.run_ui(input, |ui| {
+                let ctx = ui.ctx().clone();
+                egui::CentralPanel::default().show(ui, |ui| {
+                    app.page(ui, &ctx, Section::Encode);
+                    // The cursor sits after the last widget's trailing
+                    // item spacing; allow that plus GUI rounding.
+                    assert!(
+                        ui.cursor().min.y <= window_h + ui.spacing().item_spacing.y + 1.0,
+                        "tab {tab:?}: content reaches {:.1} past the {:.1}-px window",
+                        ui.cursor().min.y,
+                        window_h
                     );
-                    state.set_open(app_log_open);
-                    egui::CentralPanel::default().show(ui, |ui| {
-                        app.page(ui, &ctx, Section::Encode);
-                        // The cursor sits after the last widget's trailing
-                        // item spacing; allow that plus GUI rounding.
-                        assert!(
-                            ui.cursor().min.y <= window_h + ui.spacing().item_spacing.y + 1.0,
-                            "app_log_open={app_log_open}: content reaches {:.1} past the {:.1}-px window",
-                            ui.cursor().min.y,
-                            window_h
-                        );
-                    });
                 });
-                out.textures_delta.clear();
-            }
+            });
+            out.textures_delta.clear();
         }
     }
 

@@ -46,10 +46,28 @@ pub struct EncodeDoneReport {
 }
 
 /// One child process a job started: what stage it is and the exact command
-/// line (`WorkerEvent::JobCommand`, the "Commands run this job" card).
+/// line (`WorkerEvent::JobCommand`, the "Commands run this job" tab).
 pub struct JobCommand {
     pub label: String,
     pub line: String,
+}
+
+/// Which text fills the tabbed log panel at the bottom of the Encode page.
+/// Before 0.8.5 the four texts were stacked blocks fighting for the window's
+/// bottom half (a previous-frame height measurement glued them together);
+/// now they take turns, each filling the whole panel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum LogTab {
+    /// The final encode's command line (the real one of a run, or the
+    /// preview of what would run).
+    Command,
+    /// Every child the job started, with its exact command line.
+    Commands,
+    /// The encoder's own output - the page's default.
+    #[default]
+    Encoder,
+    /// What EssenCoder itself reports (the same lines as data/app.log).
+    App,
 }
 
 /// Everything the shared encode worker needs. The Encode page builds one for
@@ -158,6 +176,8 @@ pub struct EncodeState {
     pub audio_pids: Arc<Mutex<Vec<u32>>>,
     /// Language search box and other widgets state of the Muxing page.
     pub mux: super::muxing_tab::MuxState,
+    /// Which text the tabbed log panel at the bottom of the Encode page shows.
+    pub log_tab: LogTab,
 }
 
 impl EncodeState {
@@ -290,16 +310,9 @@ impl EssenCoderApp {
         ui.separator();
 
         // ---- how the rest of the window is shared -----------------------------
-        // The queue takes just under half of what is left; the log areas then
-        // split the exact remaining height, measured when they are drawn -
-        // a taller window means more log, never an empty strip at the bottom.
-        let app_log_id = ui.make_persistent_id("encode_app_log");
-        let app_log_open = egui::collapsing_header::CollapsingState::load_with_default_open(
-            ui.ctx(),
-            app_log_id,
-            false,
-        )
-        .is_open();
+        // The queue takes just under half of what is left; the tabbed log
+        // panel below fills every remaining pixel - a taller window means
+        // more log, never an empty strip at the bottom.
         let queue_h = (ui.available_height() * 0.45).max(110.0);
 
         // ---- queue ----------------------------------------------------------
@@ -344,151 +357,177 @@ impl EssenCoderApp {
             });
         }
 
-        // ---- command line ---------------------------------------------------
-        // Available at any time, and while a run is going it shows what the
-        // worker actually started (the encoder log scrolls it away quickly).
-        let real = self.encode.command_line.clone();
-        if let Some(command) = real.clone().or_else(|| self.command_line_preview()) {
-            let title = match &real {
-                Some(_) if running => "Command line (this run)",
-                Some(_) => "Command line (last run)",
-                None => "Command line (what would run now)",
-            };
-            ui.collapsing(title, |ui| {
-                ui.monospace(egui::RichText::new(command).small());
-                // Only the preview can promise the script matches: during a
-                // queued run the job may use a different filter chain.
-                if real.is_none()
-                    && self
-                        .encode
-                        .source
-                        .as_ref()
-                        .is_some_and(|s| self.encode.settings.filters.needs_pipe(s))
-                {
-                    if let Some(source) = &self.encode.source {
-                        let (w, h) = self
-                            .encode
-                            .info
-                            .as_ref()
-                            .map(|i| (i.width, i.height))
-                            .unwrap_or((0, 0));
-                        ui.label("VapourSynth script:");
-                        ui.monospace(
-                            egui::RichText::new(render_vpy(
-                                source,
-                                lsmas_index_file(source).as_deref(),
-                                &self.encode.settings.filters,
-                                w,
-                                h,
-                            ))
-                            .small(),
-                        );
-                    }
-                }
-            });
-        }
-
-        // ---- commands run this job -----------------------------------------
-        // Every child the job starts reports itself (`WorkerEvent::JobCommand`):
-        // the fast pass and its scoring, the grain analysis, the audio steps,
-        // the prep tools, the mux. Collapsed by default so a normal page stays
-        // quiet; kept after the run (like the last command line) so a finished
-        // job can still be diagnosed line by line - each entry copies as one
-        // paste-able command.
-        if !self.encode.job_commands.is_empty() {
-            let count = self.encode.job_commands.len();
-            ui.collapsing(format!("Commands run this job ({count})"), |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("job_commands_scroll")
-                    .max_height(240.0)
-                    .show(ui, |ui| {
-                        for (i, c) in self.encode.job_commands.iter().enumerate() {
-                            if i > 0 {
-                                ui.separator();
-                            }
-                            ui.horizontal(|ui| {
-                                ui.label(theme::strong(&c.label));
-                                if ui
-                                    .button("Copy")
-                                    .on_hover_text("copy this command line")
-                                    .clicked()
+        // ---- log panel (one tabbed surface) -----------------------------------
+        // Four texts, one panel: the command line, every command the job ran,
+        // the encoder's output and the app log. They used to be stacked blocks
+        // whose heights were measured from the PREVIOUS frame - fragile. One
+        // tab at a time can simply fill every remaining pixel, so the page
+        // always ends at the window's bottom edge by construction.
+        let cmd_line = self
+            .encode
+            .command_line
+            .clone()
+            .or_else(|| self.command_line_preview());
+        let cmd_title = match &self.encode.command_line {
+            Some(_) if running => "Command line (this run)",
+            Some(_) => "Command line (last run)",
+            None => "Command line (what would run now)",
+        };
+        let commands_n = self.encode.job_commands.len();
+        let encoder_n = self.encode.encoder_log.len();
+        let app_n = self.log.len();
+        ui.horizontal(|ui| {
+            if ui
+                .selectable_label(self.encode.log_tab == LogTab::Command, "Command line")
+                .on_hover_text("the final encode's command line - the real one of a run, or what would run now")
+                .clicked()
+            {
+                self.encode.log_tab = LogTab::Command;
+            }
+            if ui
+                .selectable_label(
+                    self.encode.log_tab == LogTab::Commands,
+                    format!("Commands run this job ({commands_n})"),
+                )
+                .on_hover_text(
+                    "every child the job started (fast pass, scoring, grain, \
+                     audio, prep tools, mux) with its exact command line",
+                )
+                .clicked()
+            {
+                self.encode.log_tab = LogTab::Commands;
+            }
+            if ui
+                .selectable_label(
+                    self.encode.log_tab == LogTab::Encoder,
+                    format!("Encoder output ({encoder_n})"),
+                )
+                .on_hover_text("what SvtAv1EncApp prints, live")
+                .clicked()
+            {
+                self.encode.log_tab = LogTab::Encoder;
+            }
+            if ui
+                .selectable_label(self.encode.log_tab == LogTab::App, format!("App log ({app_n})"))
+                .on_hover_text("what EssenCoder itself reports (the same lines as data/app.log)")
+                .clicked()
+            {
+                self.encode.log_tab = LogTab::App;
+            }
+        });
+        ui.add_space(2.0);
+        // The surface + its margin must fit exactly: the scroll area takes
+        // what is left after the frame's chrome (10 px inner margin each
+        // side, 1 px stroke) so the panel ends on the window's bottom edge.
+        let panel_h = (ui.available_height() - 22.0).max(60.0);
+        theme::text_surface(ui, |ui| {
+            match self.encode.log_tab {
+                LogTab::Command => {
+                    egui::ScrollArea::vertical()
+                        .id_salt("command_line_scroll")
+                        .max_height(panel_h)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            if let Some(command) = cmd_line {
+                                ui.weak(cmd_title);
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .button("Copy")
+                                        .on_hover_text("copy the command line")
+                                        .clicked()
+                                    {
+                                        ui.ctx().copy_text(command.clone());
+                                    }
+                                });
+                                ui.monospace(egui::RichText::new(command).small());
+                                // Only the preview can promise the script matches: during a
+                                // queued run the job may use a different filter chain.
+                                if self.encode.command_line.is_none()
+                                    && self
+                                        .encode
+                                        .source
+                                        .as_ref()
+                                        .is_some_and(|s| self.encode.settings.filters.needs_pipe(s))
                                 {
-                                    ui.ctx().copy_text(c.line.clone());
+                                    if let Some(source) = &self.encode.source {
+                                        let (w, h) = self
+                                            .encode
+                                            .info
+                                            .as_ref()
+                                            .map(|i| (i.width, i.height))
+                                            .unwrap_or((0, 0));
+                                        ui.label("VapourSynth script:");
+                                        ui.monospace(
+                                            egui::RichText::new(render_vpy(
+                                                source,
+                                                lsmas_index_file(source).as_deref(),
+                                                &self.encode.settings.filters,
+                                                w,
+                                                h,
+                                            ))
+                                            .small(),
+                                        );
+                                    }
+                                }
+                            } else {
+                                ui.weak("Open a video first - its command line appears here.");
+                            }
+                        });
+                }
+                LogTab::Commands => {
+                    if self.encode.job_commands.is_empty() {
+                        ui.weak("Nothing has run yet - every child a job starts shows up here.");
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .id_salt("job_commands_scroll")
+                            .max_height(panel_h)
+                            .stick_to_bottom(true)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                for (i, c) in self.encode.job_commands.iter().enumerate() {
+                                    if i > 0 {
+                                        ui.separator();
+                                    }
+                                    ui.horizontal(|ui| {
+                                        ui.label(theme::strong(&c.label));
+                                        if ui
+                                            .button("Copy")
+                                            .on_hover_text("copy this command line")
+                                            .clicked()
+                                        {
+                                            ui.ctx().copy_text(c.line.clone());
+                                        }
+                                    });
+                                    ui.monospace(egui::RichText::new(&c.line).small());
                                 }
                             });
-                            ui.monospace(egui::RichText::new(&c.line).small());
-                        }
-                    });
-            });
-        }
-
-        // ---- logs -----------------------------------------------------------
-        // Both areas always end at the window's bottom edge: the app log
-        // hugs its own content (measured from the previous frame - the exact
-        // height cannot be known before drawing) and the encoder output
-        // takes every remaining pixel. Row heights are read from the drawn
-        // widgets, never guessed: a constant here is what clipped the
-        // "App log" header under the window border before.
-        let app_log_content_id = ui.make_persistent_id("encode_app_log_content_h");
-        let row_height = ui
-            .fonts_mut(|fonts| egui::RichText::new("M").font_height(fonts, ui.style()))
-            .max(14.0);
-        let spacing_y = ui.spacing().item_spacing.y;
-        let header_row = row_height + spacing_y;
-        let rest = ui.available_height();
-        let app_body_h = if app_log_open {
-            let measured = ui
-                .ctx()
-                .data(|d| d.get_temp::<f32>(app_log_content_id))
-                .unwrap_or_else(|| (self.log.len() as f32).max(4.0) * row_height);
-            // The encoder output always keeps a usable slice.
-            measured.clamp(60.0, (rest - 2.0 * header_row - 90.0).max(60.0))
-        } else {
-            0.0
-        };
-        let label_row = ui.label(theme::title("Encoder output")).rect.height() + spacing_y;
-        let encoder_log_h = if app_log_open {
-            (rest - label_row - header_row - app_body_h).max(60.0)
-        } else {
-            (rest - label_row - header_row).max(60.0)
-        };
-        egui::ScrollArea::vertical()
-            .id_salt("encoder_log_area")
-            .stick_to_bottom(true)
-            .max_height(encoder_log_h)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                for line in &self.encode.encoder_log {
-                    ui.monospace(egui::RichText::new(line).small());
-                }
-            });
-        egui::collapsing_header::CollapsingState::load_with_default_open(
-            ui.ctx(),
-            app_log_id,
-            false,
-        )
-        .show_header(ui, |ui| {
-            ui.label("App log");
-            ui.weak(format!("({})", self.log.len()));
-        })
-        .body(|ui| {
-            // Content-hugging box: the height the lines really took last
-            // frame (wrapping included), clamped to what is left here.
-            let avail = ui.available_height().max(60.0);
-            let content = egui::ScrollArea::vertical()
-                .id_salt("app_log_scroll")
-                .max_height(app_body_h.min(avail))
-                .stick_to_bottom(true)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    for line in &self.log {
-                        ui.monospace(line);
                     }
-                    ui.min_rect().height()
-                });
-            let measured = content.inner.max(row_height);
-            ui.ctx()
-                .data_mut(|d| d.insert_temp(app_log_content_id, measured));
+                }
+                LogTab::Encoder => {
+                    egui::ScrollArea::vertical()
+                        .id_salt("encoder_log_area")
+                        .stick_to_bottom(true)
+                        .max_height(panel_h)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for line in &self.encode.encoder_log {
+                                ui.monospace(egui::RichText::new(line).small());
+                            }
+                        });
+                }
+                LogTab::App => {
+                    egui::ScrollArea::vertical()
+                        .id_salt("app_log_scroll")
+                        .max_height(panel_h)
+                        .stick_to_bottom(true)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for line in &self.log {
+                                ui.monospace(line);
+                            }
+                        });
+                }
+            }
         });
 
         // ---- execute deferred actions -----------------------------------------
@@ -891,6 +930,9 @@ impl EssenCoderApp {
         };
 
         self.encode.running = true;
+        // A started run belongs to the encoder's own output: land there, the
+        // user pressed Encode to watch it, not to read yesterday's app log.
+        self.encode.log_tab = LogTab::Encoder;
         self.encode.progress = None;
         self.encode.grain_progress = None;
         self.encode.total_hint = None;
