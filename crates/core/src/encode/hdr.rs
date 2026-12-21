@@ -1,6 +1,8 @@
 //! HDR / Dolby Vision metadata: the probe types, the dynamic-layer plan, and
 //! the dovi_tool / hdr10plus_tool / ffmpeg Annex-B detour command builders.
 
+use serde::{Deserialize, Serialize};
+
 /// Color signalling written into the AV1 bitstream: ITU-T H.273 codes,
 /// exactly as listed by `--color-help` of the bundled binary.
 ///
@@ -16,6 +18,11 @@ pub struct ColorMeta {
     pub matrix: Option<u8>,
     /// 0 = studio/tv (the encoder default), 1 = full/pc.
     pub range: Option<u8>,
+    /// `--chroma-sample-position` (numeric values accepted, measured on the
+    /// bundled v4.3.1-fast): 0 unknown, 1 vertical/left, 2 colocated/topleft.
+    /// `None` = never sent, which is what the app does today - an unsignalled
+    /// 4:2:0 stream is honest ("unspecified", `docs/chroma-siting.md`).
+    pub chroma_sample: Option<u8>,
 }
 
 impl ColorMeta {
@@ -24,6 +31,7 @@ impl ColorMeta {
             && self.transfer.is_none()
             && self.matrix.is_none()
             && self.range.is_none()
+            && self.chroma_sample.is_none()
     }
 
     pub fn build_args(&self) -> Vec<String> {
@@ -40,6 +48,9 @@ impl ColorMeta {
         if let Some(v) = self.range {
             args.extend(["--color-range".into(), v.to_string()]);
         }
+        if let Some(v) = self.chroma_sample {
+            args.extend(["--chroma-sample-position".into(), v.to_string()]);
+        }
         args
     }
 }
@@ -54,42 +65,62 @@ pub struct HdrMeta {
     pub mastering: Option<crate::probe::MasteringDisplay>,
     pub max_cll: u16,
     pub max_fall: u16,
+    /// A user-typed `--mastering-display` text (HDR block, already through
+    /// [`validated_mastering_display`]): sent as written, replacing the probed
+    /// block. `None` = the probed values (what `hdr_meta` builds).
+    pub mastering_text: Option<String>,
+    /// Same for `--content-light` ("max_cll,max_fall" text).
+    pub content_light_text: Option<String>,
+}
+
+/// The encoder's `G(x,y)B(x,y)R(x,y)WP(x,y)L(max,min)` form of a probed
+/// mastering block (shared by [`HdrMeta::build_args`] and the HDR block's
+/// "auto" display). Verified against the bundled v4.3.1-fast with
+/// trace_headers: the values land bit-exact in the SPS. Integer code values
+/// get clipped away and colons between the groups make the parser hang.
+pub fn mastering_display_text(md: &crate::probe::MasteringDisplay) -> String {
+    let c = |v: u16| (v as f64 / 50000.0).to_string();
+    format!(
+        "G({},{})B({},{})R({},{})WP({},{})L({},{})",
+        c(md.g_x),
+        c(md.g_y),
+        c(md.b_x),
+        c(md.b_y),
+        c(md.r_x),
+        c(md.r_y),
+        c(md.wp_x),
+        c(md.wp_y),
+        md.max_luminance as f64 / 10000.0,
+        md.min_luminance as f64 / 10000.0
+    )
 }
 
 impl HdrMeta {
     pub fn is_empty(&self) -> bool {
-        self.mastering.is_none() && self.max_cll == 0 && self.max_fall == 0
+        self.mastering.is_none()
+            && self.mastering_text.is_none()
+            && self.content_light_text.is_none()
+            && self.max_cll == 0
+            && self.max_fall == 0
     }
 
     pub fn build_args(&self) -> Vec<String> {
         let mut args = Vec::new();
-        if let Some(md) = &self.mastering {
-            // "G(x,y)B(x,y)R(x,y)WP(x,y)L(max,min)" exactly as the encoder
-            // documents: coordinates are floats 0.0-1.0 (probe codes are in
-            // units of 0.00002, hence /50000) and L is cd/m2 floats (codes
-            // in units of 0.0001, hence /10000). Verified against the
-            // bundled v4.3.1-fast with trace_headers: the values land
-            // bit-exact in the SPS. Integer code values get clipped away
-            // and colons between the groups make the parser hang.
-            let c = |v: u16| (v as f64 / 50000.0).to_string();
-            args.push("--mastering-display".to_string());
-            args.push(format!(
-                "G({},{})B({},{})R({},{})WP({},{})L({},{})",
-                c(md.g_x),
-                c(md.g_y),
-                c(md.b_x),
-                c(md.b_y),
-                c(md.r_x),
-                c(md.r_y),
-                c(md.wp_x),
-                c(md.wp_y),
-                md.max_luminance as f64 / 10000.0,
-                md.min_luminance as f64 / 10000.0
-            ));
+        match (&self.mastering_text, &self.mastering) {
+            (Some(text), _) => args.extend(["--mastering-display".to_string(), text.clone()]),
+            (None, Some(md)) => {
+                args.push("--mastering-display".to_string());
+                args.push(mastering_display_text(md));
+            }
+            (None, None) => {}
         }
-        if self.max_cll > 0 || self.max_fall > 0 {
-            args.push("--content-light".to_string());
-            args.push(format!("{},{}", self.max_cll, self.max_fall));
+        match &self.content_light_text {
+            Some(text) => args.extend(["--content-light".to_string(), text.clone()]),
+            None if self.max_cll > 0 || self.max_fall > 0 => {
+                args.push("--content-light".to_string());
+                args.push(format!("{},{}", self.max_cll, self.max_fall));
+            }
+            None => {}
         }
         args
     }
@@ -111,6 +142,17 @@ pub struct DynamicHdrPlan {
 impl DynamicHdrPlan {
     pub fn is_none(&self) -> bool {
         !self.extract_rpu && !self.extract_hdr10plus
+    }
+
+    /// The "don't embed" choices of the HDR block (AV1 page): a layer the
+    /// source carries but the user declined is never extracted, so nothing
+    /// downstream sees it (no encoder flag, no DV container record - the
+    /// mkvmerge step keys on the extracted RPU file).
+    pub fn with_user_choices(self, s: &HdrSignalling) -> Self {
+        DynamicHdrPlan {
+            extract_rpu: self.extract_rpu && !s.skip_dolby_vision,
+            extract_hdr10plus: self.extract_hdr10plus && !s.skip_hdr10plus,
+        }
     }
 }
 
@@ -271,6 +313,7 @@ pub(crate) fn dovi_p81_color_meta(range: Option<u8>) -> ColorMeta {
         transfer: Some(16),
         matrix: Some(9),
         range,
+        chroma_sample: None,
     }
 }
 
@@ -288,6 +331,7 @@ pub fn p5_color_stamp() -> ColorMeta {
         transfer: Some(16),
         matrix: None,
         range: Some(1),
+        chroma_sample: None,
     }
 }
 
@@ -301,6 +345,8 @@ pub fn hdr_meta(info: &crate::probe::VideoInfo) -> HdrMeta {
         mastering: info.hdr.mastering,
         max_cll: info.hdr.max_cll,
         max_fall: info.hdr.max_fall,
+        mastering_text: None,
+        content_light_text: None,
     }
 }
 
@@ -373,5 +419,238 @@ pub fn color_meta(info: &crate::probe::VideoInfo) -> ColorMeta {
             Some("tv") | Some("limited") | Some("partial") => Some(0),
             _ => None,
         },
+        chroma_sample: None,
     }
+}
+
+/// The HDR block on the AV1 page: user overrides applied on top of what the
+/// pipeline derives from the source (probe -> `color_meta` / `hdr_meta` /
+/// `p5_color_stamp`). Every field is "auto" when `None`, and auto means
+/// exactly what was sent before this block existed, so old settings, profile
+/// and job files load into it unchanged. Forcing a color flag sends it even
+/// where auto would not (a direct file input normally reads the container
+/// itself; forcing was measured accepted on the encoder's FFMS2 input,
+/// AGENTS.md items 31 and 44).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HdrSignalling {
+    /// `--color-primaries` (an H.273 code, see [`COLOR_PRIMARIES`]).
+    pub primaries: Option<u8>,
+    /// `--transfer-characteristics` (see [`COLOR_TRANSFER`]).
+    pub transfer: Option<u8>,
+    /// `--matrix-coefficients` (see [`COLOR_MATRIX`]).
+    pub matrix: Option<u8>,
+    /// `--color-range`: 0 studio, 1 full (see [`COLOR_RANGE`]).
+    pub range: Option<u8>,
+    /// `--chroma-sample-position`: 0 unknown, 1 vertical/left,
+    /// 2 colocated/topleft (see [`CHROMA_SAMPLE`]).
+    pub chroma_sample: Option<u8>,
+    /// `--mastering-display` typed whole ([`validated_mastering_display`]).
+    pub mastering: Option<String>,
+    /// `--content-light` typed whole ([`validated_content_light`]).
+    pub content_light: Option<String>,
+    /// Keep a detected Dolby Vision layer in the source: no extraction, no
+    /// `--dolby-vision-rpu`, and no DV container record either (the mkvmerge
+    /// step keys on the extracted RPU).
+    pub skip_dolby_vision: bool,
+    /// Same for a detected HDR10+ layer: no extraction, no `--hdr10plus-json`.
+    pub skip_hdr10plus: bool,
+}
+
+impl HdrSignalling {
+    /// Nothing forced: the command line is exactly what it was before the
+    /// HDR block existed (profiles summary, previews).
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+/// The `--color-help` lists of the bundled v4.3.1-fast (code, short name,
+/// label): the HDR block's combos offer exactly what the encoder prints,
+/// the reserved codes it does not list are not offered either.
+pub const COLOR_PRIMARIES: &[(u8, &str, &str)] = &[
+    (1, "bt709", "BT.709"),
+    (2, "unspecified", "the encoder default"),
+    (4, "bt470m", "BT.470 System M (historical)"),
+    (5, "bt470bg", "BT.470 System B, G (historical)"),
+    (6, "bt601", "BT.601"),
+    (7, "smpte240", "SMPTE 240"),
+    (8, "film", "Generic film (color filters using illuminant C)"),
+    (9, "bt2020", "BT.2020, BT.2100"),
+    (10, "xyz", "SMPTE 428 (CIE 1921 XYZ)"),
+    (11, "smpte431", "SMPTE RP 431-2"),
+    (12, "smpte432", "SMPTE EG 432-1"),
+    (22, "ebu3213", "EBU Tech. 3213-E"),
+];
+
+pub const COLOR_TRANSFER: &[(u8, &str, &str)] = &[
+    (1, "bt709", "BT.709"),
+    (2, "unspecified", "the encoder default"),
+    (4, "bt470m", "BT.470 System M (historical)"),
+    (5, "bt470bg", "BT.470 System B, G (historical)"),
+    (6, "bt601", "BT.601"),
+    (7, "smpte240", "SMPTE 240 M"),
+    (8, "linear", "Linear"),
+    (9, "log100", "Logarithmic (100 : 1 range)"),
+    (
+        10,
+        "log100-sqrt10",
+        "Logarithmic (100 * Sqrt(10) : 1 range)",
+    ),
+    (11, "iec61966", "IEC 61966-2-4"),
+    (12, "bt1361", "BT.1361"),
+    (13, "srgb", "sRGB or sYCC"),
+    (14, "bt2020-10", "BT.2020 10-bit systems"),
+    (15, "bt2020-12", "BT.2020 12-bit systems"),
+    (16, "smpte2084", "SMPTE ST 2084, ITU BT.2100 PQ"),
+    (17, "smpte428", "SMPTE ST 428"),
+    (18, "hlg", "BT.2100 HLG, ARIB STD-B67"),
+];
+
+pub const COLOR_MATRIX: &[(u8, &str, &str)] = &[
+    (0, "identity", "identity (no matrix, GBR)"),
+    (1, "bt709", "BT.709"),
+    (4, "fcc", "US FCC 73.628"),
+    (5, "bt470bg", "BT.470 System B, G (historical)"),
+    (6, "bt601", "BT.601"),
+    (7, "smpte240", "SMPTE 240 M"),
+    (8, "ycgco", "YCgCo"),
+    (
+        9,
+        "bt2020-ncl",
+        "BT.2020 non-constant luminance, BT.2100 YCbCr",
+    ),
+    (10, "bt2020-cl", "BT.2020 constant luminance"),
+    (11, "smpte2085", "SMPTE ST 2085 YDzDx"),
+    (
+        12,
+        "chroma-ncl",
+        "Chromaticity-derived non-constant luminance",
+    ),
+    (13, "chroma-cl", "Chromaticity-derived constant luminance"),
+    (14, "ictcp", "BT.2100 ICtCp"),
+];
+
+/// `--color-range`, exactly the encoder's two values.
+pub const COLOR_RANGE: &[(u8, &str)] = &[
+    (0, "studio (limited, the encoder default)"),
+    (1, "full (PC)"),
+];
+
+/// `--chroma-sample-position`, exactly the encoder's three values.
+pub const CHROMA_SAMPLE: &[(u8, &str)] = &[
+    (0, "unknown (the encoder default)"),
+    (1, "vertical / left"),
+    (2, "colocated / top left"),
+];
+
+/// Combo entry label for a code: `9 bt2020 - BT.2020, BT.2100`. A code
+/// outside the table (a stored setting from another build) shows whole
+/// rather than being hidden - the Muxing page's unknown-language rule.
+pub fn color_code_label(table: &[(u8, &str, &str)], code: u8) -> String {
+    match table.iter().find(|(c, _, _)| *c == code) {
+        Some((_, short, long)) => format!("{code} {short} - {long}"),
+        None => format!("{code} (not in the encoder's list)"),
+    }
+}
+
+/// The short name for `auto (bt2020)`-style labels; unknown codes show the
+/// bare number.
+pub fn color_code_short(table: &[(u8, &str, &str)], code: u8) -> String {
+    table
+        .iter()
+        .find(|(c, _, _)| *c == code)
+        .map(|(_, short, _)| (*short).to_string())
+        .unwrap_or_else(|| code.to_string())
+}
+
+/// The color flags as they will reach the encoder: the auto values the
+/// pipeline computed (probe meta, p5 stamp - or `None` where nothing is
+/// sent today) with the HDR block's forced values on top. An auto `None`
+/// path (direct input) gains a flag only when the user forces one.
+pub fn color_with_overrides(auto: Option<&ColorMeta>, s: &HdrSignalling) -> Option<ColorMeta> {
+    let merged = ColorMeta {
+        primaries: s.primaries.or(auto.and_then(|a| a.primaries)),
+        transfer: s.transfer.or(auto.and_then(|a| a.transfer)),
+        matrix: s.matrix.or(auto.and_then(|a| a.matrix)),
+        range: s.range.or(auto.and_then(|a| a.range)),
+        chroma_sample: s.chroma_sample.or(auto.and_then(|a| a.chroma_sample)),
+    };
+    (!merged.is_empty()).then_some(merged)
+}
+
+/// Same for the static HDR10 flags. Only validated texts override; an
+/// invalid text typed in the block falls back to the probed values (the
+/// page shows it red, the worker logs the fallback).
+pub fn hdr_with_overrides(auto: Option<&HdrMeta>, s: &HdrSignalling) -> Option<HdrMeta> {
+    let mut m = auto.cloned().unwrap_or_default();
+    if let Some(t) = s.mastering.as_deref().and_then(validated_mastering_display) {
+        m.mastering_text = Some(t.to_string());
+    }
+    if let Some(t) = s.content_light.as_deref().and_then(validated_content_light) {
+        m.content_light_text = Some(t.to_string());
+    }
+    (!m.is_empty()).then_some(m)
+}
+
+/// One `name(value,value)` group of the mastering-display format.
+fn parse_group<'a>(input: &'a str, prefix: &str) -> Option<((f64, f64), &'a str)> {
+    let rest = input.strip_prefix(prefix)?;
+    let (a, rest) = parse_plain_number(rest)?;
+    let rest = rest.strip_prefix(',')?;
+    let (b, rest) = parse_plain_number(rest)?;
+    let rest = rest.strip_prefix(')')?;
+    Some(((a, b), rest))
+}
+
+/// A plain unsigned decimal float (no exponent, no sign, no spaces): the
+/// format the encoder documents and `mastering_display_text` writes.
+fn parse_plain_number(input: &str) -> Option<(f64, &str)> {
+    let end = input
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(input.len());
+    if end == 0 {
+        return None;
+    }
+    let n: f64 = input[..end].parse().ok()?;
+    Some((n, &input[end..]))
+}
+
+/// Gate for a user-typed `--mastering-display`: the whole
+/// `G(x,y)B(x,y)R(x,y)WP(x,y)L(max,min)` string, coordinates within
+/// 0.0..=1.0, and `L(max,min)` with max > 0 and max > min >= 0 (the encoder's
+/// Appendix A.2 meaning). Returns the trimmed text when valid; `None` is a
+/// refusal (never a partially-parsed send), same shape as `validated_content_light`.
+pub fn validated_mastering_display(text: &str) -> Option<&str> {
+    let t = text.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let ((gx, gy), r) = parse_group(t, "G(")?;
+    let ((bx, by), r) = parse_group(r, "B(")?;
+    let ((rx, ry), r) = parse_group(r, "R(")?;
+    let ((wx, wy), r) = parse_group(r, "WP(")?;
+    let ((max_l, min_l), r) = parse_group(r, "L(")?;
+    if !r.is_empty() {
+        return None;
+    }
+    [gx, gy, bx, by, rx, ry, wx, wy]
+        .iter()
+        .all(|v| (0.0..=1.0).contains(v))
+        .then_some(())?;
+    if max_l > 0.0 && min_l >= 0.0 && max_l > min_l {
+        Some(t)
+    } else {
+        None
+    }
+}
+
+/// Gate for a user-typed `--content-light`: `max_cll,max_fall`, both plain
+/// u16 integers (the encoder's own range).
+pub fn validated_content_light(text: &str) -> Option<&str> {
+    let t = text.trim();
+    let (a, b) = t.split_once(',')?;
+    let _: u16 = a.parse().ok()?;
+    let _: u16 = b.parse().ok()?;
+    Some(t)
 }

@@ -437,6 +437,8 @@ fn hdr_flags_match_full_help_format() {
         }),
         max_cll: 600,
         max_fall: 180,
+        mastering_text: None,
+        content_light_text: None,
     };
     let args = meta.build_args();
     assert_eq!(args[0], "--mastering-display");
@@ -459,6 +461,7 @@ fn color_flags_reach_the_command_line() {
         transfer: Some(16),
         matrix: Some(9),
         range: Some(0),
+        chroma_sample: None,
     };
     let joined = build_encode_args(
         &settings(),

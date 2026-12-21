@@ -102,3 +102,52 @@ pub(crate) fn custom_args_filtered(text: &str) -> Vec<String> {
     }
     out
 }
+
+/// The flag name of an argument (`--crf=27` and `--crf` both name `--crf`).
+fn flag_name(arg: &str) -> &str {
+    arg.split('=').next().unwrap_or(arg)
+}
+
+/// Preview-only resolution of duplicated options: the encoder keeps the
+/// *last* value it sees (measured, see `EncodeSettings::custom_args`), so
+/// this folds the same duplication into the displayed list instead of
+/// showing a flag twice. Returns the argument list with the earlier
+/// duplicates dropped (custom options appended last, as sent) and one note
+/// per dropped pair: (flag, the generated value that lost).
+pub fn resolve_custom_duplicates(
+    base: &[String],
+    custom: &[String],
+) -> (Vec<String>, Vec<(String, String)>) {
+    let wanted: Vec<&str> = custom
+        .iter()
+        .filter(|a| a.starts_with('-'))
+        .map(|a| flag_name(a))
+        .collect();
+    let mut out = Vec::with_capacity(base.len() + custom.len());
+    let mut notes = Vec::new();
+    let mut i = 0;
+    while i < base.len() {
+        let arg = &base[i];
+        let dup = arg.starts_with('-') && wanted.iter().any(|w| *w == flag_name(arg));
+        if dup {
+            // Record the value the drop removed (same value rule as
+            // `custom_args_filtered`: a value never starts with `-`).
+            let value = match arg.split_once('=') {
+                Some((_, v)) => v.to_string(),
+                None => match base.get(i + 1) {
+                    Some(v) if !v.starts_with('-') => {
+                        i += 1;
+                        v.clone()
+                    }
+                    _ => String::new(),
+                },
+            };
+            notes.push((flag_name(arg).to_string(), value));
+        } else {
+            out.push(arg.clone());
+        }
+        i += 1;
+    }
+    out.extend(custom.iter().cloned());
+    (out, notes)
+}

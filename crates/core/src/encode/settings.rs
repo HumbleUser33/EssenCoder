@@ -587,6 +587,11 @@ pub struct EncodeSettings {
     /// Output assembly choices (Muxing page): chapters, track order,
     /// per-track name/language/Default/Forced.
     pub mux: MuxSettings,
+    /// HDR signalling block (right side of the AV1 page): forced color flags
+    /// and mastering / content-light texts on top of what the probe found,
+    /// plus "don't embed" for the detected DV / HDR10+ layers. Everything at
+    /// its default sends exactly what was sent before the block existed.
+    pub hdr: super::hdr::HdrSignalling,
     /// Extra encoder options typed by the user on the AV1 page. They are
     /// appended last: measured with the bundled v4.3.1-fast, when an option
     /// appears twice the encoder keeps the *last* value (`--crf 20 --crf 45`
@@ -620,6 +625,7 @@ impl Default for EncodeSettings {
             audio: AudioSettings::default(),
             subs: SubSettings::default(),
             mux: MuxSettings::default(),
+            hdr: super::hdr::HdrSignalling::default(),
             custom_args: String::new(),
         }
     }

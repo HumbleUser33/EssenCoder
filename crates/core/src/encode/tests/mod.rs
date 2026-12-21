@@ -22,6 +22,7 @@ fn settings() -> EncodeSettings {
         audio: Default::default(),
         subs: Default::default(),
         mux: Default::default(),
+        hdr: Default::default(),
     }
 }
 

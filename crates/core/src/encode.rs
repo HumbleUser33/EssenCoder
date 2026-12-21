@@ -29,11 +29,14 @@ pub use audio::{
 };
 #[cfg(test)]
 pub(crate) use custom::custom_args_filtered;
-pub use custom::{custom_args_problem, parse_custom_args};
+pub use custom::{custom_args_problem, parse_custom_args, resolve_custom_duplicates};
 pub use hdr::{
-    color_meta, dovi_extract_args, dynamic_hdr_plan, ffmpeg_hevc_annexb_args,
-    hdr10plus_extract_args, hdr_meta, hevc_needs_annexb_detour, p5_color_stamp,
-    parse_dovi_profile_info, ColorMeta, DynamicHdr, DynamicHdrPlan, HdrMeta,
+    color_code_label, color_code_short, color_meta, color_with_overrides, dovi_extract_args,
+    dynamic_hdr_plan, ffmpeg_hevc_annexb_args, hdr10plus_extract_args, hdr_meta,
+    hdr_with_overrides, hevc_needs_annexb_detour, mastering_display_text, p5_color_stamp,
+    parse_dovi_profile_info, validated_content_light, validated_mastering_display, ColorMeta,
+    DynamicHdr, DynamicHdrPlan, HdrMeta, HdrSignalling, CHROMA_SAMPLE, COLOR_MATRIX,
+    COLOR_PRIMARIES, COLOR_RANGE, COLOR_TRANSFER,
 };
 #[cfg(test)]
 pub(crate) use hdr::{dovi_p5_to_p81_edit_json, dovi_p81_color_meta};

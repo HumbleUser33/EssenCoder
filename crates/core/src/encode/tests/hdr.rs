@@ -200,3 +200,195 @@ fn p81_conversion_forces_bt2020_pq_but_keeps_the_range() {
     // The editor config the mode 3 conversion writes.
     assert_eq!(dovi_p5_to_p81_edit_json(), "{\n    \"mode\": 3\n}");
 }
+
+// ---- the HDR block (AV1 page): overrides, texts, layer choices ----------
+
+#[test]
+fn hdr_block_defaults_keep_the_auto_flags_exactly() {
+    // An all-auto block changes nothing, on either path: merged == auto,
+    // and an auto None (direct input sends no color flags) stays None.
+    let auto = ColorMeta {
+        primaries: Some(9),
+        transfer: Some(16),
+        matrix: Some(9),
+        range: Some(0),
+        chroma_sample: None,
+    };
+    let s = HdrSignalling::default();
+    assert_eq!(color_with_overrides(Some(&auto), &s), Some(auto));
+    assert_eq!(color_with_overrides(None, &s), None);
+    let auto_hdr = HdrMeta {
+        mastering: None,
+        max_cll: 600,
+        max_fall: 180,
+        mastering_text: None,
+        content_light_text: None,
+    };
+    assert_eq!(
+        hdr_with_overrides(Some(&auto_hdr), &s).as_ref(),
+        Some(&auto_hdr)
+    );
+    assert_eq!(hdr_with_overrides(None, &s), None);
+    assert!(s.is_default());
+}
+
+#[test]
+fn hdr_block_forces_flags_even_where_auto_sends_none() {
+    // Direct file input (auto = None): a forced primaries and the chroma
+    // siting must still reach the encoder.
+    let s = HdrSignalling {
+        primaries: Some(9),
+        chroma_sample: Some(2),
+        ..Default::default()
+    };
+    let c = color_with_overrides(None, &s).unwrap();
+    assert_eq!(
+        c.build_args(),
+        ["--color-primaries", "9", "--chroma-sample-position", "2"]
+    );
+    // A forced value beats the probed one, the probed fields keep theirs.
+    let auto = ColorMeta {
+        primaries: Some(1),
+        transfer: Some(1),
+        ..Default::default()
+    };
+    let c = color_with_overrides(Some(&auto), &s).unwrap();
+    assert_eq!(c.primaries, Some(9));
+    assert_eq!(c.transfer, Some(1));
+    assert!(!s.is_default());
+}
+
+#[test]
+fn hdr_block_texts_beat_the_probed_values() {
+    let auto = HdrMeta {
+        mastering: None,
+        max_cll: 600,
+        max_fall: 180,
+        mastering_text: None,
+        content_light_text: None,
+    };
+    let text = "G(0.3,0.6)B(0.15,0.06)R(0.64,0.33)WP(0.3127,0.329)L(4000,0.5)";
+    let s = HdrSignalling {
+        mastering: Some(text.to_string()),
+        content_light: Some("0,0".to_string()),
+        ..Default::default()
+    };
+    let m = hdr_with_overrides(Some(&auto), &s).unwrap();
+    let args = m.build_args();
+    assert_eq!(&args[0..2], ["--mastering-display", text]);
+    assert_eq!(&args[2..4], ["--content-light", "0,0"]);
+}
+
+#[test]
+fn mastering_display_text_gate_is_all_or_nothing() {
+    // What HdrMeta itself writes must be accepted (round trip, same fixture
+    // as `hdr_flags_match_full_help_format`).
+    let md = crate::probe::MasteringDisplay {
+        r_x: 35400,
+        r_y: 14600,
+        g_x: 8500,
+        g_y: 39850,
+        b_x: 6550,
+        b_y: 2300,
+        wp_x: 15635,
+        wp_y: 16450,
+        min_luminance: 1,
+        max_luminance: 10000000,
+    };
+    let written = mastering_display_text(&md);
+    assert_eq!(
+        validated_mastering_display(&written),
+        Some(written.as_str())
+    );
+    for bad in [
+        "G(0.17,0.797)B(0.131,0.046)R(0.708,0.292)L(1000,0.0001)",
+        "G(1.7,0.797)B(0.131,0.046)R(0.708,0.292)WP(0.3127,0.329)L(1000,0.0001)",
+        "G(0.17,0.797)B(0.131,0.046)R(0.708,0.292)WP(0.3127,0.329)L(0.0001,1000)",
+        "g(0.17,0.797)B(0.131,0.046)R(0.708,0.292)WP(0.3127,0.329)L(1000,0.0001)",
+        "G(0.17, 0.797)B(0.131,0.046)R(0.708,0.292)WP(0.3127,0.329)L(1000,0.0001)",
+        "G(0.17,0.797)B(0.131,0.046)R(0.708,0.292)WP(0.3127,0.329)L(1000,0.0001) extra",
+        "",
+    ] {
+        assert_eq!(validated_mastering_display(bad), None, "{bad}");
+    }
+}
+
+#[test]
+fn content_light_text_gate() {
+    assert_eq!(validated_content_light("1000,400"), Some("1000,400"));
+    assert_eq!(validated_content_light(" 0,0 "), Some("0,0"));
+    for bad in [
+        "1000",
+        "1000,400,",
+        "a,0",
+        "-1,0",
+        "70000,0",
+        "1000, 400",
+        "1.5,2",
+    ] {
+        assert_eq!(validated_content_light(bad), None, "{bad}");
+    }
+}
+
+#[test]
+fn invalid_texts_fall_back_to_the_auto_values() {
+    // A half-typed override never reaches the encoder (the page shows it
+    // red meanwhile): the merge silently keeps the probed shape.
+    let auto = HdrMeta {
+        mastering: None,
+        max_cll: 600,
+        max_fall: 180,
+        mastering_text: None,
+        content_light_text: None,
+    };
+    let s = HdrSignalling {
+        mastering: Some("G(9,9)B(0,0)R(0,0)WP(0,0)L(1,0)".to_string()),
+        content_light: Some("nope".to_string()),
+        ..Default::default()
+    };
+    let m = hdr_with_overrides(Some(&auto), &s).unwrap();
+    assert_eq!(m.build_args(), ["--content-light", "600,180"]);
+}
+
+#[test]
+fn user_choices_drop_detected_layers() {
+    use crate::probe::HdrInfo;
+    let hybrid = HdrInfo {
+        dovi_profile: Some(8),
+        hdr10_plus: true,
+        ..Default::default()
+    };
+    // Nothing declined: both layers as today.
+    let plan = dynamic_hdr_plan(&hybrid, false).with_user_choices(&HdrSignalling::default());
+    assert!(plan.extract_rpu && plan.extract_hdr10plus);
+    // Declining DV keeps HDR10+.
+    let plan = dynamic_hdr_plan(&hybrid, false).with_user_choices(&HdrSignalling {
+        skip_dolby_vision: true,
+        ..Default::default()
+    });
+    assert!(!plan.extract_rpu);
+    assert!(plan.extract_hdr10plus);
+    // Declining when there is nothing to decline changes nothing.
+    let plan = dynamic_hdr_plan(&HdrInfo::default(), false).with_user_choices(&HdrSignalling {
+        skip_dolby_vision: true,
+        skip_hdr10plus: true,
+        ..Default::default()
+    });
+    assert!(plan.is_none());
+}
+
+#[test]
+fn color_lists_match_the_encoder_help() {
+    assert_eq!(
+        color_code_label(COLOR_PRIMARIES, 9),
+        "9 bt2020 - BT.2020, BT.2100"
+    );
+    // A code the encoder does not list shows whole rather than vanishing.
+    assert_eq!(
+        color_code_label(COLOR_PRIMARIES, 3),
+        "3 (not in the encoder's list)"
+    );
+    assert_eq!(color_code_short(COLOR_TRANSFER, 16), "smpte2084");
+    assert_eq!(color_code_short(COLOR_TRANSFER, 3), "3");
+    assert_eq!(color_code_short(COLOR_MATRIX, 14), "ictcp");
+}

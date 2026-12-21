@@ -584,6 +584,14 @@ impl EssenCoderApp {
         } else {
             None
         };
+        // HDR block (AV1 page): the same override merge the worker applies,
+        // so the preview cannot diverge from the job.
+        let color = essencoder_core::encode::color_with_overrides(
+            color.as_ref(),
+            &self.encode.settings.hdr,
+        );
+        let hdr =
+            essencoder_core::encode::hdr_with_overrides(hdr.as_ref(), &self.encode.settings.hdr);
         let final_out = Path::new(&self.encode.output);
         let encoder_out = if self.encode.settings.container == Container::Mkv {
             mux_temp_path(final_out)

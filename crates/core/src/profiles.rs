@@ -161,6 +161,11 @@ pub fn summary(settings: &EncodeSettings) -> String {
             parts.push("track edits".to_string());
         }
     }
+    // The HDR block only names itself when something was forced or declined
+    // (auto everywhere = the pre-block behavior, nothing worth showing).
+    if !settings.hdr.is_default() {
+        parts.push("hdr edits".to_string());
+    }
     if settings.grain.mode != crate::encode::GrainMode::Off {
         parts.push(format!("grain {:?}", settings.grain.mode));
     }

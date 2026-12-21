@@ -75,3 +75,44 @@ fn empty_custom_args_change_nothing() {
     );
     assert_eq!(base, padded);
 }
+
+// ---- preview-only duplicate resolution ----------------------------------
+
+fn args(v: &[&str]) -> Vec<String> {
+    v.iter().map(|s| s.to_string()).collect()
+}
+
+#[test]
+fn custom_duplicates_resolve_like_the_encoder() {
+    // The encoder keeps the LAST value it sees (measured, AGENTS.md):
+    // the preview folds the earlier pair away and says what lost.
+    let base = args(&["--speed", "slower", "--crf", "28", "--tune", "0"]);
+    let (resolved, notes) = resolve_custom_duplicates(&base, &args(&["--crf", "26"]));
+    assert_eq!(
+        resolved,
+        args(&["--speed", "slower", "--tune", "0", "--crf", "26"])
+    );
+    assert_eq!(notes, vec![("--crf".to_string(), "28".to_string())]);
+}
+
+#[test]
+fn custom_duplicates_handles_equals_form_and_empty_custom() {
+    let base = args(&["--crf", "28"]);
+    let (resolved, notes) = resolve_custom_duplicates(&base, &args(&["--crf=26"]));
+    assert_eq!(resolved, args(&["--crf=26"]));
+    assert_eq!(notes, vec![("--crf".to_string(), "28".to_string())]);
+    // No custom options: the generated line passes through untouched.
+    let (same, notes) = resolve_custom_duplicates(&base, &[]);
+    assert_eq!(same, base);
+    assert!(notes.is_empty());
+}
+
+#[test]
+fn custom_duplicates_pairs_a_valueless_flag() {
+    // A boolean generated flag drops as a single argument (its "value" is
+    // the next FLAG, which must stay).
+    let base = args(&["--hide-banner", "1", "--enable-overlays", "0"]);
+    let (resolved, notes) = resolve_custom_duplicates(&base, &args(&["--hide-banner"]));
+    assert_eq!(resolved, args(&["--enable-overlays", "0", "--hide-banner"]));
+    assert_eq!(notes, vec![("--hide-banner".to_string(), "1".to_string())]);
+}

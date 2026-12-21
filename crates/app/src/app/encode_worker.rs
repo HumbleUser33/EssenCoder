@@ -457,7 +457,22 @@ pub(crate) fn spawn_worker(
         let mut dyn_temps: Vec<PathBuf> = Vec::new();
         let hdr_info = video.as_ref().map(|v| v.hdr.clone()).unwrap_or_default();
         let plan = essencoder_core::encode::dynamic_hdr_plan(&hdr_info, sample.is_some());
-        if hdr_info.dovi_p5() {
+        // "Don't embed" choices of the HDR block (AV1 page): a declined
+        // layer is never extracted, so nothing downstream sees it.
+        let plan = plan.with_user_choices(&settings.hdr);
+        if settings.hdr.skip_dolby_vision
+            && (hdr_info.dovi_profile.is_some() || hdr_info.dovi_rpu_present)
+        {
+            let msg = "Dolby Vision layer: not embedded (your choice in the HDR block)";
+            log.line(msg);
+            send(WorkerEvent::EncodeLine(msg.to_string()));
+        }
+        if settings.hdr.skip_hdr10plus && hdr_info.hdr10_plus {
+            let msg = "HDR10+ layer: not embedded (your choice in the HDR block)";
+            log.line(msg);
+            send(WorkerEvent::EncodeLine(msg.to_string()));
+        }
+        if hdr_info.dovi_p5() && !settings.hdr.skip_dolby_vision {
             // Loud and on the record (the Video/Encode pages also say it):
             // the AV1 output carries the untouched P5 RPU (the mkvmerge
             // mux step below adds the container's DV declaration), so
@@ -619,6 +634,35 @@ pub(crate) fn spawn_worker(
                     .to_string(),
             ));
         }
+        // HDR block (AV1 page): the user's forced values on top of everything
+        // computed above (the profile 5 stamp is "auto" too). An invalid
+        // mastering / content-light text keeps the probed values and is
+        // logged here; the page already shows it in red.
+        if let Some(bad) = settings
+            .hdr
+            .mastering
+            .as_deref()
+            .filter(|t| essencoder_core::encode::validated_mastering_display(t).is_none())
+        {
+            let msg = format!(
+                "mastering-display text is not valid ({bad:?}) - keeping the source's values"
+            );
+            log.line(&msg);
+            send(WorkerEvent::EncodeLine(msg));
+        }
+        if let Some(bad) = settings
+            .hdr
+            .content_light
+            .as_deref()
+            .filter(|t| essencoder_core::encode::validated_content_light(t).is_none())
+        {
+            let msg =
+                format!("content-light text is not valid ({bad:?}) - keeping the source's values");
+            log.line(&msg);
+            send(WorkerEvent::EncodeLine(msg));
+        }
+        let color = essencoder_core::encode::color_with_overrides(color.as_ref(), &settings.hdr);
+        let hdr = essencoder_core::encode::hdr_with_overrides(hdr.as_ref(), &settings.hdr);
         // The color flags as they will actually reach the encoder (the
         // profile 5 stamp above replaces the probed ones on both paths).
         if let Some(c) = color.filter(|c| !c.is_empty()) {
