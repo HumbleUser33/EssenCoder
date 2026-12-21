@@ -2,6 +2,22 @@
 
 All notable changes to EssenCoder, newest release first.
 
+## Unreleased
+
+- **The Grain page moved below Auto-Boost** in the sidebar - the order
+  the work really happens in (the grain table is analysed beside the
+  Auto-Boost fast pass since 0.6.5).
+- **Opening a movie resets the Denoise page**: the film analysis
+  verdict, ladder and comparison pictures, a running pass, and the
+  FFT3D tick all belonged to the previous file - they are now stopped,
+  cleared and unchecked (the analysis cache survives, so re-analysing
+  that film later still serves the stored fit and pick).
+- **The Muxing page now shows what the source really carries**: unset
+  widgets read `lang: source (fre)`, `default: source (no)`, and the
+  title field carries the source's real title (in full on hover,
+  `not set` when the file has none). Display only - no command
+  changes.
+
 ## 0.7.0 - 2026-12-19
 
 The "ultra clean" release: a full read of every screen, every help text
