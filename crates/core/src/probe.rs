@@ -636,19 +636,20 @@ pub fn parse_first_frame_side_data(text: &str) -> FrameHdr {
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 if kind == "Mastering display metadata" {
+                    let coord = |key: &str| side_frac_code(side, key, COORD_UNIT);
                     let md = MasteringDisplay {
-                        r_x: side_frac_u64(side, "red_x").min(u16::MAX as u64) as u16,
-                        r_y: side_frac_u64(side, "red_y").min(u16::MAX as u64) as u16,
-                        g_x: side_frac_u64(side, "green_x").min(u16::MAX as u64) as u16,
-                        g_y: side_frac_u64(side, "green_y").min(u16::MAX as u64) as u16,
-                        b_x: side_frac_u64(side, "blue_x").min(u16::MAX as u64) as u16,
-                        b_y: side_frac_u64(side, "blue_y").min(u16::MAX as u64) as u16,
-                        wp_x: side_frac_u64(side, "white_point_x").min(u16::MAX as u64) as u16,
-                        wp_y: side_frac_u64(side, "white_point_y").min(u16::MAX as u64) as u16,
-                        min_luminance: side_frac_u64(side, "min_luminance").min(u32::MAX as u64)
-                            as u32,
-                        max_luminance: side_frac_u64(side, "max_luminance").min(u32::MAX as u64)
-                            as u32,
+                        r_x: coord("red_x").min(u16::MAX as u64) as u16,
+                        r_y: coord("red_y").min(u16::MAX as u64) as u16,
+                        g_x: coord("green_x").min(u16::MAX as u64) as u16,
+                        g_y: coord("green_y").min(u16::MAX as u64) as u16,
+                        b_x: coord("blue_x").min(u16::MAX as u64) as u16,
+                        b_y: coord("blue_y").min(u16::MAX as u64) as u16,
+                        wp_x: coord("white_point_x").min(u16::MAX as u64) as u16,
+                        wp_y: coord("white_point_y").min(u16::MAX as u64) as u16,
+                        min_luminance: side_frac_code(side, "min_luminance", LUMA_UNIT)
+                            .min(u32::MAX as u64) as u32,
+                        max_luminance: side_frac_code(side, "max_luminance", LUMA_UNIT)
+                            .min(u32::MAX as u64) as u32,
                     };
                     // First plausible block wins, never last: streams
                     // prefix placeholder blocks, and an HDR10+ entry
@@ -684,14 +685,58 @@ pub fn parse_first_frame_side_data(text: &str) -> FrameHdr {
     out
 }
 
-/// ffprobe prints these side data values as rational strings
-/// ("35400/50000", "10000000/10000"): the numerator is the raw code value.
-fn side_frac_u64(side: &Value, key: &str) -> u64 {
-    side.get(key)
-        .and_then(Value::as_str)
-        .and_then(|s| s.split('/').next())
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(0)
+/// Coordinates are CTA-861.3 codes in units of 0.00002 (50 000 = 1.0),
+/// luminances in units of 0.0001 cd/m² - the units [`MasteringDisplay`]
+/// stores.
+const COORD_UNIT: f64 = 50_000.0;
+const LUMA_UNIT: f64 = 10_000.0;
+
+/// Reads one mastering-display value and returns it in the code unit the
+/// struct stores.
+///
+/// ffprobe prints these values as rationals, in **two shapes** depending on
+/// how the demuxer filled the block (measured with the bundled ffmpeg 8.1.2
+/// on two files of the same family):
+///
+/// * the raw code over its unit - `"35400/50000"`, `"10000000/10000"`
+///   (Riddick-ORIG.mkv, See-ORIG.mkv);
+/// * the real value with a power-of-two denominator - `"11878269/16777216"`
+///   (= 0.7080) and `"250/1"` (= 250 cd/m²) (Hope-ORIG.mkv).
+///
+/// Taking the numerator alone is right for the first shape and wrong for the
+/// second: every coordinate ends on the 65535 clamp, `is_plausible` then
+/// rejects the whole block, and a filtered HDR10 encode loses its mastering
+/// display while the page says "none found" for a file that carries it
+/// (measured 2026-12-21). Evaluating the fraction and re-scaling to the unit
+/// is right for both: `35400/50000 × 50000 = 35400` and
+/// `11878269/16777216 × 50000 = 35400`.
+fn side_frac_code(side: &Value, key: &str, unit: f64) -> u64 {
+    let value = match side.get(key) {
+        Some(Value::String(text)) => rational_value(text),
+        // Some builds print a bare number; it is the real value, like the
+        // reduced fraction above.
+        Some(Value::Number(n)) => n.as_f64(),
+        _ => None,
+    };
+    let Some(value) = value else { return 0 };
+    let code = (value * unit).round();
+    if !code.is_finite() || code < 0.0 {
+        return 0;
+    }
+    code.min(u64::MAX as f64) as u64
+}
+
+/// `"N/D"` or `"N"` as a real number; `None` when a part is not a number and
+/// for `N/0`, the way ffmpeg spells an unset rational.
+fn rational_value(text: &str) -> Option<f64> {
+    let (num, den) = match text.split_once('/') {
+        Some((n, d)) => (n.trim().parse::<f64>().ok()?, d.trim().parse::<f64>().ok()?),
+        None => (text.trim().parse::<f64>().ok()?, 1.0),
+    };
+    if den == 0.0 || !num.is_finite() || !den.is_finite() {
+        return None;
+    }
+    Some(num / den)
 }
 
 /// `yuv420p10le` -> 10, `yuv420p` -> 8.
@@ -1106,6 +1151,71 @@ mod tests {
         // The RPU entry only sets the presence flag.
         assert!(out.dovi_rpu_present);
         assert!(!out.hdr10_plus);
+    }
+
+    /// The second rational shape, captured verbatim from the bundled ffprobe
+    /// on `Test-samples\Hope-ORIG.mkv` (2026-12-21): the same block as in the
+    /// test above, printed as the real value over a power-of-two denominator.
+    /// Reading numerators alone here put every coordinate on the 65535 clamp
+    /// and the whole block was dropped as a "placeholder" - the Video page
+    /// listed no mastering luminance, the HDR page said "none found", and a
+    /// filtered encode of this file would have sent no `--mastering-display`
+    /// at all. The file always carried it.
+    #[test]
+    fn first_frame_side_data_reads_the_reduced_fraction_shape() {
+        let json = r#"{
+            "frames": [{
+                "side_data_list": [
+                    {
+                        "side_data_type": "Mastering display metadata",
+                        "red_x": "11878269/16777216", "red_y": "4898947/16777216",
+                        "green_x": "11408507/67108864", "green_y": "13371441/16777216",
+                        "blue_x": "8791261/67108864", "blue_y": "12348031/268435456",
+                        "white_point_x": "10492471/33554432", "white_point_y": "689963/2097152",
+                        "min_luminance": "13421773/268435456", "max_luminance": "250/1"
+                    },
+                    {
+                        "side_data_type": "Content light level metadata",
+                        "max_content": 250, "max_average": 100
+                    }
+                ]
+            }]
+        }"#;
+        let out = parse_first_frame_side_data(json);
+        // The same codes the "35400/50000" shape yields for this film.
+        let md = out.mastering.expect("the block must not be dropped");
+        assert_eq!((md.r_x, md.r_y), (35400, 14600));
+        assert_eq!((md.g_x, md.g_y), (8500, 39850));
+        assert_eq!((md.b_x, md.b_y), (6550, 2300));
+        assert_eq!((md.wp_x, md.wp_y), (15635, 16450));
+        // 0.05 and 250 cd/m2 in units of 0.0001.
+        assert_eq!((md.min_luminance, md.max_luminance), (500, 2_500_000));
+        assert_eq!(out.light, Some((250, 100)));
+        assert!(!out.skipped_placeholder);
+    }
+
+    /// An unset rational (`N/0`, ffmpeg's own spelling) and a value that is
+    /// not a number at all read as 0 - which `is_plausible` then rejects,
+    /// exactly like a "nothing configured" block.
+    #[test]
+    fn side_values_that_are_not_numbers_read_as_zero() {
+        let json = r#"{
+            "frames": [{
+                "side_data_list": [
+                    {
+                        "side_data_type": "Mastering display metadata",
+                        "red_x": "0/0", "red_y": "abc",
+                        "green_x": "11408507/67108864", "green_y": "13371441/16777216",
+                        "blue_x": "8791261/67108864", "blue_y": "12348031/268435456",
+                        "white_point_x": "10492471/33554432", "white_point_y": "689963/2097152",
+                        "min_luminance": "13421773/268435456", "max_luminance": "250/1"
+                    }
+                ]
+            }]
+        }"#;
+        let out = parse_first_frame_side_data(json);
+        assert!(out.mastering.is_none());
+        assert!(out.skipped_placeholder);
     }
 
     #[test]
