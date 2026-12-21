@@ -6,10 +6,9 @@ use std::process::Command;
 
 use eframe::egui;
 use essencoder_core::encode::{
-    build_encode_args, build_encode_args_with_zones_cfg, color_code_label, color_code_short,
-    color_meta, color_with_overrides, custom_args_filtered, custom_args_problem, dynamic_hdr_plan,
-    hdr_meta, hdr_with_overrides, p5_color_stamp, parse_custom_args, resolve_custom_duplicates,
-    use_fast_pass_preset, validated_content_light, validated_mastering_display,
+    build_encode_args, build_encode_args_with_zones_cfg, color_meta, color_with_overrides,
+    custom_args_filtered, custom_args_problem, dynamic_hdr_plan, hdr_meta, hdr_with_overrides,
+    p5_color_stamp, parse_custom_args, resolve_custom_duplicates, use_fast_pass_preset,
     zones_need_config_file, Container, RateControl, Speed, Tune,
 };
 
@@ -75,179 +74,169 @@ impl EssenCoderApp {
             .id_salt("av1_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                // Two columns: the codec settings the page always had on the
-                // left, the HDR block beside them (the work reads them as
-                // one picture - rate control and the color signalling are
-                // the two halves of "how the movie comes out").
-                ui.columns(2, |cols| {
-                    egui::Grid::new("encoder_settings")
-                        .num_columns(2)
-                        .spacing([16.0, 6.0])
-                        .show(&mut cols[0], |ui| {
-                            ui.label("Speed").on_hover_text(
-                                "--speed (it overrides the numeric preset). \"slower\" is\n\
+                egui::Grid::new("encoder_settings")
+                    .num_columns(2)
+                    .spacing([16.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label("Speed").on_hover_text(
+                            "--speed (it overrides the numeric preset). \"slower\" is\n\
                                  this app's default - the trade-off its settings were tuned\n\
                                  with; the encoder's own default would be \"slow\".",
-                            );
-                            egui::ComboBox::from_id_salt("speed_combo")
-                                .selected_text(self.encode.settings.speed.as_str())
-                                .show_ui(ui, |ui| {
-                                    for speed in Speed::ALL {
-                                        ui.selectable_value(
-                                            &mut self.encode.settings.speed,
-                                            speed,
-                                            speed.as_str(),
-                                        );
-                                    }
-                                });
-                            ui.end_row();
+                        );
+                        egui::ComboBox::from_id_salt("speed_combo")
+                            .selected_text(self.encode.settings.speed.as_str())
+                            .show_ui(ui, |ui| {
+                                for speed in Speed::ALL {
+                                    ui.selectable_value(
+                                        &mut self.encode.settings.speed,
+                                        speed,
+                                        speed.as_str(),
+                                    );
+                                }
+                            });
+                        ui.end_row();
 
-                            ui.label("Tune").on_hover_text(
-                                "--tune: \"optimize the encoding process for different\n\
+                        ui.label("Tune").on_hover_text(
+                            "--tune: \"optimize the encoding process for different\n\
                                  desired outcomes\" (encoder's own words). PSNR is the\n\
                                  encoder's default; the other targets shift internal\n\
                                  decisions toward that metric. Change only if you know\n\
                                  why.",
-                            );
-                            egui::ComboBox::from_id_salt("tune_combo")
-                                .selected_text(self.encode.settings.tune.label())
-                                .show_ui(ui, |ui| {
-                                    for tune in Tune::ALL {
-                                        ui.selectable_value(
-                                            &mut self.encode.settings.tune,
-                                            tune,
-                                            tune.label(),
-                                        );
-                                    }
-                                });
-                            ui.end_row();
+                        );
+                        egui::ComboBox::from_id_salt("tune_combo")
+                            .selected_text(self.encode.settings.tune.label())
+                            .show_ui(ui, |ui| {
+                                for tune in Tune::ALL {
+                                    ui.selectable_value(
+                                        &mut self.encode.settings.tune,
+                                        tune,
+                                        tune.label(),
+                                    );
+                                }
+                            });
+                        ui.end_row();
 
-                            ui.label("Container").on_hover_text(
-                                "MKV carries the audio and subtitle tracks (mkvmerge \
+                        ui.label("Container").on_hover_text(
+                            "MKV carries the audio and subtitle tracks (mkvmerge \
                                  assembles it). WebM is written by the encoder alone and \
                                  holds video only - no audio, no subtitles.",
-                            );
-                            let prev_container = self.encode.settings.container;
-                            egui::ComboBox::from_id_salt("container_combo")
-                                .selected_text(self.encode.settings.container.label())
-                                .show_ui(ui, |ui| {
-                                    for c in Container::ALL {
-                                        ui.selectable_value(
-                                            &mut self.encode.settings.container,
-                                            c,
-                                            c.label(),
-                                        );
-                                    }
-                                });
-                            if prev_container != self.encode.settings.container {
-                                // Keep the suggested output name in sync with the
-                                // container the user just picked.
-                                self.encode.output = self
-                                    .encode
-                                    .settings
-                                    .container
-                                    .fit_path(Path::new(&self.encode.output))
-                                    .display()
-                                    .to_string();
-                            }
-                            ui.end_row();
+                        );
+                        let prev_container = self.encode.settings.container;
+                        egui::ComboBox::from_id_salt("container_combo")
+                            .selected_text(self.encode.settings.container.label())
+                            .show_ui(ui, |ui| {
+                                for c in Container::ALL {
+                                    ui.selectable_value(
+                                        &mut self.encode.settings.container,
+                                        c,
+                                        c.label(),
+                                    );
+                                }
+                            });
+                        if prev_container != self.encode.settings.container {
+                            // Keep the suggested output name in sync with the
+                            // container the user just picked.
+                            self.encode.output = self
+                                .encode
+                                .settings
+                                .container
+                                .fit_path(Path::new(&self.encode.output))
+                                .display()
+                                .to_string();
+                        }
+                        ui.end_row();
 
-                            ui.label("Rate control").on_hover_text(
-                                "CRF (the default) keeps every scene at the QUALITY you pick and \
+                        ui.label("Rate control").on_hover_text(
+                            "CRF (the default) keeps every scene at the QUALITY you pick and \
                              lets the bitrate move. VBR aims at an average BITRATE over the \
                              file, CBR holds it every second (streaming). Auto-Boost only \
                              works with CRF.",
-                            );
-                            egui::ComboBox::from_id_salt("rc_combo")
-                                .selected_text(match self.encode.settings.rate_control {
-                                    RateControl::Crf => "CRF (quality)",
-                                    RateControl::Vbr => "VBR (target bitrate)",
-                                    RateControl::Cbr => "CBR (constant bitrate)",
-                                })
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(
-                                        &mut self.encode.settings.rate_control,
-                                        RateControl::Crf,
-                                        "CRF (quality)",
-                                    );
-                                    ui.selectable_value(
-                                        &mut self.encode.settings.rate_control,
-                                        RateControl::Vbr,
-                                        "VBR (target bitrate)",
-                                    );
-                                    ui.selectable_value(
-                                        &mut self.encode.settings.rate_control,
-                                        RateControl::Cbr,
-                                        "CBR (constant bitrate)",
-                                    );
-                                });
-                            ui.end_row();
+                        );
+                        egui::ComboBox::from_id_salt("rc_combo")
+                            .selected_text(match self.encode.settings.rate_control {
+                                RateControl::Crf => "CRF (quality)",
+                                RateControl::Vbr => "VBR (target bitrate)",
+                                RateControl::Cbr => "CBR (constant bitrate)",
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.encode.settings.rate_control,
+                                    RateControl::Crf,
+                                    "CRF (quality)",
+                                );
+                                ui.selectable_value(
+                                    &mut self.encode.settings.rate_control,
+                                    RateControl::Vbr,
+                                    "VBR (target bitrate)",
+                                );
+                                ui.selectable_value(
+                                    &mut self.encode.settings.rate_control,
+                                    RateControl::Cbr,
+                                    "CBR (constant bitrate)",
+                                );
+                            });
+                        ui.end_row();
 
-                            match self.encode.settings.rate_control {
-                                RateControl::Crf => {
-                                    ui.label("CRF (0.25 steps)").on_hover_text(
+                        match self.encode.settings.rate_control {
+                            RateControl::Crf => {
+                                ui.label("CRF (0.25 steps)").on_hover_text(
                                     "How much the encoder spends for quality: higher = smaller \
                                      file, weaker detail. 28 fits most films; the film's hard \
                                      scenes may still want more - that is what Auto-Boost \
                                      adjusts per scene.",
                                 );
-                                    crf_slider(ui, &mut self.encode.settings.crf);
-                                    ui.end_row();
-                                    ui.label("Max bitrate cap (--mbr)").on_hover_text(
+                                crf_slider(ui, &mut self.encode.settings.crf);
+                                ui.end_row();
+                                ui.label("Max bitrate cap (--mbr)").on_hover_text(
                                     "Optional ceiling in CRF mode (the Essential fork's --mbr): \
                                      a busy scene that wants more bits than this is cut back. \
                                      Off by default - let quality decide the size.",
                                 );
-                                    let mut enabled = self.encode.settings.max_bitrate.is_some();
-                                    let mut value =
-                                        self.encode.settings.max_bitrate.unwrap_or(20_000);
-                                    ui.horizontal(|ui| {
-                                        ui.checkbox(&mut enabled, "");
-                                        ui.add_enabled_ui(enabled, |ui| {
-                                            ui.add(
-                                                egui::DragValue::new(&mut value)
-                                                    .range(100..=100_000)
-                                                    .suffix(" kb/s"),
-                                            );
-                                        });
+                                let mut enabled = self.encode.settings.max_bitrate.is_some();
+                                let mut value = self.encode.settings.max_bitrate.unwrap_or(20_000);
+                                ui.horizontal(|ui| {
+                                    ui.checkbox(&mut enabled, "");
+                                    ui.add_enabled_ui(enabled, |ui| {
+                                        ui.add(
+                                            egui::DragValue::new(&mut value)
+                                                .range(100..=100_000)
+                                                .suffix(" kb/s"),
+                                        );
                                     });
-                                    self.encode.settings.max_bitrate =
-                                        if enabled { Some(value) } else { None };
-                                    ui.end_row();
-                                }
-                                RateControl::Vbr | RateControl::Cbr => {
-                                    ui.label("Target bitrate").on_hover_text(
-                                        "The rate the encoder aims at: VBR averages it over the \
+                                });
+                                self.encode.settings.max_bitrate =
+                                    if enabled { Some(value) } else { None };
+                                ui.end_row();
+                            }
+                            RateControl::Vbr | RateControl::Cbr => {
+                                ui.label("Target bitrate").on_hover_text(
+                                    "The rate the encoder aims at: VBR averages it over the \
                                      whole file, CBR holds it every second.",
-                                    );
-                                    ui.add(
-                                        egui::DragValue::new(
-                                            &mut self.encode.settings.target_bitrate,
-                                        )
+                                );
+                                ui.add(
+                                    egui::DragValue::new(&mut self.encode.settings.target_bitrate)
                                         .range(100..=100_000)
                                         .speed(50)
                                         .suffix(" kb/s"),
-                                    );
-                                    ui.end_row();
-                                    if self.encode.settings.rate_control == RateControl::Vbr {
-                                        ui.label("Two-pass").on_hover_text(
-                                            "Runs the movie twice in one call (--passes 2): the \
+                                );
+                                ui.end_row();
+                                if self.encode.settings.rate_control == RateControl::Vbr {
+                                    ui.label("Two-pass").on_hover_text(
+                                        "Runs the movie twice in one call (--passes 2): the \
                                          first pass only measures, the second places the bits \
                                          with knowledge of the whole film. The target is met \
                                          more exactly; costs roughly double the time.",
-                                        );
-                                        ui.checkbox(&mut self.encode.settings.two_pass, "")
-                                            .on_hover_text(
-                                                "the encoder's own two-pass: about double the \
+                                    );
+                                    ui.checkbox(&mut self.encode.settings.two_pass, "")
+                                        .on_hover_text(
+                                            "the encoder's own two-pass: about double the \
                                              encode time, a bitrate closer to the target",
-                                            );
-                                        ui.end_row();
-                                    }
+                                        );
+                                    ui.end_row();
                                 }
                             }
-                        });
-                    self.hdr_card(&mut cols[1]);
-                });
+                        }
+                    });
 
                 if !self.encode.settings.zones.is_empty() {
                     ui.separator();
@@ -398,216 +387,10 @@ impl EssenCoderApp {
         }
     }
 
-    /// The HDR block (AV1 page, right column): what the encoder writes
-    /// about the picture itself. Every row starts on **auto**, which sends
-    /// exactly what was sent before this block existed - derived from the
-    /// probe the Video page lists, and its name shows in the widget. A
-    /// forced value reaches the encoder as chosen, on the piped *and* the
-    /// direct path (measured accepted on both, AGENTS.md item 31). The
-    /// worker merges these with the auto values through one core function
-    /// (`encode::color_with_overrides` / `hdr_with_overrides`), previews
-    /// included, so the command can never disagree with this block.
-    fn hdr_card(&mut self, ui: &mut egui::Ui) {
-        // Small values precomputed so the closure below does not hold a
-        // borrow of `self.encode.info` while editing `self.encode.settings`.
-        let auto = self
-            .encode
-            .info
-            .as_ref()
-            .map(essencoder_core::encode::color_meta);
-        let auto_md = self
-            .encode
-            .info
-            .as_ref()
-            .and_then(|i| i.hdr.mastering)
-            .map(|md| essencoder_core::encode::mastering_display_text(&md));
-        let auto_cll = self.encode.info.as_ref().and_then(|i| {
-            (i.hdr.max_cll > 0 || i.hdr.max_fall > 0)
-                .then(|| format!("{},{}", i.hdr.max_cll, i.hdr.max_fall))
-        });
-        let dv_text = match self.encode.info.as_ref() {
-            None => "no source read yet".to_string(),
-            Some(i) if i.hdr.dovi_profile.is_some() => {
-                format!("detected - profile {}", i.hdr.dovi_profile.unwrap_or(0))
-            }
-            Some(i) if i.hdr.dovi_rpu_present => "detected - RPU in the stream".to_string(),
-            Some(_) => "not detected".to_string(),
-        };
-        let h10p_text = match self.encode.info.as_ref() {
-            None => "no source read yet".to_string(),
-            Some(i) if i.hdr.hdr10_plus => "detected".to_string(),
-            Some(_) => "not detected".to_string(),
-        };
-        theme::card(ui, |ui| {
-            ui.label(theme::title("HDR"));
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(
-                        "auto keeps today's behavior exactly, from the source's own metadata. \
-                         A forced value is sent as chosen.",
-                    )
-                    .weak()
-                    .small(),
-                )
-                .wrap(),
-            );
-            egui::Grid::new("hdr_settings")
-                .num_columns(2)
-                .spacing([10.0, 6.0])
-                .show(ui, |ui| {
-                    ui.label("Primaries").on_hover_text(
-                        "--color-primaries: which color space the pixels live in (bt2020 is \
-                         HDR, bt709 normal HD). auto = what the source declares, shown in the \
-                         label; the encoder writes it into the bitstream.",
-                    );
-                    hdr_combo(
-                        ui,
-                        "hdr_primaries",
-                        &mut self.encode.settings.hdr.primaries,
-                        essencoder_core::encode::COLOR_PRIMARIES,
-                        &auto
-                            .and_then(|m| m.primaries)
-                            .map(|c| color_code_short(essencoder_core::encode::COLOR_PRIMARIES, c))
-                            .unwrap_or_else(|| "nothing found".to_string()),
-                    );
-                    ui.end_row();
-
-                    ui.label("Transfer").on_hover_text(
-                        "--transfer-characteristics: the brightness curve (smpte2084 = PQ, the \
-                         HDR movie curve; hlg = broadcast HDR). auto = the source's.",
-                    );
-                    hdr_combo(
-                        ui,
-                        "hdr_transfer",
-                        &mut self.encode.settings.hdr.transfer,
-                        essencoder_core::encode::COLOR_TRANSFER,
-                        &auto
-                            .and_then(|m| m.transfer)
-                            .map(|c| color_code_short(essencoder_core::encode::COLOR_TRANSFER, c))
-                            .unwrap_or_else(|| "nothing found".to_string()),
-                    );
-                    ui.end_row();
-
-                    ui.label("Matrix").on_hover_text(
-                        "--matrix-coefficients: how RGB is derived from the stored luma and \
-                         chroma. Dolby Vision profile 5 deliberately has none - its pixels are \
-                         ICtCp, and declaring a YCbCr matrix would tint the picture (item 31).",
-                    );
-                    hdr_combo(
-                        ui,
-                        "hdr_matrix",
-                        &mut self.encode.settings.hdr.matrix,
-                        essencoder_core::encode::COLOR_MATRIX,
-                        &auto
-                            .and_then(|m| m.matrix)
-                            .map(|c| color_code_short(essencoder_core::encode::COLOR_MATRIX, c))
-                            .unwrap_or_else(|| "nothing found".to_string()),
-                    );
-                    ui.end_row();
-
-                    ui.label("Range").on_hover_text(
-                        "--color-range: studio (the movie range 16-235, what films carry) or \
-                         full (0-255, PC content). auto = the source's.",
-                    );
-                    hdr_combo_pair(
-                        ui,
-                        "hdr_range",
-                        &mut self.encode.settings.hdr.range,
-                        essencoder_core::encode::COLOR_RANGE,
-                        &auto
-                            .and_then(|m| m.range)
-                            .map(|r| pair_short(essencoder_core::encode::COLOR_RANGE, r))
-                            .unwrap_or_else(|| "nothing found".to_string()),
-                    );
-                    ui.end_row();
-
-                    ui.label("Chroma siting").on_hover_text(
-                        "--chroma-sample-position: where the color samples sit between the \
-                         luma pixels. auto sends NOTHING (the output then reads \"unspecified\" \
-                         like every EssenCoder file so far; the Video page shows what the \
-                         source declares). Set it only for a player that reads the flag \
-                         strictly - the samples themselves do not move.",
-                    );
-                    hdr_combo_pair(
-                        ui,
-                        "hdr_chroma",
-                        &mut self.encode.settings.hdr.chroma_sample,
-                        essencoder_core::encode::CHROMA_SAMPLE,
-                        "nothing sent",
-                    );
-                    ui.end_row();
-
-                    ui.label("Mastering display").on_hover_text(
-                        "--mastering-display: the HDR10 static block - the grading display's \
-                         colors and brightness, what HDR10 players map the picture by. auto = \
-                         the values probed from the source (grayed in the field); typing your \
-                         own replaces them.",
-                    );
-                    text_row(
-                        ui,
-                        &mut self.encode.settings.hdr.mastering,
-                        auto_md.as_deref().unwrap_or("none found in the source"),
-                        validated_mastering_display,
-                        "G(x,y)B(x,y)R(x,y)WP(x,y)L(max,min)",
-                    );
-                    ui.end_row();
-
-                    ui.label("Content light").on_hover_text(
-                        "--content-light: \"max_cll,max_fall\" - the brightest moment of the \
-                         film, and the brightest one-second average (cd/m2), what tone-mapping \
-                         TVs dial down by. auto = probed.",
-                    );
-                    text_row(
-                        ui,
-                        &mut self.encode.settings.hdr.content_light,
-                        auto_cll.as_deref().unwrap_or("none found in the source"),
-                        validated_content_light,
-                        "max_cll,max_fall",
-                    );
-                    ui.end_row();
-
-                    ui.label("Dolby Vision").on_hover_text(
-                        "--dolby-vision-rpu: the per-frame DV metadata extracted from the \
-                         source and re-embedded. The encoder always re-writes the RPU \
-                         untouched (its own default mode - EssenCoder does not convert DV); \
-                         a Dolby Vision-capable player applies the colors from it.",
-                    );
-                    ui.horizontal(|ui| {
-                        ui.weak(&dv_text);
-                        ui.checkbox(
-                            &mut self.encode.settings.hdr.skip_dolby_vision,
-                            "don't embed",
-                        )
-                        .on_hover_text(
-                            "keep the layer out of the output: nothing is extracted, no \
-                                 --dolby-vision-rpu is sent, and the MKV gets no Dolby Vision \
-                                 record either (that one keys on the extracted file).",
-                        );
-                    });
-                    ui.end_row();
-
-                    ui.label("HDR10+").on_hover_text(
-                        "--hdr10plus-json: the HDR10+ dynamic metadata (per-scene brightness), \
-                         extracted from the source and re-embedded. It can coexist with \
-                         Dolby Vision.",
-                    );
-                    ui.horizontal(|ui| {
-                        ui.weak(&h10p_text);
-                        ui.checkbox(&mut self.encode.settings.hdr.skip_hdr10plus, "don't embed")
-                            .on_hover_text(
-                                "keep it out: no extraction, no --hdr10plus-json. The HDR10 \
-                                 static block is unaffected.",
-                            );
-                    });
-                    ui.end_row();
-                });
-        });
-    }
-
     /// The command lines the current settings would give the encoder, for
     /// the Preview button: `(fast pass while Auto-Boost runs it, final
     /// encode)` plus notes for everything a line cannot show. Mirrors the
-    /// worker's assembly - same pipe decision, same HDR-block merge, same
+    /// worker's assembly - same pipe decision, same HDR-page merge, same
     /// custom-options folding - and marks as `TBD` what only exists once
     /// the job runs (computed zones, extracted metadata, the grain table).
     /// Purely indicative: nothing here is fed to a spawn; the exact lines
@@ -642,11 +425,27 @@ impl EssenCoderApp {
             None
         };
         let hdr = if filters { info.map(hdr_meta) } else { None };
-        // The dynamic layers after the "don't embed" choices; their files
-        // are written during the job, so the flags show as TBD.
+        // The dynamic layers. A custom RPU / HDR10+ JSON that points at a
+        // real file replaces the source's layer (and shows that path);
+        // otherwise the plan decides, and the extracted files are written
+        // during the job so they show as TBD.
         let hdr_info = info.map(|i| i.hdr.clone()).unwrap_or_default();
-        let plan = dynamic_hdr_plan(&hdr_info, false).with_user_choices(&s.hdr);
-        if hdr_info.dovi_rpu_present && hdr_info.dovi_profile.is_none() {
+        let plan = dynamic_hdr_plan(&hdr_info, false);
+        let custom_rpu = s
+            .hdr
+            .custom_rpu
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(Path::new);
+        let custom_json = s
+            .hdr
+            .custom_hdr10plus_json
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(Path::new);
+        if hdr_info.dovi_rpu_present && hdr_info.dovi_profile.is_none() && custom_rpu.is_none() {
             notes.push(
                 "Dolby Vision found without a readable profile: if the source turns out to be \
                  profile 5, the P5 color flags (bt2020 / PQ / full) replace the ones shown - \
@@ -656,6 +455,25 @@ impl EssenCoderApp {
         }
         let color = color_with_overrides(color.as_ref(), &s.hdr);
         let hdr = hdr_with_overrides(hdr.as_ref(), &s.hdr);
+        // A direct (unfiltered) encode carries no HDR10 flags here unless
+        // the user typed one: the encoder reads the source container itself
+        // and re-writes its mastering display and content light (measured
+        // with the bundled build - its log prints the MasteringDisplay line
+        // and the output keeps both side-data blocks). Say so, or the
+        // probed values in the page look like they were ignored.
+        if hdr.is_none()
+            && !filters
+            && info.is_some_and(|i| {
+                i.hdr.hdr10 || i.hdr.mastering.is_some() || i.hdr.max_cll > 0 || i.hdr.max_fall > 0
+            })
+        {
+            notes.push(
+                "No HDR10 flags on this line: with no filters the encoder reads the source \
+                 itself and re-writes its mastering display and content light - they appear \
+                 here only when the picture comes from VapourSynth."
+                    .to_string(),
+            );
+        }
         let final_out = Path::new(self.encode.output.trim());
         let encoder_out = if s.container == Container::Mkv {
             mux_temp_path(final_out)
@@ -709,21 +527,65 @@ impl EssenCoderApp {
                     .to_string(),
             );
         }
-        if plan.extract_rpu {
-            args.extend(["--dolby-vision-rpu".to_string(), "TBD".to_string()]);
-            notes.push(
-                "TBD --dolby-vision-rpu: the Dolby Vision metadata is extracted from the \
-                 source when the job runs."
-                    .to_string(),
-            );
+        // --dolby-vision-rpu: the custom file when it exists (shown as
+        // written), otherwise the source's extraction (TBD) when there is
+        // a layer to extract.
+        match custom_rpu {
+            Some(p) if p.is_file() => {
+                args.extend(["--dolby-vision-rpu".to_string(), p.display().to_string()]);
+                notes.push(
+                    "--dolby-vision-rpu: your custom RPU file, the source's layer is not \
+                     read; it still goes through the crop check when cropping is active."
+                        .to_string(),
+                );
+            }
+            Some(p) => {
+                if plan.extract_rpu {
+                    args.extend(["--dolby-vision-rpu".to_string(), "TBD".to_string()]);
+                }
+                notes.push(format!(
+                    "your custom RPU {} is not a readable file - the source's layer is used \
+                     instead.",
+                    p.display()
+                ));
+            }
+            None if plan.extract_rpu => {
+                args.extend(["--dolby-vision-rpu".to_string(), "TBD".to_string()]);
+                notes.push(
+                    "TBD --dolby-vision-rpu: the Dolby Vision metadata is extracted from the \
+                     source when the job runs."
+                        .to_string(),
+                );
+            }
+            None => {}
         }
-        if plan.extract_hdr10plus {
-            args.extend(["--hdr10plus-json".to_string(), "TBD".to_string()]);
-            notes.push(
-                "TBD --hdr10plus-json: the HDR10+ metadata is extracted from the source when \
-                 the job runs."
-                    .to_string(),
-            );
+        match custom_json {
+            Some(p) if p.is_file() => {
+                args.extend(["--hdr10plus-json".to_string(), p.display().to_string()]);
+                notes.push(
+                    "--hdr10plus-json: your custom HDR10+ file, the source's layer is not read."
+                        .to_string(),
+                );
+            }
+            Some(p) => {
+                if plan.extract_hdr10plus {
+                    args.extend(["--hdr10plus-json".to_string(), "TBD".to_string()]);
+                }
+                notes.push(format!(
+                    "your custom HDR10+ JSON {} is not a readable file - the source's layer is \
+                     used instead.",
+                    p.display()
+                ));
+            }
+            None if plan.extract_hdr10plus => {
+                args.extend(["--hdr10plus-json".to_string(), "TBD".to_string()]);
+                notes.push(
+                    "TBD --hdr10plus-json: the HDR10+ metadata is extracted from the source \
+                     when the job runs."
+                        .to_string(),
+                );
+            }
+            None => {}
         }
         let (resolved, drops) = resolve_custom_duplicates(&args, &custom);
         for (flag, value) in drops {
@@ -884,123 +746,6 @@ fn packaged_help_in(dir: &Path) -> Option<PathBuf> {
         .collect();
     found.sort();
     found.pop()
-}
-
-/// A combo over one of the encoder's `--color-help` code tables, with an
-/// auto state. `auto (bt2020)` shows the value auto really would use -
-/// the label itself answers "what will be sent", the Muxing page's idiom.
-fn hdr_combo(
-    ui: &mut egui::Ui,
-    id: &'static str,
-    value: &mut Option<u8>,
-    table: &[(u8, &str, &str)],
-    auto_name: &str,
-) {
-    let cur = match value {
-        Some(v) => color_code_label(table, *v),
-        None => format!("auto ({auto_name})"),
-    };
-    egui::ComboBox::from_id_salt(id)
-        // Fixed width so every row's widget starts at the same x and the
-        // card holds its shape (the Muxing combos' reason).
-        .width(230.0)
-        .selected_text(egui::RichText::new(cur).weak())
-        .show_ui(ui, |ui| {
-            ui.selectable_value(
-                value,
-                None,
-                format!("auto ({auto_name}) - the source's own value"),
-            );
-            for (code, _, _) in table {
-                ui.selectable_value(value, Some(*code), color_code_label(table, *code));
-            }
-        });
-}
-
-/// The same for a short two-value table (`COLOR_RANGE`, `CHROMA_SAMPLE`).
-fn hdr_combo_pair(
-    ui: &mut egui::Ui,
-    id: &'static str,
-    value: &mut Option<u8>,
-    table: &[(u8, &str)],
-    auto_name: &str,
-) {
-    let cur = match value {
-        Some(v) => pair_name(table, *v),
-        None => format!("auto ({auto_name})"),
-    };
-    egui::ComboBox::from_id_salt(id)
-        .width(230.0)
-        .selected_text(egui::RichText::new(cur).weak())
-        .show_ui(ui, |ui| {
-            ui.selectable_value(
-                value,
-                None,
-                format!("auto ({auto_name}) - the source's own value"),
-            );
-            for (code, label) in table {
-                ui.selectable_value(value, Some(*code), (*label).to_string());
-            }
-        });
-}
-
-/// A code's label in the two-value tables; an unknown stored code shows as
-/// its number rather than vanishing.
-fn pair_name(table: &[(u8, &str)], code: u8) -> String {
-    table
-        .iter()
-        .find(|(c, _)| *c == code)
-        .map(|(_, l)| (*l).to_string())
-        .unwrap_or_else(|| code.to_string())
-}
-
-/// The short form for an auto label: the table label up to its
-/// explanation - "studio (limited, ...)" becomes "studio".
-fn pair_short(table: &[(u8, &str)], code: u8) -> String {
-    let name = pair_name(table, code);
-    name.split(" (").next().unwrap_or(&name).to_string()
-}
-
-/// A mastering-display / content-light row: the editable text, the auto
-/// value grayed inside the field as its hint, and a red note while the
-/// typed text is not in the encoder's form. A bad note never means a bad
-/// send: `hdr_with_overrides` refuses the text (the worker logs the
-/// fallback too), so an invalid value can only ever be "still auto".
-fn text_row(
-    ui: &mut egui::Ui,
-    value: &mut Option<String>,
-    auto_hint: &str,
-    validate: fn(&str) -> Option<&str>,
-    wanted: &str,
-) {
-    let mut text = value.clone().unwrap_or_default();
-    ui.horizontal(|ui| {
-        ui.add_sized(
-            [(ui.available_width() - 58.0).max(120.0), 20.0],
-            egui::TextEdit::singleline(&mut text).hint_text(auto_hint),
-        );
-        if ui
-            .button("auto")
-            .on_hover_text("drop the typed text - auto (the source's value) again")
-            .clicked()
-        {
-            text.clear();
-        }
-    });
-    let trimmed = text.trim().to_string();
-    *value = (!trimmed.is_empty()).then_some(trimmed.clone());
-    if !trimmed.is_empty() && validate(&trimmed).is_none() {
-        ui.add(
-            egui::Label::new(
-                egui::RichText::new(format!(
-                    "wrong form - the source's value will be kept. The form is {wanted}",
-                ))
-                .color(theme::danger())
-                .small(),
-            )
-            .wrap(),
-        );
-    }
 }
 
 #[cfg(test)]

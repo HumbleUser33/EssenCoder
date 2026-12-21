@@ -201,7 +201,7 @@ fn p81_conversion_forces_bt2020_pq_but_keeps_the_range() {
     assert_eq!(dovi_p5_to_p81_edit_json(), "{\n    \"mode\": 3\n}");
 }
 
-// ---- the HDR block (AV1 page): overrides, texts, layer choices ----------
+// ---- the HDR page: overrides, texts, custom layers ----------
 
 #[test]
 fn hdr_block_defaults_keep_the_auto_flags_exactly() {
@@ -351,30 +351,31 @@ fn invalid_texts_fall_back_to_the_auto_values() {
 }
 
 #[test]
-fn user_choices_drop_detected_layers() {
-    use crate::probe::HdrInfo;
-    let hybrid = HdrInfo {
-        dovi_profile: Some(8),
-        hdr10_plus: true,
+fn custom_layer_fields_are_off_by_default_and_old_skip_keys_load() {
+    // The "don't embed" checkboxes are gone (HDR is always embedded when
+    // present); a settings file saved while they existed must still load,
+    // serde ignoring the retired keys.
+    let s: HdrSignalling =
+        serde_json::from_str(r#"{ "skip_dolby_vision": true, "skip_hdr10plus": true }"#).unwrap();
+    assert!(s.is_default());
+    assert_eq!(s.custom_rpu, None);
+    assert_eq!(s.custom_hdr10plus_json, None);
+    let s = HdrSignalling {
+        custom_rpu: Some("D:\\fixes\\film.rpu".to_string()),
         ..Default::default()
     };
-    // Nothing declined: both layers as today.
-    let plan = dynamic_hdr_plan(&hybrid, false).with_user_choices(&HdrSignalling::default());
-    assert!(plan.extract_rpu && plan.extract_hdr10plus);
-    // Declining DV keeps HDR10+.
-    let plan = dynamic_hdr_plan(&hybrid, false).with_user_choices(&HdrSignalling {
-        skip_dolby_vision: true,
+    assert!(!s.is_default());
+    // Round trip through the profile/job serialization.
+    let text = serde_json::to_string(&s).unwrap();
+    assert_eq!(serde_json::from_str::<HdrSignalling>(&text).unwrap(), s);
+    // A ticked box with no path yet is stored as an empty string and still
+    // counts as "nothing edited" (no "hdr edits" in a profile summary, and
+    // the encode reads the source's layer).
+    let s = HdrSignalling {
+        custom_rpu: Some("   ".to_string()),
         ..Default::default()
-    });
-    assert!(!plan.extract_rpu);
-    assert!(plan.extract_hdr10plus);
-    // Declining when there is nothing to decline changes nothing.
-    let plan = dynamic_hdr_plan(&HdrInfo::default(), false).with_user_choices(&HdrSignalling {
-        skip_dolby_vision: true,
-        skip_hdr10plus: true,
-        ..Default::default()
-    });
-    assert!(plan.is_none());
+    };
+    assert!(s.is_default());
 }
 
 #[test]

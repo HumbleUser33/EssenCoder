@@ -74,7 +74,7 @@ pub struct HdrMeta {
 }
 
 /// The encoder's `G(x,y)B(x,y)R(x,y)WP(x,y)L(max,min)` form of a probed
-/// mastering block (shared by [`HdrMeta::build_args`] and the HDR block's
+/// mastering block (shared by [`HdrMeta::build_args`] and the HDR page's
 /// "auto" display). Verified against the bundled v4.3.1-fast with
 /// trace_headers: the values land bit-exact in the SPS. Integer code values
 /// get clipped away and colons between the groups make the parser hang.
@@ -142,17 +142,6 @@ pub struct DynamicHdrPlan {
 impl DynamicHdrPlan {
     pub fn is_none(&self) -> bool {
         !self.extract_rpu && !self.extract_hdr10plus
-    }
-
-    /// The "don't embed" choices of the HDR block (AV1 page): a layer the
-    /// source carries but the user declined is never extracted, so nothing
-    /// downstream sees it (no encoder flag, no DV container record - the
-    /// mkvmerge step keys on the extracted RPU file).
-    pub fn with_user_choices(self, s: &HdrSignalling) -> Self {
-        DynamicHdrPlan {
-            extract_rpu: self.extract_rpu && !s.skip_dolby_vision,
-            extract_hdr10plus: self.extract_hdr10plus && !s.skip_hdr10plus,
-        }
     }
 }
 
@@ -423,7 +412,7 @@ pub fn color_meta(info: &crate::probe::VideoInfo) -> ColorMeta {
     }
 }
 
-/// The HDR block on the AV1 page: user overrides applied on top of what the
+/// The HDR page: user overrides applied on top of what the
 /// pipeline derives from the source (probe -> `color_meta` / `hdr_meta` /
 /// `p5_color_stamp`). Every field is "auto" when `None`, and auto means
 /// exactly what was sent before this block existed, so old settings, profile
@@ -449,24 +438,39 @@ pub struct HdrSignalling {
     pub mastering: Option<String>,
     /// `--content-light` typed whole ([`validated_content_light`]).
     pub content_light: Option<String>,
-    /// Keep a detected Dolby Vision layer in the source: no extraction, no
-    /// `--dolby-vision-rpu`, and no DV container record either (the mkvmerge
-    /// step keys on the extracted RPU).
-    pub skip_dolby_vision: bool,
-    /// Same for a detected HDR10+ layer: no extraction, no `--hdr10plus-json`.
-    pub skip_hdr10plus: bool,
+    /// "Embed custom RPU" (HDR page): this file goes to
+    /// `--dolby-vision-rpu` INSTEAD of the source's layer - nothing is
+    /// extracted and no cache is read. The crop guard still runs on it:
+    /// an RPU describes frames, so it must match the encoded geometry
+    /// exactly (the layer is dropped, not shipped misaligned, when the
+    /// guard rejects it). The file is the user's and is never deleted.
+    pub custom_rpu: Option<String>,
+    /// The same idea for `--hdr10plus-json`; HDR10+ is luminance-only,
+    /// cropping cannot misalign it, so no guard applies.
+    pub custom_hdr10plus_json: Option<String>,
 }
 
 impl HdrSignalling {
-    /// Nothing forced: the command line is exactly what it was before the
-    /// HDR block existed (profiles summary, previews).
+    /// Nothing forced and no custom file: the command line is exactly what
+    /// it was before this page existed (profiles summary, previews). A path
+    /// field that is only blanks counts as empty - checking the box without
+    /// choosing a file is not an edit.
     pub fn is_default(&self) -> bool {
-        self == &Self::default()
+        let blank = |v: &Option<String>| v.as_deref().map(str::trim).unwrap_or_default().is_empty();
+        self.primaries.is_none()
+            && self.transfer.is_none()
+            && self.matrix.is_none()
+            && self.range.is_none()
+            && self.chroma_sample.is_none()
+            && blank(&self.mastering)
+            && blank(&self.content_light)
+            && blank(&self.custom_rpu)
+            && blank(&self.custom_hdr10plus_json)
     }
 }
 
 /// The `--color-help` lists of the bundled v4.3.1-fast (code, short name,
-/// label): the HDR block's combos offer exactly what the encoder prints,
+/// label): the HDR page's combos offer exactly what the encoder prints,
 /// the reserved codes it does not list are not offered either.
 pub const COLOR_PRIMARIES: &[(u8, &str, &str)] = &[
     (1, "bt709", "BT.709"),
@@ -566,7 +570,7 @@ pub fn color_code_short(table: &[(u8, &str, &str)], code: u8) -> String {
 
 /// The color flags as they will reach the encoder: the auto values the
 /// pipeline computed (probe meta, p5 stamp - or `None` where nothing is
-/// sent today) with the HDR block's forced values on top. An auto `None`
+/// sent today) with the HDR page's forced values on top. An auto `None`
 /// path (direct input) gains a flag only when the user forces one.
 pub fn color_with_overrides(auto: Option<&ColorMeta>, s: &HdrSignalling) -> Option<ColorMeta> {
     let merged = ColorMeta {

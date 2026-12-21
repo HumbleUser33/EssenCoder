@@ -14,6 +14,7 @@ mod errtail;
 mod grain_pass;
 mod grain_tab;
 mod hdr_extract;
+mod hdr_tab;
 pub(crate) mod index_prewarm;
 mod mux_finalize;
 mod muxing_tab;
@@ -147,6 +148,7 @@ enum Section {
     Crop,
     Denoise,
     Resize,
+    Hdr,
     Av1,
     AutoBoost,
     Grain,
@@ -156,7 +158,7 @@ enum Section {
 }
 
 impl Section {
-    const ALL: [Section; 13] = [
+    const ALL: [Section; 14] = [
         Section::Tools,
         Section::Video,
         Section::Audio,
@@ -164,6 +166,7 @@ impl Section {
         Section::Crop,
         Section::Denoise,
         Section::Resize,
+        Section::Hdr,
         Section::Av1,
         Section::AutoBoost,
         Section::Grain,
@@ -190,6 +193,7 @@ impl Section {
             "crop" => Self::Crop,
             "denoise" => Self::Denoise,
             "resize" => Self::Resize,
+            "hdr" => Self::Hdr,
             "av1" => Self::Av1,
             "grain" => Self::Grain,
             "autoboost" => Self::AutoBoost,
@@ -209,6 +213,7 @@ impl Section {
             Section::Crop => "Crop",
             Section::Denoise => "Denoise",
             Section::Resize => "Resize",
+            Section::Hdr => "HDR",
             Section::Av1 => "AV1",
             Section::Grain => "Grain",
             Section::AutoBoost => "Auto-Boost",
@@ -231,6 +236,7 @@ impl Section {
             Section::Crop => crate::theme::icon::CROP,
             Section::Denoise => crate::theme::icon::ERASER,
             Section::Resize => crate::theme::icon::ARROWS_OUT,
+            Section::Hdr => crate::theme::icon::SUN,
             Section::Av1 => crate::theme::icon::GEAR,
             Section::Grain => crate::theme::icon::GRAINS,
             Section::AutoBoost => crate::theme::icon::SPEEDOMETER,
@@ -818,6 +824,7 @@ impl EssenCoderApp {
             Section::Crop => self.crop_tab(ui),
             Section::Denoise => self.denoise_tab(ui),
             Section::Resize => self.resize_tab(ui),
+            Section::Hdr => self.hdr_tab(ui),
             Section::Av1 => self.av1_tab(ui),
             Section::Grain => self.grain_tab(ui),
             Section::AutoBoost => self.boost_tab(ui),
@@ -974,6 +981,7 @@ fn section_hint(section: Section) -> &'static str {
         Section::Crop => "remove black bars (detect + big preview)",
         Section::Denoise => "FFT3dNeoCL GPU denoise parameters",
         Section::Resize => "target size and kernel, filter order",
+        Section::Hdr => "HDR signalling: color flags, mastering metadata, DV / HDR10+ layers",
         Section::Av1 => "codec: speed, tune, container, rate control",
         Section::Grain => "encoder grain: film grain, photon noise, grain tables",
         Section::AutoBoost => "per-scene quality equalising (CRF zones)",
@@ -992,6 +1000,32 @@ mod tests {
     /// pass, so the page follows when it runs), Muxing sits right before
     /// Encode (the last look at the tracks before the file is written), and
     /// each page appears exactly once.
+    /// Every page must answer to its own name through `--page <name>` (the
+    /// screenshot helper and the user both use it): a page added to `ALL`
+    /// without a `from_name` arm would silently never open, which is what
+    /// the first version of the HDR page did.
+    #[test]
+    fn every_page_resolves_from_its_own_name() {
+        for section in Section::ALL {
+            let label = section.label();
+            assert_eq!(
+                Section::from_name(label),
+                Some(section),
+                "{label} does not resolve"
+            );
+            assert_eq!(
+                Section::from_name(&format!("  {}  ", label.to_lowercase())),
+                Some(section),
+                "{label} does not resolve lowercase"
+            );
+        }
+        // The tolerant spellings of the multi-word pages.
+        assert_eq!(Section::from_name("auto-boost"), Some(Section::AutoBoost));
+        assert_eq!(Section::from_name("auto_boost"), Some(Section::AutoBoost));
+        assert_eq!(Section::from_name("mux"), Some(Section::Muxing));
+        assert_eq!(Section::from_name("nonsense"), None);
+    }
+
     #[test]
     fn sidebar_order_is_the_pipeline() {
         let labels: Vec<&str> = Section::ALL.iter().map(|s| s.label()).collect();
@@ -1005,6 +1039,7 @@ mod tests {
                 "Crop",
                 "Denoise",
                 "Resize",
+                "HDR",
                 "AV1",
                 "Auto-Boost",
                 "Grain",
@@ -1749,14 +1784,14 @@ mod tests {
         }
     }
 
-    /// The AV1 page's HDR block in the states a user meets it: no source
+    /// The HDR page in the states a user meets it: no source
     /// read yet (auto = nothing found), a probed HDR10 + DV + HDR10+ hybrid
     /// with every row on auto, and forced values with a half-typed
     /// mastering text (red note, skip checkboxes active, `auto` resets).
     #[test]
-    fn av1_page_renders_the_hdr_block_states() {
+    fn hdr_page_renders_its_states() {
         let ctx = crate::theme::test_context();
-        for state in 0..3u8 {
+        for state in 0..4u8 {
             let mut app = EssenCoderApp::default();
             if state >= 1 {
                 let mut info = essencoder_core::probe::VideoInfo {
@@ -1790,12 +1825,27 @@ mod tests {
                 app.encode.settings.hdr.chroma_sample = Some(2);
                 app.encode.settings.hdr.mastering = Some("G(0.3,0.6)B(".to_string());
                 app.encode.settings.hdr.content_light = Some("600,180".to_string());
-                app.encode.settings.hdr.skip_dolby_vision = true;
+                // A custom RPU path that exists on disk: no red note.
+                let rpu = std::env::temp_dir().join("essencoder-hdr-test.rpu");
+                std::fs::write(&rpu, b"placeholder").unwrap();
+                app.encode.settings.hdr.custom_rpu = Some(rpu.display().to_string());
+            }
+            if state == 3 {
+                // The same row with a path that is not there: the red note
+                // draws (the worker would log the same fallback).
+                app.encode.settings.hdr.custom_rpu = Some("D:\\nowhere\\missing.rpu".to_string());
+                app.encode.settings.hdr.custom_hdr10plus_json =
+                    Some("D:\\nowhere\\missing.json".to_string());
+            }
+            if state == 4 {
+                // Ticked but no file chosen yet: the row says the source's
+                // layer is used, and this still counts as "no edit".
+                app.encode.settings.hdr.custom_rpu = Some(String::new());
             }
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                 let c = ui.ctx().clone();
                 egui::CentralPanel::default().show(ui, |ui| {
-                    app.page(ui, &c, Section::Av1);
+                    app.page(ui, &c, Section::Hdr);
                 });
             });
             out.textures_delta.clear();
@@ -1866,16 +1916,33 @@ mod tests {
         );
         assert!(notes.iter().any(|n| n.contains("TBD --zones")), "{notes:?}");
         assert!(notes.iter().any(|n| n.contains("mkvmerge")), "{notes:?}");
-        // Declining Dolby Vision: no extraction, so no flag either.
-        app.encode.settings.hdr.skip_dolby_vision = true;
-        let (fast, last, _) = app.command_preview_snapshot().unwrap();
+        // A custom RPU file that exists replaces the source's layer: the
+        // path shows instead of TBD, with its own note.
+        let rpu = std::env::temp_dir().join("essencoder-preview-test.rpu");
+        std::fs::write(&rpu, b"placeholder").unwrap();
+        app.encode.settings.hdr.custom_rpu = Some(rpu.display().to_string());
+        let (fast, last, notes) = app.command_preview_snapshot().unwrap();
+        assert!(fast.is_some(), "Auto-Boost on still gives a fast pass");
         assert!(
-            fast.is_some() && !last.contains("--dolby-vision-rpu"),
+            last.contains(&format!("--dolby-vision-rpu {}", rpu.display())),
             "{last}"
         );
+        assert!(
+            notes.iter().any(|n| n.contains("your custom RPU file")),
+            "{notes:?}"
+        );
         assert!(last.contains("--hdr10plus-json TBD"), "{last}");
+        // A path that is not there falls back to the source's extraction,
+        // and the preview says so.
+        app.encode.settings.hdr.custom_rpu = Some("D:\\nowhere\\missing.rpu".to_string());
+        let (_, last, notes) = app.command_preview_snapshot().unwrap();
+        assert!(last.contains("--dolby-vision-rpu TBD"), "{last}");
+        assert!(
+            notes.iter().any(|n| n.contains("not a readable file")),
+            "{notes:?}"
+        );
         // And the preview block renders with its notes.
-        app.encode.settings.hdr.skip_dolby_vision = false;
+        app.encode.settings.hdr.custom_rpu = None;
         let (fast, last, notes) = app.command_preview_snapshot().unwrap();
         app.av1.preview = Some((fast, last));
         app.av1.preview_notes = notes;

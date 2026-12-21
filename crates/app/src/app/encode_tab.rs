@@ -584,7 +584,7 @@ impl EssenCoderApp {
         } else {
             None
         };
-        // HDR block (AV1 page): the same override merge the worker applies,
+        // HDR page: the same override merge the worker applies,
         // so the preview cannot diverge from the job.
         let color = essencoder_core::encode::color_with_overrides(
             color.as_ref(),

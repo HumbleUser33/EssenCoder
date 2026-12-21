@@ -22,8 +22,8 @@ use super::audio_pass::{self, OpusTrack};
 use super::encode_tab::{EncodeDoneReport, EncodeRun};
 use super::grain_pass::{grain_table_pass, GrainPass};
 use super::hdr_extract::{
-    extract_dolby_vision, extract_hdr10plus, guard_dovi_crop, DoviExtract, DoviOutcome, DynCache,
-    Hdr10PlusExtract, LayerOutcome,
+    extract_dolby_vision, extract_hdr10plus, guard_dovi_crop, run_dovi_tool, DoviExtract,
+    DoviOutcome, DoviToolRun, DynCache, Hdr10PlusExtract, LayerOutcome,
 };
 use super::page_paths::{dyn_meta_temp_path, mux_temp_path, vpy_path_for};
 use super::prep::{display_command, note_command, run_prep_tool_lines, Prep};
@@ -457,22 +457,35 @@ pub(crate) fn spawn_worker(
         let mut dyn_temps: Vec<PathBuf> = Vec::new();
         let hdr_info = video.as_ref().map(|v| v.hdr.clone()).unwrap_or_default();
         let plan = essencoder_core::encode::dynamic_hdr_plan(&hdr_info, sample.is_some());
-        // "Don't embed" choices of the HDR block (AV1 page): a declined
-        // layer is never extracted, so nothing downstream sees it.
-        let plan = plan.with_user_choices(&settings.hdr);
-        if settings.hdr.skip_dolby_vision
-            && (hdr_info.dovi_profile.is_some() || hdr_info.dovi_rpu_present)
-        {
-            let msg = "Dolby Vision layer: not embedded (your choice in the HDR block)";
-            log.line(msg);
-            send(WorkerEvent::EncodeLine(msg.to_string()));
-        }
-        if settings.hdr.skip_hdr10plus && hdr_info.hdr10_plus {
-            let msg = "HDR10+ layer: not embedded (your choice in the HDR block)";
-            log.line(msg);
-            send(WorkerEvent::EncodeLine(msg.to_string()));
-        }
-        if hdr_info.dovi_p5() && !settings.hdr.skip_dolby_vision {
+        // "Embed custom RPU" / custom HDR10+ JSON (HDR page): the user's
+        // file replaces the source's layer, so that layer's extraction is
+        // skipped entirely (and its cache is never read). A path that is
+        // not a readable file falls back to the source - dropping the HDR
+        // over a typo would be worse than ignoring the box.
+        let custom_layer = |value: &Option<String>, what: &str| -> Option<PathBuf> {
+            let text = value.as_deref().unwrap_or_default().trim();
+            if text.is_empty() {
+                return None;
+            }
+            let path = PathBuf::from(text);
+            if path.is_file() {
+                let msg = format!("using the custom {what}: {}", path.display());
+                log.line(&msg);
+                send(WorkerEvent::EncodeLine(msg));
+                Some(path)
+            } else {
+                let msg = format!(
+                    "custom {what} {} does not exist - falling back to the source's layer",
+                    path.display()
+                );
+                log.line(&msg);
+                send(WorkerEvent::EncodeLine(msg));
+                None
+            }
+        };
+        dyn_hdr.rpu = custom_layer(&settings.hdr.custom_rpu, "Dolby Vision RPU");
+        dyn_hdr.hdr10plus_json = custom_layer(&settings.hdr.custom_hdr10plus_json, "HDR10+ JSON");
+        if hdr_info.dovi_p5() {
             // Loud and on the record (the Video/Encode pages also say it):
             // the AV1 output carries the untouched P5 RPU (the mkvmerge
             // mux step below adds the container's DV declaration), so
@@ -491,13 +504,40 @@ pub(crate) fn spawn_worker(
             report: Some(&send),
             progress: None,
         };
+        // A custom RPU's profile is not knowable from the probe (it may not
+        // describe this source's DV at all, and a P5 the container hides is
+        // exactly why this step exists): read it back with dovi_tool, like
+        // the extraction would, so the profile-5 color stamp still lands
+        // when it must. The helper registers the child (Cancel reaches it)
+        // and announces the command.
+        if let (Some(tool), Some(rpu)) = (dovi_tool.as_ref(), dyn_hdr.rpu.clone()) {
+            if let DoviToolRun::Done(out) = run_dovi_tool(
+                tool,
+                &["info", "-f", "0", &rpu.display().to_string()],
+                &prep,
+            ) {
+                if essencoder_core::encode::parse_dovi_profile_info(&String::from_utf8_lossy(
+                    &out.stdout,
+                )) == Some(5)
+                {
+                    color = Some(essencoder_core::encode::p5_color_stamp());
+                    let msg = "custom RPU is profile 5: forcing the P5 color flags on the encoder";
+                    log.line(msg);
+                    send(WorkerEvent::EncodeLine(msg.to_string()));
+                }
+            }
+        }
         let hdrcache_dir =
             essencoder_core::caches::CacheKind::Metadata.dir(&essencoder_tools::paths::data_dir());
         let dyn_cache = DynCache {
             dir: &hdrcache_dir,
             source: &source,
         };
-        if plan.extract_rpu || plan.extract_hdr10plus {
+        // Only a layer that still needs extracting puts a lane up: a custom
+        // file replaced it, so nothing would run under that bar.
+        if (plan.extract_rpu && dyn_hdr.rpu.is_none())
+            || (plan.extract_hdr10plus && dyn_hdr.hdr10plus_json.is_none())
+        {
             send(WorkerEvent::EncodeProgress(
                 essencoder_core::progress::stage_start(
                     0,
@@ -523,7 +563,7 @@ pub(crate) fn spawn_worker(
         let annexb_detour = video.as_ref().is_some_and(|v| {
             essencoder_core::encode::hevc_needs_annexb_detour(&v.format_name, &v.codec)
         });
-        if plan.extract_rpu {
+        if plan.extract_rpu && dyn_hdr.rpu.is_none() {
             let out = dyn_meta_temp_path(&encode_out, "dvtemp.rpu");
             match extract_dolby_vision(
                 &DoviExtract {
@@ -586,6 +626,15 @@ pub(crate) fn spawn_worker(
                         Some(updated) => dyn_hdr.rpu = Some(updated),
                         None => dyn_hdr.rpu = None,
                     }
+                } else {
+                    // Only a custom RPU can get here (the extraction needs
+                    // the tool): the guard cannot run, so say plainly that
+                    // the layer goes out unverified against the crop.
+                    let msg = "crop is active and dovi_tool is not installed: the RPU cannot be \
+                               re-verified for the crop - a Dolby Vision player may show the \
+                               active area misplaced";
+                    log.line(msg);
+                    send(WorkerEvent::EncodeLine(msg.to_string()));
                 }
             }
             // A click during the guard killed one of its calls, which only
@@ -597,7 +646,7 @@ pub(crate) fn spawn_worker(
                 return;
             }
         }
-        if plan.extract_hdr10plus {
+        if plan.extract_hdr10plus && dyn_hdr.hdr10plus_json.is_none() {
             let out = dyn_meta_temp_path(&encode_out, "hdr10plus-temp.json");
             match extract_hdr10plus(
                 &Hdr10PlusExtract {
@@ -634,7 +683,7 @@ pub(crate) fn spawn_worker(
                     .to_string(),
             ));
         }
-        // HDR block (AV1 page): the user's forced values on top of everything
+        // HDR page: the user's forced values on top of everything
         // computed above (the profile 5 stamp is "auto" too). An invalid
         // mastering / content-light text keeps the probed values and is
         // logged here; the page already shows it in red.

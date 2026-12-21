@@ -17,14 +17,25 @@ All notable changes to EssenCoder, newest release first.
   title field carries the source's real title (in full on hover,
   `not set` when the file has none). Display only - no command
   changes.
-- **New HDR block on the AV1 page** (right of the codec settings):
-  Primaries / Transfer / Matrix / Range / Chroma siting combos that
-  start on `auto (bt2020)` - the name shows what auto sends, from the
-  source's own metadata - editable Mastering display and Content light
-  fields (a wrong form shows red and keeps the source's values), and
-  Dolby Vision / HDR10+ rows that show what the probe detected with a
-  "don't embed" box that skips the whole extraction. All-default
-  sends exactly what was sent before the block existed.
+- **New HDR page** in the sidebar, between Resize and AV1: Primaries /
+  Transfer / Matrix / Range / Chroma siting combos that start on
+  `auto (bt2020)` - the name shows what auto sends, from the source's own
+  metadata - editable Mastering display and Content light fields (a wrong
+  form says so under the field and keeps the source's values), and Dolby
+  Vision / HDR10+ rows showing what the probe detected. The AV1 page is
+  single-column again. All-default sends exactly what was sent before.
+- **Dolby Vision and HDR10+ are always embedded** when the source carries
+  them (a player does the SDR conversion). What replaces the choice:
+  "Use my RPU file" / "Use my JSON file" sends YOUR file instead of the
+  source's layer - nothing is extracted, and a cropped picture still goes
+  through the same active-area check (a file that does not match the crop
+  drops the layer rather than shipping it misaligned). A path that is not
+  a readable file falls back to the source's layer and says so.
+- **The command-line preview now also explains the HDR flags**: with no
+  filters, the encoder reads the source's mastering display and content
+  light itself, so the file carries them even though the line shows no
+  flag (measured) - the flags appear when the picture goes through
+  VapourSynth.
 - **"Preview the command line"** button on the AV1 page: a read-only
   snapshot of the encoder lines (fast pass + final encode) at the
   click - files the job writes at run time show as `TBD` with a note,

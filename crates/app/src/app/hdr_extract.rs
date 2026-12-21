@@ -151,14 +151,15 @@ pub(crate) enum DoviOutcome {
     Cancelled,
 }
 
-/// One cancel-aware dovi_tool call that is not the extraction itself.
-enum DoviToolRun {
+/// One cancel-aware dovi_tool call that is not the extraction itself (the
+/// worker also uses `run_dovi_tool` for a custom RPU's profile check).
+pub(crate) enum DoviToolRun {
     Done(std::process::Output),
     Cancelled,
     Failed(String),
 }
 
-fn run_dovi_tool(exe: &Path, args: &[&str], prep: &Prep) -> DoviToolRun {
+pub(crate) fn run_dovi_tool(exe: &Path, args: &[&str], prep: &Prep) -> DoviToolRun {
     let mut cmd = Command::new(exe);
     cmd.args(args);
     match run_prep_tool(&mut cmd, &format!("Dolby Vision: {}", args[0]), prep) {
