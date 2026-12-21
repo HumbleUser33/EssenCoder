@@ -177,6 +177,20 @@ pub(crate) fn pre_stage_ui(ui: &mut egui::Ui, p: &EncodeProgress, elapsed_s: u64
     );
 }
 
+/// The one word in front of a running bar's label while the user's pause
+/// holds the encoder (`""` when it runs). Shared so the Encode page and its
+/// queue row can never disagree about whether a job is frozen. Only the
+/// final encode can be frozen (`runner::suspend_pid` targets that process),
+/// so the word is tied to that stage: an analysis or a pre-stage label must
+/// never read "paused".
+pub(crate) fn paused_word(p: &EncodeProgress, paused: bool) -> &'static str {
+    if paused && p.stage == essencoder_core::progress::ProgressStage::Encode {
+        "paused - "
+    } else {
+        ""
+    }
+}
+
 /// One-line progress text shared by the Encode page and its queue. Analysis
 /// stages (Auto-Boost metrics) have no output bitrate, and a speed of 0
 /// renders as "-" rather than a nonsense ETA.
@@ -265,6 +279,31 @@ mod tests {
         assert_eq!(fmt_secs(9.5), "0:09");
         assert_eq!(fmt_secs(83.0), "1:23");
         assert_eq!(fmt_secs(3723.0), "1h 02m");
+    }
+
+    #[test]
+    fn only_the_final_encode_reads_as_paused() {
+        use essencoder_core::progress::ProgressStage;
+        // The word rides on the label the Encode page and its queue share.
+        let enc = essencoder_core::progress::stage_start(500, ProgressStage::Encode);
+        assert_eq!(paused_word(&enc, false), "");
+        assert_eq!(paused_word(&enc, true), "paused - ");
+        // An analysis stage is never the frozen process (the pause button is
+        // dead while they run), so it must never read as paused.
+        for stage in [
+            ProgressStage::FastPass,
+            ProgressStage::Scoring,
+            ProgressStage::GrainTable,
+            ProgressStage::GrainScenes,
+            ProgressStage::HdrExtract,
+            ProgressStage::Indexing,
+        ] {
+            assert_eq!(
+                paused_word(&essencoder_core::progress::stage_start(500, stage), true),
+                "",
+                "{stage:?} must not read as paused"
+            );
+        }
     }
 
     #[test]

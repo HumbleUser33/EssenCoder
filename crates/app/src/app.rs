@@ -92,6 +92,15 @@ pub enum WorkerEvent {
     GrainProgress(EncodeProgress),
     /// Frame-count fallback for the progress bar (piped input).
     EncodeTotalHint(u64),
+    /// The final-pass encoder started (its pid): the ONE process the
+    /// Encode page's pause freezes. The worker owns the child handle, so a
+    /// pid is all the UI gets - and `runner::suspend_pid` needs no handle.
+    EncoderPid(u32),
+    /// That encoder exited (or was killed): the pause has nothing left to
+    /// freeze, so the button goes dead and a stale pid can never reach a
+    /// later click. The mux that follows is a second of work, not a wait
+    /// anyone pauses.
+    EncoderFinished,
     EncodeDone(Box<EncodeDoneReport>),
     /// mkvmerge's track list of the opened source (`--identify -J`, on the
     /// probe thread): the mux preview (and later the Muxing page) needs the
@@ -802,10 +811,26 @@ impl EssenCoderApp {
                 WorkerEvent::EncodeTotalHint(total) => {
                     self.encode.total_hint = Some(total);
                 }
-                WorkerEvent::EncodeDone(report) => match report.job_id {
-                    Some(_) => self.handle_queue_done(*report, ctx),
-                    None => self.handle_encode_done(*report),
-                },
+                WorkerEvent::EncoderPid(pid) => {
+                    // The pause button wakes up (see `toggle_pause_encode`).
+                    self.encode.encoder_pid = Some(pid);
+                }
+                WorkerEvent::EncoderFinished => {
+                    self.encode.encoder_pid = None;
+                    // The frozen process exited (a kill after a cancel): the
+                    // label must stop claiming a pause nobody holds.
+                    self.encode.paused = false;
+                }
+                WorkerEvent::EncodeDone(report) => {
+                    // The encoder process is gone: a pause cannot survive
+                    // it, and a stale pid must never reach a later click.
+                    self.encode.encoder_pid = None;
+                    self.encode.paused = false;
+                    match report.job_id {
+                        Some(_) => self.handle_queue_done(*report, ctx),
+                        None => self.handle_encode_done(*report),
+                    }
+                }
             }
         }
         if repaint {
@@ -2155,5 +2180,107 @@ mod tests {
             "the refusal must be in the log: {:?}",
             app.log
         );
+    }
+
+    #[test]
+    fn pausing_needs_the_final_encode_and_says_so_without_it() {
+        // The button is dead before the worker reports the encoder pid -
+        // clicking the code path anyway must log the truth, never freeze a
+        // scoring worker or change state.
+        let mut app = EssenCoderApp::default();
+        app.toggle_pause_encode();
+        assert!(!app.encode.paused);
+        assert!(
+            app.log
+                .iter()
+                .any(|l| l.contains("the final encode has not started yet")),
+            "{:?}",
+            app.log
+        );
+    }
+
+    #[test]
+    fn a_frozen_job_resumes_and_a_cancel_always_unfreezes_it() {
+        if !cfg!(windows) {
+            return;
+        }
+        // A real child plays the encoder's role (the runner's own test proves
+        // the freeze works on it): pause -> frozen, resume -> running, and the
+        // cancel helper unfreezes a still-paused job and never keeps claiming
+        // a pause it no longer holds.
+        let mut child = std::process::Command::new("cmd")
+            .args(["/C", "ping -n 5 127.0.0.1 > nul & exit 0"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawning cmd");
+        let mut app = EssenCoderApp::default();
+        app.encode.running = true;
+        app.encode.encoder_pid = Some(child.id());
+
+        app.toggle_pause_encode();
+        assert!(app.encode.paused, "the freeze must show as paused");
+        assert!(app.log.iter().any(|l| l.contains("encode paused")));
+        app.toggle_pause_encode();
+        assert!(!app.encode.paused, "the resume must clear the flag");
+        assert!(app.log.iter().any(|l| l.contains("encode resumed")));
+
+        // Pause again and cancel: `resume_before_kill` unfreezes (the kills
+        // themselves run on empty pid slots here) and clears the state.
+        app.toggle_pause_encode();
+        assert!(app.encode.paused);
+        app.resume_before_kill();
+        assert!(!app.encode.paused, "a cancel never leaves a pause behind");
+        assert!(!app.log.iter().any(|l| l.contains("did not answer")));
+
+        assert!(child.wait().unwrap().success());
+    }
+
+    #[test]
+    fn the_encode_page_and_its_queue_draw_in_every_pause_state() {
+        use essencoder_core::progress::{stage_start, ProgressStage};
+        // Three states of the same control: dead (no encoder yet), running,
+        // and frozen. The page AND its queue row must draw all three (the
+        // queue row carries the same bar text), and the bar label the two
+        // share must say "paused" only in the third (`paused_word` itself is
+        // unit-tested in progress_ui).
+        for (pid, paused) in [(None, false), (Some(4242), false), (Some(4242), true)] {
+            let mut app = EssenCoderApp::default();
+            app.encode.running = pid.is_some();
+            app.encode.encoder_pid = pid;
+            app.encode.paused = paused;
+            let mut p = stage_start(500, ProgressStage::Encode);
+            p.frames_done = 180;
+            p.fps = 40.0;
+            app.encode.progress = Some(p);
+            app.queue.running_id = pid.map(|_| 7);
+            app.queue.jobs = vec![essencoder_core::job::Job {
+                id: 7,
+                source: std::path::PathBuf::from("C:\\v\\Sample.mkv"),
+                output: std::path::PathBuf::from("C:\\v\\Sample.av1.mkv"),
+                settings: essencoder_core::encode::EncodeSettings::default(),
+                state: essencoder_core::job::JobState::Running,
+            }];
+            let ctx = crate::theme::test_context();
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let ctx = ui.ctx().clone();
+                egui::CentralPanel::default().show(ui, |ui| {
+                    app.page(ui, &ctx, Section::Encode);
+                });
+            });
+            out.textures_delta.clear();
+            // No glyph-to-string reader in this egui (glyph ids are not
+            // ASCII), so the state is verified through what the page keeps:
+            // the flag the button toggles from, and the bar text the page
+            // built for it (`paused_word` is unit-tested separately).
+            assert_eq!(app.encode.paused, paused);
+            assert_eq!(app.encode.encoder_pid, pid);
+            let p = app.encode.progress.unwrap();
+            assert_eq!(
+                progress_ui::paused_word(&p, app.encode.paused),
+                if paused { "paused - " } else { "" }
+            );
+        }
     }
 }

@@ -537,6 +537,94 @@ pub fn kill_pid(pid: u32) -> io::Result<()> {
     }
 }
 
+/// Freeze every thread of a running process. See [`resume_pid`] for the
+/// mechanism and the refusal contract.
+pub fn suspend_pid(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        nt_process_call(b"NtSuspendProcess\0", pid)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+/// Undo [`suspend_pid`].
+pub fn resume_pid(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        nt_process_call(b"NtResumeProcess\0", pid)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+/// The pair behind [`suspend_pid`] / [`resume_pid`]:
+/// `NtSuspendProcess` / `NtResumeProcess`.
+///
+/// Both are `ntdll.dll` exports - undocumented but stable across every
+/// supported Windows (they are what debuggers and process viewers freeze a
+/// target with), and the `windows` crate does not declare them, so they are
+/// resolved at runtime from the `ntdll.dll` every process already has
+/// mapped. Nothing is loaded from disk.
+///
+/// A frozen process keeps its memory, its handles and its pipes: it simply
+/// stops being scheduled. The `.vpy` producer that feeds the encoder keeps
+/// writing until the pipe buffer fills, then blocks too - which is exactly
+/// what "pause the encode" must mean (an encoder that only stops reading is
+/// the only honest pause available for a pipeline). `TerminateProcess`
+/// still works on a frozen process, so Cancel is never held hostage by a
+/// pause; the app resumes before killing anyway.
+///
+/// `false` = refused: the process already exited, access was denied, or the
+/// export is missing on an unusual setup. Never a panic - the caller keeps
+/// an honest log line and the encode carries on untouched.
+#[cfg(windows)]
+fn nt_process_call(export: &[u8], pid: u32) -> bool {
+    use windows::core::{PCSTR, PCWSTR};
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_SUSPEND_RESUME};
+
+    /// `NTSTATUS NtXxxProcess(HANDLE ProcessHandle)` - `STATUS_SUCCESS` is 0.
+    type NtProcessFn = unsafe extern "system" fn(HANDLE) -> i32;
+    const STATUS_SUCCESS: i32 = 0;
+
+    let ntdll: Vec<u16> = "ntdll.dll"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `ntdll.dll` is mapped into every process, so the by-name
+    // handle is valid (and a failure is checked); `export` is a literal
+    // NUL-terminated ASCII name. The function pointer is then called with
+    // a handle this function opened itself and closes on every path, with
+    // the single argument the declaration names. Transmuting the generic
+    // `FARPROC` type to that signature is the standard resolution: all
+    // pointers to `extern "system"` functions have the same size, and on
+    // the x64 ABI (the only target this app ships) the argument register
+    // is not affected by the declared prototype.
+    unsafe {
+        let Ok(module) = GetModuleHandleW(PCWSTR(ntdll.as_ptr())) else {
+            return false;
+        };
+        let Some(addr) = GetProcAddress(module, PCSTR(export.as_ptr())) else {
+            return false;
+        };
+        let call: NtProcessFn = std::mem::transmute(addr);
+        let Ok(handle) = OpenProcess(PROCESS_SUSPEND_RESUME, false, pid) else {
+            return false;
+        };
+        let status = call(handle);
+        let _ = CloseHandle(handle);
+        status == STATUS_SUCCESS
+    }
+}
+
 #[cfg(windows)]
 fn configure(cmd: &mut Command) {
     use std::os::windows::process::CommandExt;
@@ -870,6 +958,46 @@ mod tests {
         assert!(out.status.success());
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(text.contains("runner-test"), "got: {text:?}");
+    }
+
+    #[test]
+    fn a_frozen_child_waits_and_completes_after_the_resume() {
+        if !cfg!(windows) {
+            return;
+        }
+        // Stock `cmd` only (the runner's tests never need the tools folder):
+        // the child spends about a second in `ping`, which is where the
+        // pause sits. A frozen process is not gone: it must still be alive
+        // mid-pause, exit 0 once resumed, and never need a kill.
+        let mut child = std::process::Command::new("cmd")
+            .args(["/C", "ping -n 3 127.0.0.1 > nul & exit 0"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawning cmd");
+        let pid = child.id();
+        assert!(
+            suspend_pid(pid),
+            "freezing a process this app started itself must be accepted"
+        );
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "the paused child must not have finished"
+        );
+        assert!(resume_pid(pid), "the same process must resume");
+        assert!(
+            child.wait().unwrap().success(),
+            "the resumed child must finish its own work"
+        );
+    }
+
+    #[test]
+    fn freezing_a_missing_process_is_refused() {
+        // No pid, no panic: the app turns a `false` into one honest log
+        // line and the encode carries on (that is the whole contract).
+        assert!(!suspend_pid(u32::MAX));
+        assert!(!resume_pid(u32::MAX));
     }
 
     #[test]

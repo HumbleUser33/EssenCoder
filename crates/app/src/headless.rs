@@ -16,7 +16,7 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-pub(crate) fn run(jobs_path: &Path, cancel_after: Option<u64>) -> i32 {
+pub(crate) fn run(jobs_path: &Path, cancel_after: Option<u64>, pause: Option<(f64, u64)>) -> i32 {
     let jobs = match essencoder_core::job::load_jobs(jobs_path) {
         Ok(jobs) => jobs,
         Err(err) => {
@@ -64,6 +64,18 @@ pub(crate) fn run(jobs_path: &Path, cancel_after: Option<u64>) -> i32 {
     let pids = Arc::new(Mutex::new(Vec::new()));
     let grain_pids = Arc::new(Mutex::new(Vec::new()));
     let audio_pids = Arc::new(Mutex::new(Vec::new()));
+    // What `--pause-at` freezes, so the `--cancel-after` thread below can
+    // undo the freeze before killing (exactly what the GUI's Cancel does
+    // through `resume_before_kill` - headless must mirror the real path).
+    let frozen_pid = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let frozen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // `--pause-at-frac` / `--pause-hold`: the fraction still armed, and how
+    // long the freeze holds (see the EncodeProgress arm of the event loop).
+    let mut pause_frac = pause.map(|(frac, _)| frac);
+    let hold_secs = pause.map(|(_, hold)| hold).unwrap_or(8);
+    // The encoder's own total when it knows one, else the app's frame-count
+    // fallback for a piped input (see the EncodeTotalHint arm below).
+    let mut total_hint: Option<u64> = None;
     if let Some(secs) = cancel_after {
         // Cancel like the GUI does: raise the flag and kill the children
         // (every slot: the overlapped grain analysis and an audio pass
@@ -72,9 +84,18 @@ pub(crate) fn run(jobs_path: &Path, cancel_after: Option<u64>) -> i32 {
         let pid_slot = pids.clone();
         let grain_slot = grain_pids.clone();
         let audio_slot = audio_pids.clone();
+        let frozen_flag = frozen.clone();
+        let frozen_pid_slot = frozen_pid.clone();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_secs(secs));
             println!("cancel-after {secs}s elapsed: cancelling the encode");
+            let pid = frozen_pid_slot.load(std::sync::atomic::Ordering::SeqCst);
+            if frozen_flag.swap(false, std::sync::atomic::Ordering::SeqCst) && pid != 0 {
+                println!("cancel: resuming the frozen encoder before killing it");
+                if !essencoder_runner::resume_pid(pid) {
+                    println!("cancel: the frozen encoder did not answer the resume");
+                }
+            }
             cancel_flag.signal();
             for slot in [&pid_slot, &grain_slot, &audio_slot] {
                 for pid in std::mem::take(&mut *slot.lock().unwrap()) {
@@ -139,6 +160,55 @@ pub(crate) fn run(jobs_path: &Path, cancel_after: Option<u64>) -> i32 {
                 } else {
                     1
                 };
+            }
+            Ok(crate::app::WorkerEvent::EncoderPid(pid)) => {
+                frozen_pid.store(pid, std::sync::atomic::Ordering::SeqCst);
+            }
+            // `--pause-at-frac F`: the pause the Encode page's button applies,
+            // fired once the FINAL encode is F of the way through its frames.
+            // A fraction and not seconds on purpose: it must land in the
+            // middle of the encode on a fast machine as well as a slow one
+            // (a 3-second timer landed after the encoder was gone here).
+            // The frame-count fallback the progress bar uses for a piped
+            // input (the encoder cannot know the total of a y4m stream):
+            // the pause trigger needs the same denominator.
+            Ok(crate::app::WorkerEvent::EncodeTotalHint(total)) => {
+                total_hint = Some(total);
+            }
+            Ok(crate::app::WorkerEvent::EncodeProgress(p)) => {
+                let Some(frac) = pause_frac else { continue };
+                if p.stage != essencoder_core::progress::ProgressStage::Encode {
+                    continue;
+                }
+                let total = if p.frames_total > 0 {
+                    p.frames_total
+                } else {
+                    total_hint.unwrap_or(0)
+                };
+                if total == 0 || (p.frames_done as f64) / (total as f64) < frac {
+                    continue;
+                }
+                // Arm exactly once, whatever the machine does afterwards.
+                pause_frac = None;
+                let pid = frozen_pid.load(std::sync::atomic::Ordering::SeqCst);
+                if pid == 0 {
+                    println!("PAUSE armed but no encoder pid - nothing to freeze");
+                    continue;
+                }
+                let frozen_flag = frozen.clone();
+                println!(
+                    "PAUSE arming at {}/{} frames pid={pid} hold={hold_secs}s",
+                    p.frames_done, total
+                );
+                std::thread::spawn(move || {
+                    let ok = essencoder_runner::suspend_pid(pid);
+                    frozen_flag.store(ok, std::sync::atomic::Ordering::SeqCst);
+                    println!("PAUSE suspended={ok} pid={pid}");
+                    std::thread::sleep(std::time::Duration::from_secs(hold_secs));
+                    frozen_flag.store(false, std::sync::atomic::Ordering::SeqCst);
+                    let ok = essencoder_runner::resume_pid(pid);
+                    println!("PAUSE resumed={ok} pid={pid}");
+                });
             }
             // Probe/progress events: the GUI needs them, stdout does not.
             Ok(_) => {}

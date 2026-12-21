@@ -1317,6 +1317,12 @@ pub(crate) fn spawn_worker(
             }
         };
         super::prep::register_child(&pid_slot, &cancel, child.pid());
+        // The pause control needs the ONE child to freeze: the final-pass
+        // encoder. Reported here and nowhere else, so the button stays dead
+        // during the fast pass and the scoring (freezing a scoring worker
+        // would only slow the analysis, and the grain chain is already
+        // below-normal priority).
+        send(WorkerEvent::EncoderPid(child.pid()));
 
         // Drain stdout into the void (the bitstream goes to the file).
         if let Some(stdout) = child.take_stdout() {
@@ -1368,6 +1374,10 @@ pub(crate) fn spawn_worker(
         log.line(&format!(
             "encoder exited: {status:?} (cancel requested: {cancelled})"
         ));
+        // The process the pause could freeze is gone: the UI's Pause button
+        // goes dead and a frozen job cannot outlive its encoder (the mux
+        // needs no pause - it is a second of work).
+        send(WorkerEvent::EncoderFinished);
         // vspipe is usually done; kill it if it lingers on a full pipe
         // (e.g. the encoder stopped early on --frames).
         if let Some(mut vp) = vspipe {

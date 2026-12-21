@@ -19,7 +19,7 @@ use essencoder_core::progress::EncodeProgress;
 
 use super::page_paths::{dyn_meta_temp_path, mux_temp_path, test_output_for, vpy_path_for};
 use super::progress_ui::{
-    describe_filters, fmt_secs, grain_progress_ui, pre_stage_ui, progress_text,
+    describe_filters, fmt_secs, grain_progress_ui, paused_word, pre_stage_ui, progress_text,
 };
 use super::vs_probe::{lsmas_index_file, mkv_scan_msg};
 use super::{spawn_worker, EssenCoderApp};
@@ -154,6 +154,15 @@ pub struct EncodeState {
     pub cancel: Arc<Cancel>,
     /// Pids of all running child processes (encoder + vspipe).
     pub pids: Arc<Mutex<Vec<u32>>>,
+    /// The final-pass encoder's pid, reported by the worker when it starts
+    /// that one child: the process the pause freezes. `None` before it
+    /// starts and after the job ends - exactly when the Pause button is
+    /// dead (and freezing anything else, like a scoring worker, would only
+    /// slow the analysis down).
+    pub encoder_pid: Option<u32>,
+    /// The encode is frozen (the user's Pause click succeeded, and only
+    /// then: a refused freeze never shows as a pause).
+    pub paused: bool,
     /// Grain pre-analysis pids (kept apart: the analysis can run while
     /// the scoring children occupy `pids`; see `EncodeRun::grain_pids`).
     pub grain_pids: Arc<Mutex<Vec<u32>>>,
@@ -220,6 +229,7 @@ impl EssenCoderApp {
         let mut want_encode = false;
         let mut want_test = false;
         let mut want_cancel = false;
+        let mut want_pause = false;
 
         // ---- output + actions ------------------------------------------------
         ui.horizontal(|ui| {
@@ -264,6 +274,51 @@ impl EssenCoderApp {
                     );
                 });
             });
+            // Freeze the final encode (every thread of the encoder
+            // process): the filter pipeline feeding it fills the pipe and
+            // blocks a moment later, so the whole job waits - and picks the
+            // work up exactly where it stopped. Dead before the encoder
+            // itself starts (the fast pass and the scoring are not the wait
+            // one pauses) and after the job ends.
+            let can_pause = self.encode.running && self.encode.encoder_pid.is_some();
+            let paused = self.encode.paused;
+            let pause_tip = if !can_pause {
+                "the pause is for the final encode - it is not running yet".to_string()
+            } else if paused {
+                "let the encode run again, from the frame it stopped on.\nNothing is lost: the \
+                 encoder keeps its memory, it simply\nwas not scheduled."
+                    .to_string()
+            } else {
+                "stop the encode where it stands (the encoder process is\nfrozen, so the filter \
+                 pipeline waits with it) and resume it\nlater - the file is not touched while \
+                paused."
+                    .to_string()
+            };
+            if ui
+                .add_enabled(
+                    can_pause,
+                    egui::Button::new(
+                        egui::RichText::new(format!(
+                            "{} {}",
+                            if paused {
+                                theme::icon::PLAY
+                            } else {
+                                theme::icon::PAUSE
+                            },
+                            if paused { "Resume" } else { "Pause" }
+                        ))
+                        .color(if paused {
+                            theme::warning()
+                        } else {
+                            theme::TEXT_STRONG
+                        }),
+                    ),
+                )
+                .on_hover_text(pause_tip)
+                .clicked()
+            {
+                want_pause = true;
+            }
             // The page-level Cancel is for an encode started from this page;
             // during a queue run the queue toolbar owns the action (both
             // buttons live here and were clickable at once, 0.7 audit).
@@ -544,6 +599,9 @@ impl EssenCoderApp {
                 self.cancel_queue();
             }
         }
+        if want_pause {
+            self.toggle_pause_encode();
+        }
 
         // ---- overwrite confirmation --------------------------------------------
         if let Some(test) = self.encode.confirm_overwrite {
@@ -801,10 +859,18 @@ impl EssenCoderApp {
                     && total == 0 =>
             {
                 // Nothing to build a bar from: plain text.
-                ui.label(progress_text(&p, total, done));
+                ui.label(format!(
+                    "{}{}",
+                    paused_word(&p, self.encode.paused),
+                    progress_text(&p, total, done)
+                ));
                 return;
             }
-            Some(p) => egui::ProgressBar::new(frac).text(progress_text(&p, total, done)),
+            Some(p) => egui::ProgressBar::new(frac).text(format!(
+                "{}{}",
+                paused_word(&p, self.encode.paused),
+                progress_text(&p, total, done)
+            )),
             None => {
                 let elapsed = self
                     .encode
@@ -930,6 +996,10 @@ impl EssenCoderApp {
         };
 
         self.encode.running = true;
+        // A new job is never paused, and no encoder pid exists yet (the
+        // worker reports one when the final pass starts).
+        self.encode.encoder_pid = None;
+        self.encode.paused = false;
         // A started run belongs to the encoder's own output: land there, the
         // user pressed Encode to watch it, not to read yesterday's app log.
         self.encode.log_tab = LogTab::Encoder;
@@ -1059,6 +1129,7 @@ impl EssenCoderApp {
         if !self.encode.running {
             return;
         }
+        self.resume_before_kill();
         self.encode.cancel.signal();
         // Every slot: an overlapped grain analysis and an audio pass have
         // their own children.
@@ -1077,6 +1148,65 @@ impl EssenCoderApp {
         self.push_log(format!(
             "cancel requested - stopped {killed} process(es)..."
         ));
+    }
+
+    /// Freeze or resume the final encode. Only the encoder process is
+    /// touched (the mechanism and its contract: `runner::suspend_pid`): the
+    /// `.vpy` producer feeding it fills the pipe and blocks a moment later,
+    /// which is the honest meaning of a pause for a pipeline - there is no
+    /// "stop reading" in the tools themselves. The Auto-Boost analysis and
+    /// the audio encode keep running on purpose: they are separate children,
+    /// and freezing them would only lengthen the wait the user did not stop.
+    ///
+    /// A refusal is one log line and no state change - the encode carries on
+    /// (Windows answers no when, say, the process exited between clicks).
+    pub(super) fn toggle_pause_encode(&mut self) {
+        let Some(pid) = self.encode.encoder_pid else {
+            self.push_log("pause: the final encode has not started yet");
+            return;
+        };
+        if self.encode.paused {
+            if essencoder_runner::resume_pid(pid) {
+                self.encode.paused = false;
+                self.push_log(format!("encode resumed (pid {pid})"));
+            } else {
+                // Nothing to unfreeze: the process is gone and the job ends
+                // through its own events, so the state must not keep claiming
+                // a pause this app no longer holds.
+                self.encode.paused = false;
+                self.push_log(format!(
+                    "pause: pid {pid} did not answer the resume - the encoder has probably \
+                     finished (nothing is frozen by this app)"
+                ));
+            }
+        } else if essencoder_runner::suspend_pid(pid) {
+            self.encode.paused = true;
+            self.push_log(format!(
+                "encode paused (pid {pid}) - the encoder is frozen and the filter pipeline \
+                 waits with it; the grain analysis and the audio encode keep running"
+            ));
+        } else {
+            self.push_log(format!(
+                "pause: this system refused to freeze pid {pid} - the encode carries on"
+            ));
+        }
+    }
+
+    /// Undo a user pause before anything gets killed. Windows can end a
+    /// frozen process, but letting it run for its own teardown is the safer
+    /// path, and a cancel must not leave a "paused" label behind a process
+    /// that no longer exists. Every cancel path calls this (the page, the
+    /// queue, and the close dialog's Quit anyway, which runs those two).
+    pub(super) fn resume_before_kill(&mut self) {
+        if !self.encode.paused {
+            return;
+        }
+        if let Some(pid) = self.encode.encoder_pid {
+            if !essencoder_runner::resume_pid(pid) {
+                self.push_log("cancel: the frozen encoder did not answer the resume");
+            }
+        }
+        self.encode.paused = false;
     }
 
     /// Called from the event drain for probe results.

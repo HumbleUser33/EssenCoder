@@ -109,16 +109,16 @@ pub const TITLE_STYLE: &str = "title";
 pub const FONT_FAMILY_STRONG: &str = "Segoe UI Semibold";
 
 // The Phosphor glyphs the app draws. The list IS the icon budget: each name
-// costs a few bytes in the binary (24 of them: 12 KB in a debug build), an
+// costs a few bytes in the binary (25 of them: 12 KB in a debug build), an
 // unlisted one simply does not exist - the macro refuses it at compile time.
 // Sidebar pages first, then the few actions that read better with a mark.
 egui_phosphor::subset! {
     pub mod icons {
         use regular::{
             ARROWS_OUT, BOOKMARK_SIMPLE, CHECK, CLOCK_COUNTER_CLOCKWISE, CROP, ERASER, EYE,
-            FILM_STRIP, FLOPPY_DISK, FOLDER_OPEN, GEAR, GRAINS, MAGIC_WAND, MINUS_CIRCLE, PLAY,
-            PLAY_CIRCLE, PLUS_CIRCLE, SCAN, SPEAKER_HIGH, SPEEDOMETER, STACK, SUBTITLES, SUN, TRASH,
-            WRENCH, X_CIRCLE,
+            FILM_STRIP, FLOPPY_DISK, FOLDER_OPEN, GEAR, GRAINS, MAGIC_WAND, MINUS_CIRCLE, PAUSE,
+            PLAY, PLAY_CIRCLE, PLUS_CIRCLE, SCAN, SPEAKER_HIGH, SPEEDOMETER, STACK, SUBTITLES,
+            SUN, TRASH, WRENCH, X_CIRCLE,
         };
     }
 }

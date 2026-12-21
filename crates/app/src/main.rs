@@ -35,8 +35,12 @@ fn main() -> eframe::Result {
         println!("      also load a source at startup, as the Video page's Open");
         println!("      button does (probe included) - for screenshots and tests");
         println!("  EssenCoder.exe --headless <jobs.json> [--cancel-after <secs>]");
+        println!("                             [--pause-at-frac <0..1> [--pause-hold <secs>]]");
         println!("      run one queued job with no window (tests, batches)");
         println!("      exit code: 0 ok, 1 failure, 2 usage error, 3 cancelled");
+        println!("      --pause-at-frac freezes the encoder once it is that far");
+        println!("      through its frames and resumes it after --pause-hold (8 s");
+        println!("      default) - the Encode page's Pause button, for test-pause.ps1");
         println!("  EssenCoder.exe --autofit <file> [--autofit-crop l,t,r,b]");
         println!("      the Denoise page's film analysis with no window - prints");
         println!("      the AUTOFIT machine line (the test-autofit.ps1 script)");
@@ -77,7 +81,27 @@ fn main() -> eframe::Result {
             .position(|arg| arg == "--cancel-after")
             .and_then(|p| args.get(p + 1))
             .and_then(|v| v.parse::<u64>().ok());
-        std::process::exit(headless::run(Path::new(path), cancel_after));
+        // `--pause-at-frac F [--pause-hold M]`: freeze the final encoder once
+        // it is F (0..1) through its frames and let it run again M seconds
+        // later (8 by default). Same call the Pause button makes, so a script
+        // can prove a pause costs nothing but time. A fraction, not seconds:
+        // it must land mid-encode whatever the machine's speed.
+        let pause_at = args
+            .iter()
+            .position(|arg| arg == "--pause-at-frac")
+            .and_then(|p| args.get(p + 1))
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|f| *f > 0.0 && *f < 1.0);
+        let pause = pause_at.map(|at| {
+            let hold = args
+                .iter()
+                .position(|arg| arg == "--pause-hold")
+                .and_then(|p| args.get(p + 1))
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(8);
+            (at, hold)
+        });
+        std::process::exit(headless::run(Path::new(path), cancel_after, pause));
     }
 
     // `--autofit <source> [--autofit-crop l,t,r,b]`: run the auto FFT3D

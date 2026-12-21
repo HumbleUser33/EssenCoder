@@ -83,7 +83,15 @@ impl QueueState {
                     ..Default::default()
                 }
             }
-            Err(_) => Self::default(),
+            Err(err) => Self {
+                // An unreadable queue (a hand edit, a file from another
+                // EssenCoder version) must NOT look like an empty one: the
+                // first save would then replace it without a word, and the
+                // user loses jobs they never saw. The queue's own red line
+                // carries the reason.
+                persist_error: Some(load_failure(&jobs_path(), &err)),
+                ..Default::default()
+            },
         }
     }
 
@@ -98,12 +106,24 @@ fn jobs_path() -> std::path::PathBuf {
     essencoder_tools::paths::data_dir().join("jobs.json")
 }
 
+/// The queue's red line when the saved file could not be read at startup:
+/// names the file, carries the reason, and says what happens next (the
+/// queue starts empty and the first save replaces that file).
+fn load_failure(path: &std::path::Path, err: &anyhow::Error) -> String {
+    format!(
+        "could not read {} ({}) - the queue starts empty, and saving replaces that file",
+        path.display(),
+        err
+    )
+}
+
 impl EssenCoderApp {
     pub(super) fn queue_section(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         // Deferred actions (executed after the widgets, no borrow conflicts).
         let mut want_add = false;
         let mut want_start = false;
         let mut want_cancel = false;
+        let mut want_pause = false;
         let mut want_remove = false;
         let mut want_rerun = false;
         let mut want_clear = false;
@@ -116,7 +136,11 @@ impl EssenCoderApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
         }
 
-        ui.horizontal(|ui| {
+        // Wrapped, not a plain row: with Pause added, the six buttons no
+        // longer fit the 1024-px minimum window and the last one was clipped
+        // past the edge (measured by screenshot). A wrapped row drops it to
+        // the next line instead, and nothing moves at a normal width.
+        ui.horizontal_wrapped(|ui| {
             let can_add = self.encode.source.is_some()
                 && !self.encode.output.trim().is_empty()
                 && !something_running;
@@ -151,6 +175,38 @@ impl EssenCoderApp {
                     want_start = true;
                 }
             });
+            // The same freeze as the Encode page (one encode runs at a time,
+            // paused or not): the queue's own job, frozen and resumed here.
+            let can_pause = self.queue.running_id.is_some() && self.encode.encoder_pid.is_some();
+            let paused = self.encode.paused;
+            if ui
+                .add_enabled(
+                    can_pause,
+                    egui::Button::new(
+                        egui::RichText::new(format!(
+                            "{} {}",
+                            if paused {
+                                theme::icon::PLAY
+                            } else {
+                                theme::icon::PAUSE
+                            },
+                            if paused { "Resume" } else { "Pause" }
+                        ))
+                        .color(if paused {
+                            theme::warning()
+                        } else {
+                            theme::TEXT_STRONG
+                        }),
+                    ),
+                )
+                .on_hover_text(
+                    "freeze the running job's encoder (the filter pipeline waits with it) \
+                     and resume it later - the file is not touched while paused.",
+                )
+                .clicked()
+            {
+                want_pause = true;
+            }
             ui.add_enabled_ui(self.queue.running_id.is_some(), |ui| {
                 if ui
                     .add(egui::Button::new(
@@ -221,7 +277,9 @@ impl EssenCoderApp {
         let mut want_unschedule = false;
         let has_queued_now = self.queue.jobs.iter().any(|j| j.state == JobState::Queued);
         let scheduled = self.queue.schedule.is_some();
-        ui.horizontal(|ui| {
+        // Wrapped like the toolbar above: at the 1024-px minimum window the
+        // plain row pushed "Schedule" past the right edge (measured).
+        ui.horizontal_wrapped(|ui| {
             ui.label("Scheduled start");
             ui.add_enabled_ui(has_queued_now && !something_running && !scheduled, |ui| {
                 ui.add(
@@ -362,7 +420,11 @@ impl EssenCoderApp {
                                     .unwrap_or(0);
                                 super::progress_ui::pre_stage_text(&p, elapsed)
                             }
-                            Some(p) => super::progress_ui::progress_text(&p, total, done),
+                            Some(p) => format!(
+                                "{}{}",
+                                super::progress_ui::paused_word(&p, self.encode.paused),
+                                super::progress_ui::progress_text(&p, total, done)
+                            ),
                             None => {
                                 // Long silence here is normal with
                                 // filters: the source decode, the
@@ -502,6 +564,9 @@ impl EssenCoderApp {
         }
         if want_cancel {
             self.cancel_queue();
+        }
+        if want_pause {
+            self.toggle_pause_encode();
         }
         if want_schedule {
             self.schedule_queue_start();
@@ -797,6 +862,7 @@ impl EssenCoderApp {
             return;
         };
         self.queue.auto = false;
+        self.resume_before_kill();
         self.queue.cancel.signal();
         // Every slot: an overlapped grain analysis and an audio pass have
         // their own children.
@@ -884,5 +950,21 @@ impl EssenCoderApp {
         if !report.cancelled && self.queue.auto {
             self.start_next_queued(ctx);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::load_failure;
+
+    #[test]
+    fn an_unreadable_queue_says_what_happened_and_what_comes_next() {
+        let err = anyhow::anyhow!("parsing jobs.json: invalid type");
+        let line = load_failure(std::path::Path::new("C:\\app\\data\\jobs.json"), &err);
+        // The user must be able to find the file and know a save replaces it.
+        assert!(line.contains("C:\\app\\data\\jobs.json"), "{line}");
+        assert!(line.contains("invalid type"), "{line}");
+        assert!(line.contains("starts empty"), "{line}");
+        assert!(line.contains("replaces"), "{line}");
     }
 }
