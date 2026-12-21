@@ -51,6 +51,19 @@ All notable changes to EssenCoder, newest release first.
   trick that once clipped the "App log" header under the window border):
   one content at a time needs no measuring, it simply fills what is
   left.
+- **The queue can now drop several jobs at once and re-run the failed
+  ones.** The row checkboxes are a real multi-select: tick any number of
+  jobs and "Remove selected (N)" clears them all. New button
+  **"Re-run failed (N)"** queues a fresh copy (new id, same settings) of
+  every job that failed or finished with a warning - the originals stay
+  for reference, and one press can never duplicate a copy that is still
+  waiting.
+- **Fixed on the way: a queue holding a failed job could not be
+  saved.** Serde cannot write a string-carrying `Failed` state inside the
+  job file's tagged format, so `jobs.json` rejected the whole list the
+  moment one job failed - the queue came back empty after a restart.
+  The state's shape changed (same data, saveable now) and a round-trip
+  test pins every job state.
 
 ## 0.8.0 - 2026-12-21
 

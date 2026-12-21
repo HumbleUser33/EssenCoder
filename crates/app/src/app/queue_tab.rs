@@ -27,7 +27,11 @@ pub struct ScheduledStart {
 pub struct QueueState {
     pub jobs: Vec<Job>,
     pub next_id: u64,
-    pub selected: Option<u64>,
+    /// Ids the row checkboxes mark. A list (multi-select), because the two
+    /// actions it feeds - "Remove selected" and cleaning a bad batch -
+    /// work on several jobs at once. Stale ids (of removed or cleared jobs)
+    /// are dropped on every list change.
+    pub selected: Vec<u64>,
     /// Job the worker is running right now.
     pub running_id: Option<u64>,
     /// Keep starting queued jobs until the queue empties or the user cancels.
@@ -53,7 +57,7 @@ impl Default for QueueState {
         Self {
             jobs: Vec::new(),
             next_id: 1,
-            selected: None,
+            selected: Vec::new(),
             running_id: None,
             auto: false,
             schedule: None,
@@ -101,10 +105,10 @@ impl EssenCoderApp {
         let mut want_start = false;
         let mut want_cancel = false;
         let mut want_remove = false;
+        let mut want_rerun = false;
         let mut want_clear = false;
-        // Some(Some(id)) = select this job, Some(None) = clicking the
-        // selected row again clears the selection (a checkbox toggles).
-        let mut want_select: Option<Option<u64>> = None;
+        // The row whose checkbox was clicked this frame (toggle membership).
+        let mut want_toggle: Option<u64> = None;
 
         let something_running = self.encode_running();
         if something_running {
@@ -163,12 +167,43 @@ impl EssenCoderApp {
                 }
             });
             ui.add_enabled_ui(!something_running, |ui| {
-                ui.add_enabled_ui(self.queue.selected.is_some(), |ui| {
+                let selected_n = self.queue.selected.len();
+                ui.add_enabled_ui(selected_n > 0, |ui| {
+                    let label = if selected_n > 0 {
+                        format!("{} Remove selected ({selected_n})", theme::icon::MINUS_CIRCLE)
+                    } else {
+                        format!("{} Remove selected", theme::icon::MINUS_CIRCLE)
+                    };
                     if ui
-                        .button(format!("{} Remove selected", theme::icon::MINUS_CIRCLE))
+                        .button(label)
+                        .on_hover_text("drops every checked job from the list (nothing already encoded is touched)")
                         .clicked()
                     {
                         want_remove = true;
+                    }
+                });
+                // Jobs that ended unusable: a plain failure, or the mux
+                // safety net's done-with-warning (the MKV asked for was
+                // never written). The copy is queued afresh under a new id;
+                // an original whose copy is already waiting does not count.
+                let failed_n = job::pending_reruns(&self.queue.jobs);
+                ui.add_enabled_ui(failed_n > 0, |ui| {
+                    let label = if failed_n > 0 {
+                        format!("{} Re-run failed ({failed_n})", theme::icon::PLAY)
+                    } else {
+                        format!("{} Re-run failed", theme::icon::PLAY)
+                    };
+                    if ui
+                        .button(label)
+                        .on_hover_text(
+                            "queues a fresh copy of every failed job and every job that \
+                             finished with a warning (one copy each - pressing this twice \
+                             does not duplicate) - the originals stay in the list for \
+                             reference, and Start queue (or a plan) runs the copies",
+                        )
+                        .clicked()
+                    {
+                        want_rerun = true;
                     }
                 });
                 if ui
@@ -252,22 +287,21 @@ impl EssenCoderApp {
             );
         }
         for job in &self.queue.jobs {
-            let selected = self.queue.selected == Some(job.id);
+            let checked_row = self.queue.selected.contains(&job.id);
             // Left edge + width of the main progress bar (Running state):
             // the grain lane's bar gets its own line, aligned to this.
             let mut bar_align: Option<(f32, f32)> = None;
             // One line per job: id, files, then the state on the same row.
             ui.horizontal(|ui| {
-                // A real checkbox, not a selectable label: it toggles, so
-                // clicking the selected row again drops the selection (the
-                // label could only ever select, and did not read as one).
-                let mut checked = selected;
+                // A real checkbox: it toggles, so any number of rows can
+                // be marked at once for "Remove selected".
+                let mut checked = checked_row;
                 if ui
                     .checkbox(&mut checked, format!("#{}", job.id))
-                    .on_hover_text("select this job for \"Remove selected\"")
+                    .on_hover_text("select this job (for \"Remove selected\")")
                     .clicked()
                 {
-                    want_select = Some(if selected { None } else { Some(job.id) });
+                    want_toggle = Some(job.id);
                 }
                 // The two names in fixed columns: as one label, a long source
                 // name pushed the "->" and the state of every other row, so a
@@ -379,12 +413,12 @@ impl EssenCoderApp {
                             None => ui.colored_label(theme::ok(), line),
                         };
                     }
-                    JobState::Failed(why) => {
+                    JobState::Failed { error } => {
                         // Same pattern as the warning line above: the row
                         // truncates, the tooltip carries the whole reason.
-                        let short: String = why.chars().take(140).collect();
+                        let short: String = error.chars().take(140).collect();
                         ui.colored_label(theme::danger(), format!("failed - {short}"))
-                            .on_hover_text(why.clone());
+                            .on_hover_text(error.clone());
                     }
                     JobState::Cancelled => {
                         ui.colored_label(theme::muted_text(), "cancelled");
@@ -448,8 +482,12 @@ impl EssenCoderApp {
         }
 
         // ---- execute deferred actions ---------------------------------------
-        if let Some(sel) = want_select {
-            self.queue.selected = sel;
+        if let Some(id) = want_toggle {
+            if let Some(pos) = self.queue.selected.iter().position(|&s| s == id) {
+                self.queue.selected.remove(pos);
+            } else {
+                self.queue.selected.push(id);
+            }
         }
         if want_add {
             self.add_current_job();
@@ -473,15 +511,32 @@ impl EssenCoderApp {
             self.push_log("scheduled queue start cancelled");
         }
         if want_remove {
-            if let Some(id) = self.queue.selected {
-                self.queue.jobs.retain(|j| j.id != id);
-                self.queue.selected = None;
+            let selected = std::mem::take(&mut self.queue.selected);
+            if !selected.is_empty() {
+                let before = self.queue.jobs.len();
+                self.queue.jobs.retain(|j| !selected.contains(&j.id));
+                let removed = before - self.queue.jobs.len();
+                self.push_log(format!("removed {removed} job(s) from the queue"));
+                self.persist_queue();
+            }
+        }
+        if want_rerun {
+            let made = job::rerun_failed(&mut self.queue.jobs, &mut self.queue.next_id);
+            if made > 0 {
+                self.push_log(format!(
+                    "re-queued {made} job(s) that had failed or finished with a warning \
+                     (fresh copies at the bottom of the list - press Start queue)"
+                ));
                 self.persist_queue();
             }
         }
         if want_clear {
             let removed = job::clear_finished(&mut self.queue.jobs);
             if removed > 0 {
+                // A finished job that left the list must not leave its id
+                // behind in the selection either.
+                let alive: Vec<u64> = self.queue.jobs.iter().map(|j| j.id).collect();
+                self.queue.selected.retain(|id| alive.contains(id));
                 self.push_log(format!("removed {removed} finished job(s)"));
                 self.persist_queue();
             }
@@ -624,10 +679,10 @@ impl EssenCoderApp {
             };
             if output.exists() {
                 if let Some(job) = self.queue.jobs.iter_mut().find(|j| j.id == id) {
-                    job.state = JobState::Failed(
-                        "output file already exists - delete or rename it, then requeue"
+                    job.state = JobState::Failed {
+                        error: "output file already exists - delete or rename it, then requeue"
                             .to_string(),
-                    );
+                    };
                 }
                 self.push_log(format!(
                     "job #{id} skipped: {} already exists",
@@ -788,7 +843,9 @@ impl EssenCoderApp {
                 warning: report.warning.clone(),
             }
         } else {
-            JobState::Failed(report.why.clone())
+            JobState::Failed {
+                error: report.why.clone(),
+            }
         };
         if let Some(job) = self.queue.jobs.iter_mut().find(|j| j.id == id) {
             job.state = state;
@@ -816,7 +873,7 @@ impl EssenCoderApp {
                     None => base,
                 }
             }
-            Some(JobState::Failed(why)) => format!("job #{id} FAILED: {why}"),
+            Some(JobState::Failed { error }) => format!("job #{id} FAILED: {error}"),
             Some(_) => format!("job #{id} cancelled"),
             None => String::new(),
         };

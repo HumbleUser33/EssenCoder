@@ -44,7 +44,7 @@ impl Job {
     pub fn is_finished(&self) -> bool {
         matches!(
             self.state,
-            JobState::Done { .. } | JobState::Failed(_) | JobState::Cancelled
+            JobState::Done { .. } | JobState::Failed { .. } | JobState::Cancelled
         )
     }
 }
@@ -66,7 +66,15 @@ pub enum JobState {
         #[serde(default)]
         warning: Option<String>,
     },
-    Failed(String),
+    /// A plain failure. A **struct** variant on purpose: serde cannot
+    /// serialize a newtype variant carrying a String under this enum's
+    /// internal tagging ("cannot serialize tagged newtype variant"), which
+    /// made the whole `jobs.json` save fail for as long as one failed job
+    /// sat in the queue - the failures could never come back on restart.
+    /// `"error"` keeps the whole reason (the row elides, the tooltip does not).
+    Failed {
+        error: String,
+    },
     Cancelled,
 }
 
@@ -125,6 +133,66 @@ pub fn clear_finished(jobs: &mut Vec<Job>) -> usize {
     let before = jobs.len();
     jobs.retain(|job| !job.is_finished());
     before - jobs.len()
+}
+
+/// True for the states "Re-run failed" copies: a plain failure, or a
+/// done-with-warning (the mux safety net kept the finished video but not
+/// the file the job was asked to produce). A cancelled job is NOT
+/// rerunnable - cancelling was the user's decision.
+pub fn is_rerunnable(state: &JobState) -> bool {
+    match state {
+        JobState::Failed { .. } => true,
+        JobState::Done { warning, .. } => warning.is_some(),
+        _ => false,
+    }
+}
+
+/// True when a rerun copy of `original` is already waiting or running in
+/// the list: same source AND output, still alive. Two queue entries with
+/// the same output could never both succeed anyway (a queued job fails
+/// fast on an existing file), so this only ever catches the press of
+/// "Re-run failed" that would duplicate the one made before it.
+fn rerun_copy_pending(jobs: &[Job], original: &Job) -> bool {
+    jobs.iter().any(|j| {
+        j.id != original.id
+            && j.source == original.source
+            && j.output == original.output
+            && matches!(j.state, JobState::Queued | JobState::Running)
+    })
+}
+
+/// How many jobs "Re-run failed" would queue right now (the button's
+/// count): rerun states that do not already have a pending copy.
+pub fn pending_reruns(jobs: &[Job]) -> usize {
+    jobs.iter()
+        .filter(|job| is_rerunnable(&job.state) && !rerun_copy_pending(jobs, job))
+        .count()
+}
+
+/// Re-queue a fresh copy of every job that ended unusable: `Failed`, or
+/// `Done` carrying a warning (the mux safety net - the MKV the user asked
+/// for was not produced). The originals stay in the list as history;
+/// each copy gets a **new id** (a fresh worker log, no mix-up with the old
+/// run's files) and lands at the bottom, keeping the original order.
+/// A rerun state whose copy is still pending (a previous press) is
+/// skipped. Returns how many copies were made.
+pub fn rerun_failed(jobs: &mut Vec<Job>, next_id: &mut u64) -> usize {
+    let mut copies: Vec<Job> = jobs
+        .iter()
+        .filter(|job| is_rerunnable(&job.state) && !rerun_copy_pending(jobs, job))
+        .cloned()
+        .collect();
+    if copies.is_empty() {
+        return 0;
+    }
+    for job in &mut copies {
+        job.id = *next_id;
+        *next_id += 1;
+        job.state = JobState::Queued;
+    }
+    let made = copies.len();
+    jobs.extend(copies);
+    made
 }
 
 /// Seconds from "now" (hours/minutes/seconds after local midnight) until
@@ -209,6 +277,49 @@ mod tests {
     }
 
     #[test]
+    fn every_state_round_trips_through_the_job_file() {
+        // The enum is internally tagged (`"state": "..."`), which serde
+        // cannot do for a **newtype variant carrying a String** - a failed
+        // job used to make the whole jobs.json save fail (the error surfaced
+        // as the persist line, and the failures never came back on restart).
+        // Pin the real round trip for every state.
+        let path = temp_path("allstates.json");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        let jobs = vec![
+            Job {
+                id: 1,
+                state: JobState::Queued,
+                ..Default::default()
+            },
+            Job {
+                id: 2,
+                state: JobState::Failed {
+                    error: "the encoder stopped at frame 812".into(),
+                },
+                ..Default::default()
+            },
+            Job {
+                id: 3,
+                state: JobState::Done {
+                    size_bytes: 42,
+                    secs: 7,
+                    warning: Some("mux failed".into()),
+                },
+                ..Default::default()
+            },
+            Job {
+                id: 4,
+                state: JobState::Cancelled,
+                ..Default::default()
+            },
+        ];
+        save_jobs(&path, &jobs).unwrap();
+        let back = load_jobs(&path).unwrap();
+        assert_eq!(back, jobs);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
     fn foreign_schema_version_is_refused() {
         let path = temp_path("oldversion.json");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
@@ -263,7 +374,9 @@ mod tests {
             },
             Job {
                 id: 3,
-                state: JobState::Failed("boom".into()),
+                state: JobState::Failed {
+                    error: "boom".into(),
+                },
                 ..Default::default()
             },
         ];
@@ -271,5 +384,69 @@ mod tests {
         assert_eq!(clear_finished(&mut jobs), 2);
         assert_eq!(jobs.len(), 1);
         assert!(next_queued(&jobs).is_some());
+    }
+
+    #[test]
+    fn rerun_failed_copies_the_usable_loss_states_under_new_ids() {
+        // Failed and done-WITH-warning are re-queued; clean done, queued,
+        // running and cancelled stay exactly as they are. The copies keep
+        // their settings (that is the whole point) but get fresh ids.
+        let mut jobs = vec![
+            Job {
+                id: 1,
+                source: "a.mkv".into(),
+                output: "a-out.mkv".into(),
+                state: JobState::Failed {
+                    error: "encoder died".into(),
+                },
+                ..Default::default()
+            },
+            Job {
+                id: 2,
+                state: JobState::Done {
+                    size_bytes: 10,
+                    secs: 5,
+                    warning: None,
+                },
+                ..Default::default()
+            },
+            Job {
+                id: 3,
+                state: JobState::Done {
+                    size_bytes: 10,
+                    secs: 5,
+                    warning: Some("mux failed".into()),
+                },
+                ..Default::default()
+            },
+            Job {
+                id: 4,
+                state: JobState::Cancelled,
+                ..Default::default()
+            },
+        ];
+        let mut next_id = 10;
+        assert_eq!(pending_reruns(&jobs), 2);
+        assert_eq!(rerun_failed(&mut jobs, &mut next_id), 2);
+        assert_eq!(next_id, 12);
+        assert_eq!(jobs.len(), 6);
+        // Originals untouched (history), copies at the bottom, queued.
+        assert_eq!(
+            jobs[0].state,
+            JobState::Failed {
+                error: "encoder died".into()
+            }
+        );
+        assert!(is_rerunnable(&jobs[0].state));
+        assert_eq!(jobs[4].id, 10);
+        assert_eq!(jobs[4].source, std::path::PathBuf::from("a.mkv"));
+        assert_eq!(jobs[4].state, JobState::Queued);
+        assert_eq!(jobs[5].id, 11);
+        assert_eq!(jobs[5].state, JobState::Queued);
+        // Nothing to re-run while those copies are still pending: a second
+        // press must never double-encode the same movie.
+        assert_eq!(pending_reruns(&jobs), 0);
+        assert_eq!(rerun_failed(&mut jobs, &mut next_id), 0);
+        assert_eq!(next_id, 12);
     }
 }
