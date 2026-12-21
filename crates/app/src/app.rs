@@ -1786,12 +1786,13 @@ mod tests {
 
     /// The HDR page in the states a user meets it: no source
     /// read yet (auto = nothing found), a probed HDR10 + DV + HDR10+ hybrid
-    /// with every row on auto, and forced values with a half-typed
-    /// mastering text (red note, skip checkboxes active, `auto` resets).
+    /// with every row on auto, forced values with a half-typed
+    /// mastering text (red note, `auto` resets), a "use my file" path that
+    /// is not there, and a ticked box with no file chosen yet.
     #[test]
     fn hdr_page_renders_its_states() {
         let ctx = crate::theme::test_context();
-        for state in 0..4u8 {
+        for state in 0..5u8 {
             let mut app = EssenCoderApp::default();
             if state >= 1 {
                 let mut info = essencoder_core::probe::VideoInfo {

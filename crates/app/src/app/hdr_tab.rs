@@ -148,23 +148,25 @@ impl EssenCoderApp {
                                     .and_then(|m| m.range)
                                     .map(|r| pair_short(COLOR_RANGE, r))
                                     .unwrap_or_else(|| "nothing found".to_string()),
+                                "the source's own value",
                             );
                             ui.end_row();
 
                             ui.label("Chroma siting").on_hover_text(
                                 "--chroma-sample-position: where the color samples sit between \
-                                 the luma pixels. auto sends NOTHING (the output then reads \
-                                 \"unspecified\" like every EssenCoder file so far; the Video \
-                                 page shows what the source declares). Set it only for a player \
-                                 that reads the flag strictly - the samples themselves do not \
-                                 move.",
+                                 the luma pixels. auto sends NOTHING, which IS the encoder's \
+                                 own default 'unknown' (the output then reads \"unspecified\" \
+                                 like every EssenCoder file so far; the Video page shows what \
+                                 the source declares). Set it only for a player that reads the \
+                                 flag strictly - the samples themselves do not move.",
                             );
                             hdr_combo_pair(
                                 ui,
                                 "hdr_chroma",
                                 &mut self.encode.settings.hdr.chroma_sample,
                                 CHROMA_SAMPLE,
-                                "nothing sent",
+                                "unknown - encoder default",
+                                "nothing is sent, which is the encoder's own default",
                             );
                             ui.end_row();
                         });
@@ -178,10 +180,12 @@ impl EssenCoderApp {
                             egui::RichText::new(
                                 "the two blocks an HDR10 player maps the picture by. The gray \
                                  text inside each field is what the source carries - leaving \
-                                 the field empty keeps it; typing replaces it. With filters on \
-                                 (the picture through VapourSynth) the app sends these values; \
-                                 with no filters the encoder reads them from the source itself, \
-                                 so the file carries them either way.",
+                                 the field empty keeps it; typing replaces it, and the Copy \
+                                 button puts the value that will be used (yours, or the \
+                                 source's) on the clipboard. With filters on (the picture \
+                                 through VapourSynth) the app sends these values; with no \
+                                 filters the encoder reads them from the source itself, so the \
+                                 file carries them either way.",
                             )
                             .weak()
                             .small(),
@@ -202,7 +206,7 @@ impl EssenCoderApp {
                         ui,
                         field_w,
                         &mut self.encode.settings.hdr.mastering,
-                        auto_md.as_deref().unwrap_or("none found in the source"),
+                        auto_md.as_deref(),
                         validated_mastering_display,
                         "G(x,y)B(x,y)R(x,y)WP(x,y)L(max,min)",
                     );
@@ -218,7 +222,7 @@ impl EssenCoderApp {
                         ui,
                         field_w,
                         &mut self.encode.settings.hdr.content_light,
-                        auto_cll.as_deref().unwrap_or("none found in the source"),
+                        auto_cll.as_deref(),
                         validated_content_light,
                         "max_cll,max_fall",
                     );
@@ -395,12 +399,17 @@ fn hdr_combo(
 }
 
 /// The same for a short two-value table (`COLOR_RANGE`, `CHROMA_SAMPLE`).
+/// `auto_suffix` completes the popup's auto entry: the color rows really do
+/// keep the source's own value, but chroma siting keeps the ENCODER's
+/// default (nothing is sent) - the popup must not promise a source value
+/// that is never read.
 fn hdr_combo_pair(
     ui: &mut egui::Ui,
     id: &'static str,
     value: &mut Option<u8>,
     table: &[(u8, &str)],
     auto_name: &str,
+    auto_suffix: &str,
 ) {
     let cur = match value {
         Some(v) => pair_name(table, *v),
@@ -410,11 +419,7 @@ fn hdr_combo_pair(
         .width(230.0)
         .selected_text(egui::RichText::new(cur).weak())
         .show_ui(ui, |ui| {
-            ui.selectable_value(
-                value,
-                None,
-                format!("auto ({auto_name}) - the source's own value"),
-            );
+            ui.selectable_value(value, None, format!("auto ({auto_name}) - {auto_suffix}"));
             for (code, label) in table {
                 ui.selectable_value(value, Some(*code), (*label).to_string());
             }
@@ -444,11 +449,17 @@ fn pair_short(table: &[(u8, &str)], code: u8) -> String {
 /// typed text is not in the encoder's form. A bad note never means a bad
 /// send: `hdr_with_overrides` refuses the text (the worker logs the
 /// fallback too), so an invalid value can only ever be "still auto".
+///
+/// `auto_value` is the probed text (`None` = the source carries no such
+/// block). It is both the gray hint and what **Copy** hands over when
+/// nothing valid is typed: a hint is not field content, so egui cannot
+/// select it and the user could not take the detected values anywhere
+/// without retyping them (field report, 2026-12-21).
 fn text_row(
     ui: &mut egui::Ui,
     field_w: f32,
     value: &mut Option<String>,
-    auto_hint: &str,
+    auto_value: Option<&str>,
     validate: fn(&str) -> Option<&str>,
     wanted: &str,
 ) {
@@ -456,7 +467,8 @@ fn text_row(
     ui.horizontal(|ui| {
         ui.add_sized(
             [field_w, 20.0],
-            egui::TextEdit::singleline(&mut text).hint_text(auto_hint),
+            egui::TextEdit::singleline(&mut text)
+                .hint_text(auto_value.unwrap_or("none found in the source")),
         );
         if ui
             .button("auto")
@@ -464,6 +476,20 @@ fn text_row(
             .clicked()
         {
             text.clear();
+        }
+        let copy = value_to_copy(&text, auto_value, validate);
+        let copy_btn = ui
+            .add_enabled(copy.is_some(), egui::Button::new("Copy"))
+            .on_hover_text(if copy.is_some() {
+                "copy the value that will be used: your typed one when it is valid, the \
+                 source's otherwise"
+            } else {
+                "nothing to copy - the source carries no such block and the field is empty"
+            });
+        if copy_btn.clicked() {
+            if let Some(text) = copy {
+                ui.ctx().copy_text(text);
+            }
         }
     });
     let trimmed = text.trim().to_string();
@@ -479,6 +505,62 @@ fn text_row(
                 .small(),
             )
             .wrap(),
+        );
+    }
+}
+
+/// What the Copy button of [`text_row`] puts on the clipboard: exactly what
+/// the encoder will receive for this field. A typed text only counts when it
+/// is in the encoder's form (an invalid one is refused by
+/// `hdr_with_overrides`, so the source's value is what goes out), and with
+/// nothing typed and nothing probed there is nothing to copy.
+fn value_to_copy(
+    typed: &str,
+    auto_value: Option<&str>,
+    validate: fn(&str) -> Option<&str>,
+) -> Option<String> {
+    let typed = typed.trim();
+    if !typed.is_empty() && validate(typed).is_some() {
+        return Some(typed.to_string());
+    }
+    auto_value.map(str::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MD: &str = "G(0.30,0.60)B(0.15,0.06)R(0.64,0.33)WP(0.3127,0.3290)L(1000,0.005)";
+
+    #[test]
+    fn copy_takes_the_typed_text_when_it_is_valid() {
+        assert_eq!(
+            value_to_copy(MD, Some("600,180"), validated_mastering_display).as_deref(),
+            Some(MD)
+        );
+    }
+
+    /// The whole point of the button: an empty field copies what was
+    /// DETECTED, which is otherwise only visible as unselectable gray text.
+    #[test]
+    fn copy_falls_back_to_the_detected_value() {
+        assert_eq!(
+            value_to_copy("  ", Some(MD), validated_mastering_display).as_deref(),
+            Some(MD)
+        );
+    }
+
+    /// A half-typed text is refused by the encoder merge, so it must not be
+    /// what the clipboard hands over - the source's value is.
+    #[test]
+    fn an_invalid_typed_text_is_not_copyable() {
+        assert_eq!(
+            value_to_copy("G(0.3,0.6", Some(MD), validated_mastering_display).as_deref(),
+            Some(MD)
+        );
+        assert_eq!(
+            value_to_copy("G(0.3,0.6", None, validated_mastering_display).as_deref(),
+            None
         );
     }
 }

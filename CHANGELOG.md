@@ -2,6 +2,32 @@
 
 All notable changes to EssenCoder, newest release first.
 
+## Unreleased
+
+- **The HDR page's Chroma siting row now says what auto really is**:
+  `auto (unknown - encoder default)` instead of `nothing sent` - the
+  encoder's own default for that flag is "unknown", and sending nothing
+  IS that value. No command line changes.
+- **A Copy button beside the Mastering display and Content light
+  fields.** The detected values were only visible as gray placeholder
+  text inside the field, which cannot be selected - so they could not be
+  taken anywhere without retyping them. Copy hands over the value that
+  will actually be used: yours when you typed a valid one, the source's
+  otherwise (and it is disabled when the file carries no such block).
+- **A filtered HDR10 encode no longer loses its mastering display**
+  (found while building the button above). ffprobe prints the mastering
+  values as rationals in two shapes - `"35400/50000"` on some files,
+  `"11878269/16777216"` (= 0.708) on others. The parse took the
+  numerator only, so on the second shape every coordinate landed on the
+  65535 clamp and the whole block was rejected as a "nothing configured"
+  placeholder: the pages said "none found" for a file that carries it,
+  and a filtered encode sent no `--mastering-display` (the output lost
+  the block an HDR10 player maps the picture by). The value is now
+  evaluated as a fraction and re-scaled, which is right for both shapes.
+  Measured end to end on a real HDR10 cut (`scripts/test-hdr-static.ps1`,
+  20 checks: the flags reach the encoder, the file carries both blocks
+  back; the test fails with the old parse).
+
 ## 0.8.0 - 2026-12-21
 
 - **The Grain page moved below Auto-Boost** in the sidebar - the order
