@@ -1801,6 +1801,93 @@ mod tests {
             out.textures_delta.clear();
         }
     }
+
+    /// The "Preview the command line" snapshot of the AV1 page: fast pass
+    /// and final encode of one piped hybrid job, the run-time files marked
+    /// TBD, the custom option folded exactly as the encoder reads it
+    /// (last value wins), the "don't embed" choice dropping the flag -
+    /// and the preview block then drawing without a window.
+    #[test]
+    fn av1_command_preview_marks_the_run_time_values() {
+        let mut app = EssenCoderApp::default();
+        app.encode.source = Some(std::path::PathBuf::from("D:\\movies\\Film.mkv"));
+        app.encode.output = "D:\\movies\\Film-av1.mkv".to_string();
+        let mut info = essencoder_core::probe::VideoInfo {
+            color_primaries: Some("bt2020".to_string()),
+            color_transfer: Some("smpte2084".to_string()),
+            color_matrix: Some("bt2020nc".to_string()),
+            color_range: Some("tv".to_string()),
+            ..Default::default()
+        };
+        info.hdr.hdr10 = true;
+        info.hdr.hdr10_plus = true;
+        info.hdr.dovi_profile = Some(8);
+        app.encode.info = Some(info);
+        app.encode.settings.boost.enabled = true;
+        // FFT3D on: forces the pipe and makes the grain table analysis run.
+        app.encode.settings.filters.denoise.enabled = true;
+        app.encode.settings.grain.mode = essencoder_core::encode::GrainMode::Table;
+        app.encode.settings.custom_args = "--crf 26".to_string();
+        let (fast, last, notes) = app.command_preview_snapshot().expect("source + output set");
+        let fast = fast.expect("Auto-Boost on gives a fast-pass line");
+        // The authors' rate control, the job's temp folder, no grain and
+        // no zones in this pass.
+        assert!(
+            fast.contains("--preset 10") && fast.contains("fastpass.ivf"),
+            "{fast}"
+        );
+        assert!(
+            !fast.contains("--film-grain") && !fast.contains("--fgs"),
+            "{fast}"
+        );
+        assert!(!fast.contains("--zones"), "{fast}");
+        // FFT3D on: both lines read the vspipe stream.
+        assert!(
+            fast.starts_with("vspipe -c y4m ") && last.starts_with("vspipe -c y4m "),
+            "{last}"
+        );
+        // Flags for the files the job writes while it runs, beside the
+        // probed ones.
+        assert!(last.contains("--zones TBD"), "{last}");
+        assert!(last.contains("--fgs-table TBD"), "{last}");
+        assert!(last.contains("--dolby-vision-rpu TBD"), "{last}");
+        assert!(last.contains("--hdr10plus-json TBD"), "{last}");
+        assert!(last.contains("--color-primaries 9"), "{last}");
+        // The custom --crf 26 wins: the generated value is gone, folded
+        // the way the encoder reads the real line, and a note says so.
+        assert!(last.ends_with("--crf 26"), "{last}");
+        assert!(
+            !last.contains("--crf 28"),
+            "earlier duplicate must fold: {last}"
+        );
+        assert!(
+            notes.iter().any(|n| n.contains("your --crf replaces")),
+            "{notes:?}"
+        );
+        assert!(notes.iter().any(|n| n.contains("TBD --zones")), "{notes:?}");
+        assert!(notes.iter().any(|n| n.contains("mkvmerge")), "{notes:?}");
+        // Declining Dolby Vision: no extraction, so no flag either.
+        app.encode.settings.hdr.skip_dolby_vision = true;
+        let (fast, last, _) = app.command_preview_snapshot().unwrap();
+        assert!(
+            fast.is_some() && !last.contains("--dolby-vision-rpu"),
+            "{last}"
+        );
+        assert!(last.contains("--hdr10plus-json TBD"), "{last}");
+        // And the preview block renders with its notes.
+        app.encode.settings.hdr.skip_dolby_vision = false;
+        let (fast, last, notes) = app.command_preview_snapshot().unwrap();
+        app.av1.preview = Some((fast, last));
+        app.av1.preview_notes = notes;
+        let ctx = crate::theme::test_context();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let c = ui.ctx().clone();
+            egui::CentralPanel::default().show(ui, |ui| {
+                app.page(ui, &c, Section::Av1);
+            });
+        });
+        out.textures_delta.clear();
+    }
     /// while unarmed, the countdown while a plan waits. (The fire logic
     /// itself is `queue_tick`, tested through its pure time maths in
     /// `core::job::seconds_until` - firing it here would spawn a worker.)

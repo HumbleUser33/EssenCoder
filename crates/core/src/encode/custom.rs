@@ -82,7 +82,10 @@ pub fn custom_args_problem(args: &[String]) -> Option<String> {
 /// dropped. A dropped flag also swallows its value, recognisable because a
 /// value never starts with `-` (which also means a boolean flag like
 /// `--no-progress` does not eat the flag coming after it).
-pub(crate) fn custom_args_filtered(text: &str) -> Vec<String> {
+/// Public for the AV1 page's command preview, which must show exactly what
+/// the encoder will receive; the encode path itself uses it inside
+/// `build_encode_args`.
+pub fn custom_args_filtered(text: &str) -> Vec<String> {
     let parsed = parse_custom_args(text);
     let mut out = Vec::new();
     let mut skip_value = false;

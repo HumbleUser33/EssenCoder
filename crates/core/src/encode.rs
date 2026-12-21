@@ -27,9 +27,9 @@ pub use audio::{
     GainLimit, GainPlan, Loudness, OpusDownmix, OpusDynamics, OpusRateMode, OpusSettings,
     OpusTarget, OpusTune,
 };
-#[cfg(test)]
-pub(crate) use custom::custom_args_filtered;
-pub use custom::{custom_args_problem, parse_custom_args, resolve_custom_duplicates};
+pub use custom::{
+    custom_args_filtered, custom_args_problem, parse_custom_args, resolve_custom_duplicates,
+};
 pub use hdr::{
     color_code_label, color_code_short, color_meta, color_with_overrides, dovi_extract_args,
     dynamic_hdr_plan, ffmpeg_hevc_annexb_args, hdr10plus_extract_args, hdr_meta,

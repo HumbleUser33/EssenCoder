@@ -6,17 +6,27 @@ use std::process::Command;
 
 use eframe::egui;
 use essencoder_core::encode::{
-    color_code_label, color_code_short, custom_args_problem, parse_custom_args,
-    validated_content_light, validated_mastering_display, Container, RateControl, Speed, Tune,
+    build_encode_args, build_encode_args_with_zones_cfg, color_code_label, color_code_short,
+    color_meta, color_with_overrides, custom_args_filtered, custom_args_problem, dynamic_hdr_plan,
+    hdr_meta, hdr_with_overrides, p5_color_stamp, parse_custom_args, resolve_custom_duplicates,
+    use_fast_pass_preset, validated_content_light, validated_mastering_display,
+    zones_need_config_file, Container, RateControl, Speed, Tune,
 };
 
+use super::page_paths::{dyn_meta_temp_path, mux_temp_path, vpy_path_for};
 use super::EssenCoderApp;
 use crate::theme;
 
-/// Page-local feedback (the full-help viewer).
+/// Page-local feedback (the full-help viewer, the command-line preview).
 #[derive(Default)]
 pub(super) struct Av1State {
     msg: Option<(String, bool)>,
+    /// The "Preview the command line" snapshot, taken at the click:
+    /// (fast-pass line while Auto-Boost runs, final-encode line).
+    pub(super) preview: Option<(Option<String>, String)>,
+    /// What the snapshot cannot show and must say instead (TBD files,
+    /// duplicate resolutions, the muxing line's absence).
+    pub(super) preview_notes: Vec<String>,
 }
 
 /// CRF slider range, and the quarter-CRF step the encoder allows.
@@ -254,6 +264,7 @@ impl EssenCoderApp {
                 ui.add_space(8.0);
                 ui.separator();
                 let parsed = parse_custom_args(&self.encode.settings.custom_args);
+                let mut want_preview = false;
                 ui.horizontal(|ui| {
                     ui.label(theme::title("Custom encoder options"));
                     if parsed.is_empty() {
@@ -272,7 +283,35 @@ impl EssenCoderApp {
                     {
                         want_help = true;
                     }
+                    let can_preview = !self.encode.running
+                        && self.encode.source.is_some()
+                        && !self.encode.output.trim().is_empty();
+                    if ui
+                        .add_enabled(can_preview, egui::Button::new("Preview the command line"))
+                        .on_hover_text(
+                            "Shows the encoder command lines these settings would produce, as a \
+                             snapshot of this click. Nothing is started. Files the job writes \
+                             on the fly (zones, extracted HDR metadata, the grain table) show \
+                             as TBD; the exact lines of a real encode are in Commands run this \
+                             job on the Encode page. Needs a source and an output file.",
+                        )
+                        .clicked()
+                    {
+                        want_preview = true;
+                    }
                 });
+                if want_preview {
+                    self.av1.preview = None;
+                    self.av1.preview_notes.clear();
+                    if let Some((fast, last, notes)) = self.command_preview_snapshot() {
+                        self.av1.preview = Some((fast, last));
+                        self.av1.preview_notes = notes;
+                    } else {
+                        self.av1
+                            .preview_notes
+                            .push("pick a source file and an output file first".to_string());
+                    }
+                }
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new(
@@ -295,6 +334,54 @@ impl EssenCoderApp {
                 if let Some(problem) = custom_args_problem(&parsed) {
                     ui.colored_label(theme::danger(), problem);
                     ui.weak("Fix that line before encoding - the app refuses to start otherwise.");
+                }
+                if let Some((fast, last)) = &mut self.av1.preview {
+                    ui.add_space(8.0);
+                    ui.label(theme::title("Command-line preview"));
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(
+                                "Indicative - a snapshot of these settings at the click, \
+                                 nothing was started. The exact command lines of a real \
+                                 encode (with the temp paths) are in the Commands run this \
+                                 job card on the Encode page.",
+                            )
+                            .weak()
+                            .small(),
+                        )
+                        .wrap(),
+                    );
+                    if let Some(f) = fast {
+                        ui.weak("Fast pass (Auto-Boost analysis):");
+                        // Selectable monospace text in the log's sunken box:
+                        // the preview is read and copied, never edited.
+                        theme::text_surface(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(f.as_str())
+                                        .monospace()
+                                        .color(theme::log_text()),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Wrap)
+                                .selectable(true),
+                            );
+                        });
+                    }
+                    ui.weak("Final encode:");
+                    theme::text_surface(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(last.as_str())
+                                    .monospace()
+                                    .color(theme::log_text()),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Wrap)
+                            .selectable(true),
+                        );
+                    });
+                    for note in &self.av1.preview_notes {
+                        ui.add(egui::Label::new(egui::RichText::new(note).weak().small()).wrap());
+                    }
                 }
                 if let Some((msg, is_err)) = &self.av1.msg {
                     let color = if *is_err {
@@ -515,6 +602,199 @@ impl EssenCoderApp {
                     ui.end_row();
                 });
         });
+    }
+
+    /// The command lines the current settings would give the encoder, for
+    /// the Preview button: `(fast pass while Auto-Boost runs it, final
+    /// encode)` plus notes for everything a line cannot show. Mirrors the
+    /// worker's assembly - same pipe decision, same HDR-block merge, same
+    /// custom-options folding - and marks as `TBD` what only exists once
+    /// the job runs (computed zones, extracted metadata, the grain table).
+    /// Purely indicative: nothing here is fed to a spawn; the exact lines
+    /// of a real job are announced through `WorkerEvent::JobCommand` into
+    /// the "Commands run this job" card. `pub(super)`: the headless tests
+    /// in `app.rs` pin the lines without simulating a click.
+    pub(super) fn command_preview_snapshot(&self) -> Option<(Option<String>, String, Vec<String>)> {
+        let source = self.encode.source.as_ref()?;
+        if self.encode.output.trim().is_empty() {
+            return None;
+        }
+        let s = &self.encode.settings;
+        let info = self.encode.info.as_ref();
+        let mut notes = Vec::new();
+        // Same pipe decision as the worker (a crop of a raw input forces
+        // the pipe too, `needs_pipe`).
+        let filters = s.filters.needs_pipe(source);
+        let input = if filters {
+            "-".to_string()
+        } else {
+            source.display().to_string()
+        };
+        // The worker's color line-up: a profile-5 source takes the proven
+        // P5 stamp on both paths, otherwise the probe feeds the piped
+        // encode and a direct input reads the container itself.
+        let p5 = info.is_some_and(|i| i.hdr.dovi_p5());
+        let color = if p5 {
+            Some(p5_color_stamp())
+        } else if filters {
+            info.map(color_meta)
+        } else {
+            None
+        };
+        let hdr = if filters { info.map(hdr_meta) } else { None };
+        // The dynamic layers after the "don't embed" choices; their files
+        // are written during the job, so the flags show as TBD.
+        let hdr_info = info.map(|i| i.hdr.clone()).unwrap_or_default();
+        let plan = dynamic_hdr_plan(&hdr_info, false).with_user_choices(&s.hdr);
+        if hdr_info.dovi_rpu_present && hdr_info.dovi_profile.is_none() {
+            notes.push(
+                "Dolby Vision found without a readable profile: if the source turns out to be \
+                 profile 5, the P5 color flags (bt2020 / PQ / full) replace the ones shown - \
+                 that is decided when the metadata is extracted."
+                    .to_string(),
+            );
+        }
+        let color = color_with_overrides(color.as_ref(), &s.hdr);
+        let hdr = hdr_with_overrides(hdr.as_ref(), &s.hdr);
+        let final_out = Path::new(self.encode.output.trim());
+        let encoder_out = if s.container == Container::Mkv {
+            mux_temp_path(final_out)
+        } else {
+            final_out.to_path_buf()
+        };
+        let crop = if filters {
+            None
+        } else {
+            info.and_then(|i| s.filters.crop.encoder_arg(i.width, i.height))
+        };
+        let zones_cfg = if zones_need_config_file(&s.zones) {
+            Some(dyn_meta_temp_path(&encoder_out, "essencoder-zones.cfg"))
+        } else {
+            None
+        };
+        // Build without the custom options, then fold them in through the
+        // core's duplicate resolution - the encoder keeps the last value it
+        // sees (measured), and the preview shows that resolved instead of
+        // one flag twice.
+        let custom = custom_args_filtered(&s.custom_args);
+        let mut base_settings = s.clone();
+        base_settings.custom_args.clear();
+        let mut args = build_encode_args_with_zones_cfg(
+            &base_settings,
+            Path::new(&input),
+            &encoder_out,
+            None,
+            color.as_ref().filter(|c| !c.is_empty()),
+            hdr.as_ref().filter(|h| !h.is_empty()),
+            None,
+            crop.as_deref(),
+            zones_cfg.as_deref(),
+        );
+        // The values a job only produces at run time.
+        let fft3d = s.filters.denoise.enabled;
+        let boost_runs = s.boost.enabled && s.rate_control == RateControl::Crf;
+        if boost_runs && s.zones.is_empty() {
+            args.extend(["--zones".to_string(), "TBD".to_string()]);
+            notes.push(
+                "TBD --zones: Auto-Boost derives the per-scene list from its analysis when \
+                 the job runs."
+                    .to_string(),
+            );
+        }
+        if s.grain.table_analysis_needed(fft3d) {
+            args.extend(["--fgs-table".to_string(), "TBD".to_string()]);
+            notes.push(
+                "TBD --fgs-table: the grain analysis writes the filmgrn1 table when the job \
+                 runs."
+                    .to_string(),
+            );
+        }
+        if plan.extract_rpu {
+            args.extend(["--dolby-vision-rpu".to_string(), "TBD".to_string()]);
+            notes.push(
+                "TBD --dolby-vision-rpu: the Dolby Vision metadata is extracted from the \
+                 source when the job runs."
+                    .to_string(),
+            );
+        }
+        if plan.extract_hdr10plus {
+            args.extend(["--hdr10plus-json".to_string(), "TBD".to_string()]);
+            notes.push(
+                "TBD --hdr10plus-json: the HDR10+ metadata is extracted from the source when \
+                 the job runs."
+                    .to_string(),
+            );
+        }
+        let (resolved, drops) = resolve_custom_duplicates(&args, &custom);
+        for (flag, value) in drops {
+            notes.push(if value.is_empty() {
+                format!(
+                    "your {flag} replaces the app's own use of it (the encoder keeps the \
+                         last value)."
+                )
+            } else {
+                format!(
+                    "your {flag} replaces the app's {value} (the encoder keeps the last \
+                         value)."
+                )
+            });
+        }
+        // The fast pass (Auto-Boost stage 1): the same filtered input, the
+        // job's CRF, and its rate control replaced by `--preset` like the
+        // authors' script - no zones, no grain, no dynamic metadata.
+        let fast = boost_runs.then(|| {
+            let mut fs = s.clone();
+            fs.zones.clear();
+            fs.two_pass = false;
+            fs.grain = Default::default();
+            let fastpass = super::boost_passes::temp_dir_for(final_out).join("fastpass.ivf");
+            let base = use_fast_pass_preset(
+                &build_encode_args(
+                    &fs,
+                    Path::new(&input),
+                    &fastpass,
+                    None,
+                    color.as_ref().filter(|c| !c.is_empty()),
+                    hdr.as_ref().filter(|h| !h.is_empty()),
+                    None,
+                    crop.as_deref(),
+                ),
+                s.boost.fast_preset_clamped(),
+            );
+            let (fast_resolved, _) = resolve_custom_duplicates(&base, &custom);
+            fast_resolved.join(" ")
+        });
+        if boost_runs && s.boost.fastpass_parallel && filters {
+            notes.push(
+                "The fast pass with parallel segments runs the same options over several \
+                 split ranges at once - one line shown."
+                    .to_string(),
+            );
+        }
+        if s.container == Container::Mkv {
+            notes.push(
+                "The mkvmerge assembly (audio, subtitles, chapters) is not shown here - the \
+                 Encode page lists it."
+                    .to_string(),
+            );
+        }
+        // Piped encodes read the filtered stream from vspipe.
+        let prefix = if filters {
+            let vpy = vpy_path_for(final_out);
+            format!(
+                "vspipe -c y4m {} -  |  ",
+                vpy.file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default()
+            )
+        } else {
+            String::new()
+        };
+        Some((
+            fast.map(|f| format!("{prefix}{f}")),
+            format!("{prefix}{}", resolved.join(" ")),
+            notes,
+        ))
     }
 
     /// Asks the installed encoder for its own `--full-help`, writes it under
