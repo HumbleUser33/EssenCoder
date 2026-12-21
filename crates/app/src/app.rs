@@ -1748,6 +1748,59 @@ mod tests {
             out.textures_delta.clear();
         }
     }
+
+    /// The AV1 page's HDR block in the states a user meets it: no source
+    /// read yet (auto = nothing found), a probed HDR10 + DV + HDR10+ hybrid
+    /// with every row on auto, and forced values with a half-typed
+    /// mastering text (red note, skip checkboxes active, `auto` resets).
+    #[test]
+    fn av1_page_renders_the_hdr_block_states() {
+        let ctx = crate::theme::test_context();
+        for state in 0..3u8 {
+            let mut app = EssenCoderApp::default();
+            if state >= 1 {
+                let mut info = essencoder_core::probe::VideoInfo {
+                    color_primaries: Some("bt2020".to_string()),
+                    color_transfer: Some("smpte2084".to_string()),
+                    color_matrix: Some("bt2020nc".to_string()),
+                    color_range: Some("tv".to_string()),
+                    ..Default::default()
+                };
+                info.hdr.hdr10 = true;
+                info.hdr.hdr10_plus = true;
+                info.hdr.dovi_profile = Some(7);
+                info.hdr.mastering = Some(essencoder_core::probe::MasteringDisplay {
+                    r_x: 35400,
+                    r_y: 14600,
+                    g_x: 8500,
+                    g_y: 39850,
+                    b_x: 6550,
+                    b_y: 2300,
+                    wp_x: 15635,
+                    wp_y: 16450,
+                    min_luminance: 1,
+                    max_luminance: 10000000,
+                });
+                info.hdr.max_cll = 600;
+                info.hdr.max_fall = 180;
+                app.encode.info = Some(info);
+            }
+            if state == 2 {
+                app.encode.settings.hdr.primaries = Some(9);
+                app.encode.settings.hdr.chroma_sample = Some(2);
+                app.encode.settings.hdr.mastering = Some("G(0.3,0.6)B(".to_string());
+                app.encode.settings.hdr.content_light = Some("600,180".to_string());
+                app.encode.settings.hdr.skip_dolby_vision = true;
+            }
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let c = ui.ctx().clone();
+                egui::CentralPanel::default().show(ui, |ui| {
+                    app.page(ui, &c, Section::Av1);
+                });
+            });
+            out.textures_delta.clear();
+        }
+    }
     /// while unarmed, the countdown while a plan waits. (The fire logic
     /// itself is `queue_tick`, tested through its pure time maths in
     /// `core::job::seconds_until` - firing it here would spawn a worker.)
