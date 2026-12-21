@@ -471,6 +471,14 @@ pub fn ok() -> egui::Color32 {
     OK
 }
 
+/// The amber accent: what the app paints for ITSELF - a selection, a
+/// slider's filled part, [`primary_button`], the frame of a drop target
+/// while a drag is over it. Never a state (see the palette note above:
+/// it sits close to the warning orange, so no status text uses it).
+pub fn accent() -> egui::Color32 {
+    ACCENT
+}
+
 pub fn warning() -> egui::Color32 {
     WARN
 }

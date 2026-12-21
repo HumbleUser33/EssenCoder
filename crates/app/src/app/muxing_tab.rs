@@ -1,7 +1,8 @@
 //! Muxing page: the last step before the MKV is written. It lists every
 //! track as it really lands in the output (the same plan the worker's
 //! mkvmerge call runs, `core::encode::mux_plan`), and per track offers
-//! the choices mkvtoolnix stores: order (arrows), name, language, and
+//! the choices mkvtoolnix stores: order (drag a track by its name, or
+//! the arrows), name, language, and
 //! the Default / Forced flags - plus the chapters toggle. Everything
 //! unset stays exactly what the source says: the page writes mkvmerge
 //! options only for what the user touched.
@@ -45,10 +46,22 @@ struct MuxRow {
     src: Option<essencoder_core::probe::Track>,
 }
 
+/// The drag payload of a movable row: its index in the movable list.
+/// egui hands it, untouched, from the drag source to the name cells the
+/// pointer passes over, and back on release (`dnd_hover_payload` /
+/// `dnd_release_payload`). The index refers to the frame's own list -
+/// the drop is applied in that same frame, so it cannot drift.
+#[derive(Clone, Copy)]
+struct MuxRowDrag {
+    mi: usize,
+}
+
 impl EssenCoderApp {
     pub(super) fn muxing_tab(&mut self, ui: &mut egui::Ui) {
         // Deferred actions (applied after the widgets, no borrow fights).
         let mut want_move: Option<(usize, isize)> = None;
+        // A drag release: (dragged row, row it was dropped on).
+        let mut want_drop: Option<(usize, usize)> = None;
         let mut movable_after: Option<Vec<MuxTarget>> = None;
         // Whether a language popup drew this frame (drives the auto-focus
         // and the query reset - see MuxState).
@@ -223,8 +236,59 @@ impl EssenCoderApp {
                             // fixed widths of this row (name / title / lang /
                             // flags) are sized so the whole row fits the
                             // app's minimum window width - see main.rs.
-                            theme::cell_label(ui, 200.0, theme::strong(row.label.clone()))
-                                .on_hover_text(row.tooltip.clone());
+                            // On a movable row the name cell doubles as the
+                            // drag handle: it is the row's only widget with
+                            // no control of its own, and egui's drag rect
+                            // swallows the clicks of whatever it sits over -
+                            // wrapping the whole row would kill its arrows,
+                            // combos and fields.
+                            match row.mov_idx {
+                                Some(mi) => {
+                                    // A deterministic global id (stable
+                                    // across frames AND reachable from the
+                                    // headless tests by the same salt).
+                                    let dnd = ui.dnd_drag_source(
+                                        egui::Id::unique(("mux_drag", i)),
+                                        MuxRowDrag { mi },
+                                        |ui| {
+                                            theme::cell_label(
+                                                ui,
+                                                200.0,
+                                                theme::strong(row.label.clone()),
+                                            );
+                                        },
+                                    );
+                                    // The tooltip on the dnd response: it is
+                                    // the topmost rect over the name, so the
+                                    // hover text has to come from it.
+                                    // The cell the drag is over gets the
+                                    // accent frame: releasing here moves the
+                                    // track to this slot. Hovering your own
+                                    // origin highlights nothing (it changes
+                                    // nothing).
+                                    let over = dnd
+                                        .response
+                                        .dnd_hover_payload::<MuxRowDrag>()
+                                        .is_some_and(|p| p.mi != mi);
+                                    if over {
+                                        ui.painter().rect_stroke(
+                                            dnd.response.rect,
+                                            3.0,
+                                            egui::Stroke::new(1.5, theme::accent()),
+                                            egui::StrokeKind::Outside,
+                                        );
+                                    }
+                                    let resp = dnd.response.on_hover_text(row.tooltip.clone());
+                                    if let Some(dropped) = resp.dnd_release_payload::<MuxRowDrag>()
+                                    {
+                                        want_drop = Some((dropped.mi, mi));
+                                    }
+                                }
+                                None => {
+                                    theme::cell_label(ui, 200.0, theme::strong(row.label.clone()))
+                                        .on_hover_text(row.tooltip.clone());
+                                }
+                            }
                             let Some(target) = row.target.as_ref() else {
                                 ui.weak("unnamed track");
                                 return;
@@ -382,8 +446,10 @@ impl EssenCoderApp {
                     "source = keep what the file already says (mkvmerge copies it) - the value in \
                      parentheses is what the source really carries. default = the \
                      track a player picks by itself. forced = a subtitle shown even with \
-                     subtitles off. Only audio and subtitle tracks move - the video stays first. \
-                     A name or language typed here wins over the one an Opus track inherited.",
+                     subtitles off. Only audio and subtitle tracks move - the video stays \
+                     first: drag a track by its name to another slot (the frame shows where \
+                     it lands), or nudge it with the arrows. A name or \
+                     language typed here wins over the one an Opus track inherited.",
                 );
             });
         // The language popup gets the keyboard on the frame it opens (the
@@ -393,21 +459,52 @@ impl EssenCoderApp {
         if !popup_drawn {
             self.encode.mux.lang_search.clear();
         }
-        // A move rewrites the whole list - that is also what the builder
-        // reads, and stale entries of another movie are ignored there.
-        if let (Some((mi, dir)), Some(mut list)) = (want_move, movable_after) {
-            let to = mi.wrapping_add_signed(dir);
-            if mi < list.len() && to < list.len() {
-                list.swap(mi, to);
-                // A move that lands back on the plan's own order is not a
-                // choice: the setting stays plain (no "reordered" profile).
-                if default_after.as_deref() == Some(list.as_slice()) {
-                    list.clear();
-                }
+        // A move (arrow or drag drop) rewrites the whole list - that is
+        // also what the builder reads, and stale entries of another movie
+        // are ignored there.
+        if let Some(mut list) = movable_after {
+            let plan_order = default_after.unwrap_or_default();
+            if apply_order_move(&mut list, &plan_order, want_move, want_drop) {
                 self.encode.settings.mux.order = list;
             }
         }
     }
+}
+
+/// Apply one user move to the movable list: an arrow (one slot to a
+/// neighbour) or a drag drop (`from` lands where `to` points - dropping
+/// onto your own slot keeps everything). Both are index pairs of the
+/// same frame's list, applied once. Returns false when the row vanished
+/// between the click and here (defensive, like everywhere else), so the
+/// caller writes nothing. A list that ends on the plan's own order is
+/// not a choice: it goes back empty (no "reordered" profile for nothing).
+fn apply_order_move(
+    list: &mut Vec<MuxTarget>,
+    plan_order: &[MuxTarget],
+    arrow: Option<(usize, isize)>,
+    drop: Option<(usize, usize)>,
+) -> bool {
+    let mut moved = false;
+    if let Some((mi, dir)) = arrow {
+        let to = mi.wrapping_add_signed(dir);
+        if mi < list.len() && to < list.len() {
+            list.swap(mi, to);
+            moved = true;
+        }
+    } else if let Some((from, to)) = drop {
+        if from < list.len() {
+            // The drop target is a row of the list as displayed; past the
+            // end (a row that vanished) clamps to the last slot.
+            let to = to.min(list.len() - 1);
+            let item = list.remove(from);
+            list.insert(to, item);
+            moved = true;
+        }
+    }
+    if moved && list.as_slice() == plan_order {
+        list.clear();
+    }
+    moved
 }
 
 /// The Default or Forced three-state combo (source / yes / no). With the
@@ -522,6 +619,166 @@ fn source_track<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A drag moves a track to the row it was dropped on; dropping it
+    /// back onto the plan's own order is not a choice (stored empty, no
+    /// "reordered" profile); the arrows still step one slot and refuse at
+    /// the ends; and a vanished row is refused without writing anything.
+    #[test]
+    fn a_drag_move_orders_the_list_and_a_round_trip_cancels_it() {
+        let mk = |n: u32| MuxTarget::Source(n);
+        let plan: Vec<MuxTarget> = vec![mk(1), mk(2), mk(3), mk(4)];
+        // Drag the last track onto the first row: it lands first.
+        let mut list = plan.clone();
+        assert!(apply_order_move(&mut list, &plan, None, Some((3, 0))));
+        assert_eq!(list, vec![mk(4), mk(1), mk(2), mk(3)]);
+        // Drag it back: that is the plan's own order again -> stored empty.
+        assert!(apply_order_move(&mut list, &plan, None, Some((0, 3))));
+        assert!(list.is_empty());
+        // A drop past the end (a row that vanished) clamps to the last slot.
+        let mut list = plan.clone();
+        assert!(apply_order_move(&mut list, &plan, None, Some((0, 99))));
+        assert_eq!(list, vec![mk(2), mk(3), mk(4), mk(1)]);
+        // A dragged row that is gone: refused, nothing written.
+        let mut list = plan.clone();
+        assert!(!apply_order_move(&mut list, &plan, None, Some((9, 0))));
+        assert_eq!(list, plan);
+        // The arrows still step one slot, and refuse at the ends.
+        let mut list = plan.clone();
+        assert!(apply_order_move(&mut list, &plan, Some((1, -1)), None));
+        assert_eq!(list, vec![mk(2), mk(1), mk(3), mk(4)]);
+        let mut list = plan.clone();
+        assert!(!apply_order_move(&mut list, &plan, Some((0, -1)), None));
+        assert_eq!(list, plan);
+    }
+
+    /// The drag wiring through egui's real hit-testing, on the real page:
+    /// press a track's name cell, move over another one, release - the
+    /// drop lands in `mux.order`. A plain click on the handle reorders
+    /// nothing (a click must never surprise the user; only a real drag
+    /// moves). The handle is the name cell alone precisely because egui's
+    /// drag rect swallows the clicks of everything under it - the arrows,
+    /// combos and fields of the row sit outside it and stay clickable.
+    #[test]
+    fn dragging_a_track_by_its_name_reorders_it() {
+        use crate::app::Section;
+        use essencoder_core::encode::MkvTrack;
+        let mut app = EssenCoderApp::default();
+        let mut info = essencoder_core::probe::VideoInfo::default();
+        info.audio.push(essencoder_core::probe::Track {
+            index: 1,
+            language: Some("eng".to_string()),
+            ..Default::default()
+        });
+        info.subtitles.push(essencoder_core::probe::Track {
+            index: 2,
+            language: Some("fre".to_string()),
+            ..Default::default()
+        });
+        app.encode.info = Some(info);
+        app.encode.mkv_tracks = Some(vec![
+            MkvTrack {
+                tid: 0,
+                kind: "video".into(),
+                codec: "AV1".into(),
+                language: None,
+                default_track: true,
+                forced_track: false,
+                name: None,
+            },
+            MkvTrack {
+                tid: 1,
+                kind: "audio".into(),
+                codec: "A_AAC/MPEG4/LC".into(),
+                language: Some("eng".into()),
+                default_track: true,
+                forced_track: false,
+                name: None,
+            },
+            MkvTrack {
+                tid: 2,
+                kind: "subtitles".into(),
+                codec: "S_TEXT/UTF8".into(),
+                language: Some("fre".into()),
+                default_track: false,
+                forced_track: false,
+                name: None,
+            },
+        ]);
+        let ctx = crate::theme::test_context();
+        let frame = |app: &mut EssenCoderApp, events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1100.0, 800.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                let c = ui.ctx().clone();
+                egui::CentralPanel::default().show(ui, |ui| {
+                    app.page(ui, &c, Section::Muxing);
+                });
+            });
+            // No renderer here to upload the font texture - the test only
+            // cares about the widget logic.
+            out.textures_delta.clear();
+        };
+        let click = |p: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos: p,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut app, vec![]);
+        // The rows: video (no handle), audio (movable 0), subtitle
+        // (movable 1) - the handle ids are the page's own salts.
+        let audio = ctx
+            .read_response(egui::Id::unique(("mux_drag", 1)))
+            .expect("the audio row has a drag handle");
+        let subs = ctx
+            .read_response(egui::Id::unique(("mux_drag", 2)))
+            .expect("the subtitle row has a drag handle");
+        // A click on the handle is just a click: nothing moves.
+        frame(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(audio.rect.center()),
+                click(audio.rect.center(), true),
+            ],
+        );
+        frame(&mut app, vec![click(audio.rect.center(), false)]);
+        assert!(
+            app.encode.settings.mux.order.is_empty(),
+            "a click never reorders"
+        );
+        // Press the audio name, move over the subtitle name, release:
+        // the audio track lands behind the subtitle one, and the whole
+        // movable list is stored (the shape the builder reads).
+        frame(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(audio.rect.center()),
+                click(audio.rect.center(), true),
+            ],
+        );
+        frame(
+            &mut app,
+            vec![egui::Event::PointerMoved(subs.rect.center())],
+        );
+        frame(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(subs.rect.center()),
+                click(subs.rect.center(), false),
+            ],
+        );
+        assert_eq!(
+            app.encode.settings.mux.order,
+            vec![MuxTarget::Source(2), MuxTarget::Source(1)]
+        );
+    }
 
     /// The row's source lookup: ffprobe indexes resolve through audio and
     /// subtitles (the same pairing row_label uses), the video and an

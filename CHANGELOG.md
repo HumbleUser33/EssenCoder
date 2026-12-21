@@ -35,6 +35,13 @@ All notable changes to EssenCoder, newest release first.
   metadata help (Appendix A.2)** - the encoder's own number lists for
   the color primaries / transfer / matrix / range / chroma siting
   options, in Notepad, exactly like the full-help button.
+- **The Muxing page tracks can be dragged.** Grab a track by its name
+  and drop it on another row - the frame shows where it lands. That is
+  the practical answer to the 32-subtitle movie, where walking a track
+  to the top one arrow-click at a time was hopeless. The arrows stay for
+  one-slot nudges, and nothing about the file changes: a drag writes the
+  same track order the arrows write (measured: the Muxing e2e passes
+  unchanged). A plain click on a name is just a click, never a move.
 
 ## 0.8.0 - 2026-12-21
 
