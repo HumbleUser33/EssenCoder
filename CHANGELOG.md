@@ -17,6 +17,21 @@ All notable changes to EssenCoder, newest release first.
   title field carries the source's real title (in full on hover,
   `not set` when the file has none). Display only - no command
   changes.
+- **New HDR block on the AV1 page** (right of the codec settings):
+  Primaries / Transfer / Matrix / Range / Chroma siting combos that
+  start on `auto (bt2020)` - the name shows what auto sends, from the
+  source's own metadata - editable Mastering display and Content light
+  fields (a wrong form shows red and keeps the source's values), and
+  Dolby Vision / HDR10+ rows that show what the probe detected with a
+  "don't embed" box that skips the whole extraction. All-default
+  sends exactly what was sent before the block existed.
+- **"Preview the command line"** button on the AV1 page: a read-only
+  snapshot of the encoder lines (fast pass + final encode) at the
+  click - files the job writes at run time show as `TBD` with a note,
+  and a custom option that duplicates an app flag shows resolved the
+  way the encoder reads it ("your --crf replaces the app's 28").
+  Indicative only - nothing runs; the exact lines stay in "Commands
+  run this job" on the Encode page.
 
 ## 0.7.0 - 2026-12-19
 
