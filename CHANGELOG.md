@@ -43,6 +43,13 @@ All notable changes to EssenCoder, newest release first.
   way the encoder reads it ("your --crf replaces the app's 28").
   Indicative only - nothing runs; the exact lines stay in "Commands
   run this job" on the Encode page.
+- **Rust dependencies raised** after the weekly `cargo audit`: `serde_json`
+   1.0.154 → 1.0.157 (RUSTSEC-2026-0650 / -0649 / -0659 - a crafted JSON
+   could bypass the nesting limit and crash the app) and `serde`
+   1.0.229 → 1.0.230 (that release was pulled from crates.io). A patch
+   bump with no API change; what the audit still lists as warnings, and
+   why those crates never reach the shipped Windows binary, is written
+   down in `SECURITY.md`.
 
 ## 0.7.0 - 2026-12-19
 

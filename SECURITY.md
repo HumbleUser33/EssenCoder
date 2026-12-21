@@ -46,6 +46,24 @@ that release is out.
 - **The app is portable**: it writes only next to its own executable, never to
   the registry, `Program Files`, or `PATH`, and needs no administrator rights.
 
+## Rust dependency audit
+
+The `Security` workflow runs `cargo audit` on the committed `Cargo.lock` every
+week, so a published advisory against a crate this app builds with fails the
+build rather than sitting unread.
+
+Warnings that are knowingly left open, and why:
+
+- `zbus`, `zvariant`, `zbus_names` (unmaintained) and `ttf-parser` /
+  `owned_ttf_parser` are **not in the Windows dependency graph** — verified with
+  `cargo tree -i <crate> --target x86_64-pc-windows-msvc`, which prints nothing.
+  They exist in the lockfile because it is cross-platform; they are never
+  compiled into the shipped exe. `ttf-parser` has no fixed upgrade anyway.
+- Dependabot's configuration file is in the repository, but the feature has to
+  be enabled in the GitHub settings for the repository to actually open the
+  version bumps; until then, dependency updates are done by hand, and
+  `cargo audit` is what notices.
+
 ## Known limits (read this before judging a report)
 
 - A fingerprint covers the artifact **this build was made against**. When
