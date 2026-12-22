@@ -46,7 +46,7 @@ pub struct EncodeDoneReport {
 }
 
 /// One child process a job started: what stage it is and the exact command
-/// line (`WorkerEvent::JobCommand`, the "Commands run this job" tab).
+/// line (`WorkerEvent::JobCommand`, the "Command lines" tab).
 pub struct JobCommand {
     pub label: String,
     pub line: String,
@@ -55,13 +55,14 @@ pub struct JobCommand {
 /// Which text fills the tabbed log panel at the bottom of the Encode page.
 /// Before 0.8.5 the four texts were stacked blocks fighting for the window's
 /// bottom half (a previous-frame height measurement glued them together);
-/// now they take turns, each filling the whole panel.
+/// now they take turns, each filling the whole panel. The fourth ("Command
+/// line", the single final-encode line) went away in 0.8.6: the Commands
+/// tab already shows that line among the job's children, and shows the
+/// what-would-run-now preview while nothing has run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum LogTab {
-    /// The final encode's command line (the real one of a run, or the
-    /// preview of what would run).
-    Command,
-    /// Every child the job started, with its exact command line.
+    /// Every child the job started, with its exact command line; the
+    /// what-would-run-now preview while nothing has run yet.
     Commands,
     /// The encoder's own output - the page's default.
     #[default]
@@ -141,7 +142,7 @@ pub struct EncodeState {
     /// (shown in the "Command line" block; empty until an encode ran).
     pub command_line: Option<String>,
     /// Every child process this job started, in spawn order (the
-    /// "Commands run this job" block): stage label + exact command line.
+    /// "Command lines" block): stage label + exact command line.
     /// Cleared when a job starts, kept after it ends for diagnosis.
     pub job_commands: Vec<JobCommand>,
     pub started_at: Option<Instant>,
@@ -211,7 +212,7 @@ impl EncodeState {
         }
     }
 
-    /// Records one started child for the "Commands run this job" card.
+    /// Records one started child for the "Command lines" card.
     /// Bounded like the log: a queue of long Auto-Boost jobs must not grow
     /// without limit; the newest commands are the interesting ones.
     pub(super) fn push_job_command(&mut self, label: String, line: String) {
@@ -418,11 +419,13 @@ impl EssenCoderApp {
         }
 
         // ---- log panel (one tabbed surface) -----------------------------------
-        // Four texts, one panel: the command line, every command the job ran,
-        // the encoder's output and the app log. They used to be stacked blocks
-        // whose heights were measured from the PREVIOUS frame - fragile. One
+        // Three texts, one panel: every command the job ran, the encoder's
+        // output and the app log. They used to be stacked blocks whose
+        // heights were measured from the PREVIOUS frame - fragile. One
         // tab at a time can simply fill every remaining pixel, so the page
         // always ends at the window's bottom edge by construction.
+        // The preview of what a run WOULD do (the pre-0.8.6 "Command line"
+        // tab) now fills the Commands tab while it has no children yet.
         let cmd_line = self
             .encode
             .command_line
@@ -438,16 +441,9 @@ impl EssenCoderApp {
         let app_n = self.log.len();
         ui.horizontal(|ui| {
             if ui
-                .selectable_label(self.encode.log_tab == LogTab::Command, "Command line")
-                .on_hover_text("the final encode's command line - the real one of a run, or what would run now")
-                .clicked()
-            {
-                self.encode.log_tab = LogTab::Command;
-            }
-            if ui
                 .selectable_label(
                     self.encode.log_tab == LogTab::Commands,
-                    format!("Commands run this job ({commands_n})"),
+                    format!("Command lines ({commands_n})"),
                 )
                 .on_hover_text(
                     "every child the job started (fast pass, scoring, grain, \
@@ -468,7 +464,10 @@ impl EssenCoderApp {
                 self.encode.log_tab = LogTab::Encoder;
             }
             if ui
-                .selectable_label(self.encode.log_tab == LogTab::App, format!("App log ({app_n})"))
+                .selectable_label(
+                    self.encode.log_tab == LogTab::App,
+                    format!("App log ({app_n})"),
+                )
                 .on_hover_text("what EssenCoder itself reports (the same lines as data/app.log)")
                 .clicked()
             {
@@ -482,61 +481,60 @@ impl EssenCoderApp {
         let panel_h = (ui.available_height() - 22.0).max(60.0);
         theme::text_surface(ui, |ui| {
             match self.encode.log_tab {
-                LogTab::Command => {
-                    egui::ScrollArea::vertical()
-                        .id_salt("command_line_scroll")
-                        .max_height(panel_h)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            if let Some(command) = cmd_line {
-                                ui.weak(cmd_title);
-                                ui.horizontal(|ui| {
-                                    if ui
-                                        .button("Copy")
-                                        .on_hover_text("copy the command line")
-                                        .clicked()
-                                    {
-                                        ui.ctx().copy_text(command.clone());
-                                    }
-                                });
-                                ui.monospace(egui::RichText::new(command).small());
-                                // Only the preview can promise the script matches: during a
-                                // queued run the job may use a different filter chain.
-                                if self.encode.command_line.is_none()
-                                    && self
-                                        .encode
-                                        .source
-                                        .as_ref()
-                                        .is_some_and(|s| self.encode.settings.filters.needs_pipe(s))
-                                {
-                                    if let Some(source) = &self.encode.source {
-                                        let (w, h) = self
-                                            .encode
-                                            .info
-                                            .as_ref()
-                                            .map(|i| (i.width, i.height))
-                                            .unwrap_or((0, 0));
-                                        ui.label("VapourSynth script:");
-                                        ui.monospace(
-                                            egui::RichText::new(render_vpy(
-                                                source,
-                                                lsmas_index_file(source).as_deref(),
-                                                &self.encode.settings.filters,
-                                                w,
-                                                h,
-                                            ))
-                                            .small(),
-                                        );
-                                    }
-                                }
-                            } else {
-                                ui.weak("Open a video first - its command line appears here.");
-                            }
-                        });
-                }
                 LogTab::Commands => {
                     if self.encode.job_commands.is_empty() {
-                        ui.weak("Nothing has run yet - every child a job starts shows up here.");
+                        // Nothing has run yet: the tab answers with what a
+                        // run WOULD do (the old "Command line" tab's whole
+                        // content), so the page never shows an empty list
+                        // and no command at all.
+                        egui::ScrollArea::vertical()
+                            .id_salt("command_line_scroll")
+                            .max_height(panel_h)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                if let Some(command) = cmd_line {
+                                    ui.weak(cmd_title);
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .button("Copy")
+                                            .on_hover_text("copy the command line")
+                                            .clicked()
+                                        {
+                                            ui.ctx().copy_text(command.clone());
+                                        }
+                                    });
+                                    ui.monospace(egui::RichText::new(command).small());
+                                    // Only the preview can promise the script matches: during a
+                                    // queued run the job may use a different filter chain.
+                                    if self.encode.command_line.is_none()
+                                        && self.encode.source.as_ref().is_some_and(|s| {
+                                            self.encode.settings.filters.needs_pipe(s)
+                                        })
+                                    {
+                                        if let Some(source) = &self.encode.source {
+                                            let (w, h) = self
+                                                .encode
+                                                .info
+                                                .as_ref()
+                                                .map(|i| (i.width, i.height))
+                                                .unwrap_or((0, 0));
+                                            ui.label("VapourSynth script:");
+                                            ui.monospace(
+                                                egui::RichText::new(render_vpy(
+                                                    source,
+                                                    lsmas_index_file(source).as_deref(),
+                                                    &self.encode.settings.filters,
+                                                    w,
+                                                    h,
+                                                ))
+                                                .small(),
+                                            );
+                                        }
+                                    }
+                                } else {
+                                    ui.weak("Open a video first - its command lines appear here.");
+                                }
+                            });
                     } else {
                         egui::ScrollArea::vertical()
                             .id_salt("job_commands_scroll")

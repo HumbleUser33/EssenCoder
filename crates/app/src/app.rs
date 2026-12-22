@@ -80,7 +80,7 @@ pub enum WorkerEvent {
     /// Exact command line of the final pass (for the "Command line" block).
     CommandLine(String),
     /// One child process a job started: its stage label and the exact
-    /// command line, in spawn order (the "Commands run this job" card -
+    /// command line, in spawn order (the "Command lines" card -
     /// remote diagnosis without the log file, since 0.6.0).
     JobCommand {
         label: String,
@@ -1221,55 +1221,59 @@ mod tests {
     /// The Encode page must end at the bottom of the window, never past it:
     /// a past-the-edge layout clipped the "App log" header under the window
     /// border once. The tabbed log panel fills the remaining height by
-    /// construction, so every tab is checked (the four contents are what the
-    /// panel draws, only one at a time).
+    /// construction, so every tab is checked (the contents are what the
+    /// panel draws, only one at a time - including the Commands tab with
+    /// and without children: empty, it shows the what-would-run preview).
     #[test]
     fn encode_page_never_overflows_the_window_bottom() {
         for tab in [
-            encode_tab::LogTab::Command,
             encode_tab::LogTab::Commands,
             encode_tab::LogTab::Encoder,
             encode_tab::LogTab::App,
         ] {
-            let mut app = EssenCoderApp::default();
-            app.encode.log_tab = tab;
-            for i in 0..7 {
-                app.log.push(format!("[2026-12-07] app line {i}"));
-            }
-            for i in 0..40 {
-                app.encode.encoder_log.push(format!("encoder line {i}"));
-            }
-            for i in 0..6 {
-                app.encode.job_commands.push(encode_tab::JobCommand {
-                    label: format!("scoring {i}"),
-                    line: format!(
-                        "vspipe -c y4m s{0}.vpy - | SvtAv1EncApp --preset 10 -o out.ivf -",
-                        i
-                    ),
+            for with_commands in [true, false] {
+                let mut app = EssenCoderApp::default();
+                app.encode.log_tab = tab;
+                for i in 0..7 {
+                    app.log.push(format!("[2026-12-07] app line {i}"));
+                }
+                for i in 0..40 {
+                    app.encode.encoder_log.push(format!("encoder line {i}"));
+                }
+                if with_commands {
+                    for i in 0..6 {
+                        app.encode.job_commands.push(encode_tab::JobCommand {
+                            label: format!("scoring {i}"),
+                            line: format!(
+                                "vspipe -c y4m s{0}.vpy - | SvtAv1EncApp --preset 10 -o out.ivf -",
+                                i
+                            ),
+                        });
+                    }
+                }
+                let ctx = crate::theme::test_context();
+                let mut input = egui::RawInput::default();
+                let window_h = 700.0;
+                input.screen_rect = Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, window_h),
+                ));
+                let mut out = ctx.run_ui(input, |ui| {
+                    let ctx = ui.ctx().clone();
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        app.page(ui, &ctx, Section::Encode);
+                        // The cursor sits after the last widget's trailing
+                        // item spacing; allow that plus GUI rounding.
+                        assert!(
+                            ui.cursor().min.y <= window_h + ui.spacing().item_spacing.y + 1.0,
+                            "tab {tab:?}: content reaches {:.1} past the {:.1}-px window",
+                            ui.cursor().min.y,
+                            window_h
+                        );
+                    });
                 });
+                out.textures_delta.clear();
             }
-            let ctx = crate::theme::test_context();
-            let mut input = egui::RawInput::default();
-            let window_h = 700.0;
-            input.screen_rect = Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(900.0, window_h),
-            ));
-            let mut out = ctx.run_ui(input, |ui| {
-                let ctx = ui.ctx().clone();
-                egui::CentralPanel::default().show(ui, |ui| {
-                    app.page(ui, &ctx, Section::Encode);
-                    // The cursor sits after the last widget's trailing
-                    // item spacing; allow that plus GUI rounding.
-                    assert!(
-                        ui.cursor().min.y <= window_h + ui.spacing().item_spacing.y + 1.0,
-                        "tab {tab:?}: content reaches {:.1} past the {:.1}-px window",
-                        ui.cursor().min.y,
-                        window_h
-                    );
-                });
-            });
-            out.textures_delta.clear();
         }
     }
 

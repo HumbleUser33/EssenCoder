@@ -136,11 +136,11 @@ impl EssenCoderApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
         }
 
-        // Wrapped, not a plain row: with Pause added, the six buttons no
-        // longer fit the 1024-px minimum window and the last one was clipped
-        // past the edge (measured by screenshot). A wrapped row drops it to
-        // the next line instead, and nothing moves at a normal width.
-        ui.horizontal_wrapped(|ui| {
+        // Two fixed rows (0.8.6 field report): one wrapped row moved the
+        // management buttons to odd positions at the minimum width. The
+        // job-starting actions on top, the list-management buttons always
+        // on the second line - a stable place for each, at any width.
+        ui.horizontal(|ui| {
             let can_add = self.encode.source.is_some()
                 && !self.encode.output.trim().is_empty()
                 && !something_running;
@@ -222,6 +222,8 @@ impl EssenCoderApp {
                     want_cancel = true;
                 }
             });
+        });
+        ui.horizontal(|ui| {
             ui.add_enabled_ui(!something_running, |ui| {
                 let selected_n = self.queue.selected.len();
                 ui.add_enabled_ui(selected_n > 0, |ui| {

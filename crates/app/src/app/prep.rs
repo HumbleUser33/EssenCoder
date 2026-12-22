@@ -11,7 +11,7 @@ use essencoder_runner::Cancel;
 use super::WorkerEvent;
 
 /// Format a program + its arguments as one copy-pasteable Windows command
-/// line (the "Commands run this job" card). Quoting follows the rule Windows
+/// line (the "Command lines" card). Quoting follows the rule Windows
 /// itself uses when it splits a command line back into arguments
 /// (`CommandLineToArgvW`): an argument is quoted when it is empty or carries
 /// whitespace or a quote, embedded quotes are escaped with backslashes, and
@@ -62,7 +62,7 @@ fn quote_windows_arg(arg: &str) -> String {
 }
 
 /// Reports one started child (label + exact command line) to the Encode
-/// page's "Commands run this job" card. Every spawn of a job calls this,
+/// page's "Command lines" card. Every spawn of a job calls this,
 /// through [`run_prep_tool`] or directly.
 pub(crate) fn note_command(send: &(dyn Fn(WorkerEvent) + Send + Sync), label: &str, cmd: &Command) {
     send(WorkerEvent::JobCommand {
@@ -107,7 +107,7 @@ pub(crate) struct Prep<'a> {
     pub cancel: &'a Cancel,
     pub pids: &'a Mutex<Vec<u32>>,
     /// Where to report each started tool's command line (the Encode page's
-    /// "Commands run this job" card). `None` for runs that are not part of
+    /// "Command lines" card). `None` for runs that are not part of
     /// an encode job (the Denoise page's auto-fit probe).
     pub report: Option<&'a (dyn Fn(WorkerEvent) + Send + Sync)>,
     /// Live progress of the child: every ffmpeg-style `time=<position>` stats

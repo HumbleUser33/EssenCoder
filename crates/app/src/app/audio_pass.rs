@@ -574,7 +574,7 @@ fn encode_track(
         cancel: &req.cancel,
         pids: &req.pids,
         // Every ffmpeg step of this track lands in the Encode page's
-        // "Commands run this job" card (it can run inside a video job).
+        // "Command lines" card (it can run inside a video job).
         report: Some(send),
         // The stage hooks below: set right before each child, so its
         // ffmpeg `time=` stats drive this track's live percentage.

@@ -271,8 +271,8 @@ impl EssenCoderApp {
                             "Shows the encoder command lines these settings would produce, as a \
                              snapshot of this click. Nothing is started. Files the job writes \
                              on the fly (zones, extracted HDR metadata, the grain table) show \
-                             as TBD; the exact lines of a real encode are in Commands run this \
-                             job on the Encode page. Needs a source and an output file.",
+                             as TBD; the exact lines of a real encode are in the Command \
+                             lines tab on the Encode page. Needs a source and an output file.",
                         )
                         .clicked()
                     {
@@ -353,8 +353,8 @@ impl EssenCoderApp {
                             egui::RichText::new(
                                 "Indicative - a snapshot of these settings at the click, \
                                  nothing was started. The exact command lines of a real \
-                                 encode (with the temp paths) are in the Commands run this \
-                                 job card on the Encode page.",
+                                 encode (with the temp paths) are in the Command lines \
+                                 tab on the Encode page.",
                             )
                             .weak()
                             .small(),
@@ -419,7 +419,7 @@ impl EssenCoderApp {
     /// the job runs (computed zones, extracted metadata, the grain table).
     /// Purely indicative: nothing here is fed to a spawn; the exact lines
     /// of a real job are announced through `WorkerEvent::JobCommand` into
-    /// the "Commands run this job" card. `pub(super)`: the headless tests
+    /// the "Command lines" card. `pub(super)`: the headless tests
     /// in `app.rs` pin the lines without simulating a click.
     pub(super) fn command_preview_snapshot(&self) -> Option<(Option<String>, String, Vec<String>)> {
         let source = self.encode.source.as_ref()?;
