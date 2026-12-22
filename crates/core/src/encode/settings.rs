@@ -375,6 +375,14 @@ pub struct AudioSettings {
 }
 
 impl AudioSettings {
+    /// Parse an `AudioSettings` JSON document (the `--audio-queue`
+    /// headless mode reads one). It lives in core because the app crate
+    /// deliberately does not depend on serde_json: every JSON read in
+    /// the product goes through core.
+    pub fn from_json_text(text: &str) -> Result<Self, String> {
+        serde_json::from_str(text).map_err(|e| e.to_string())
+    }
+
     /// Keep only the selections the source actually has audio tracks for:
     /// called when a probe lands, so a stale list picked on another file
     /// cannot make the mux fail on a stream that does not exist.

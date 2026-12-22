@@ -102,7 +102,7 @@ pub(crate) fn spawn_worker(
             pids: pid_slot,
             grain_pids: grain_slot,
             audio_pids: audio_pid_slot,
-            audio_slot,
+            audio_registry,
         } = run;
         let started = Instant::now();
         let log = Arc::new(JobLog::open(started));
@@ -218,55 +218,58 @@ pub(crate) fn spawn_worker(
             }
         }
 
-        // The optional Opus audio encode (Audio page "Encode to Opus"):
-        // start it NOW so the tracks cook beside the encoder - hours of
-        // video leave plenty of room for minutes of audio, and the mux
-        // mounts the finished files when both are through. When the Audio
-        // page already runs this exact pass (same source, settings,
-        // tracks), this job joins its result instead of encoding twice
-        // (one audio slot per app).
+        // The optional Opus audio encode (Audio page "Add this audio to
+        // the queue" also feeds it): the plan signature is only
+        // computable now - it depends on which chosen tracks the source
+        // really has. Ask the registry: owner -> start the pass right
+        // here beside the encoder (hours of video leave plenty of room
+        // for minutes of audio, and the mux mounts the finished files
+        // when both are through); joiner -> the mux waits for the
+        // already-running pass's result instead of cooking twice.
         let mut audio_rx: Option<std::sync::mpsc::Receiver<Result<Vec<OpusTrack>, String>>> = None;
         let mut audio_why: Option<String> = None;
-        if settings.container == Container::Mkv {
-            if let Some(slot) = &audio_slot {
-                let _ = slot; // the wait happens at the mux; nothing to start
-                send(WorkerEvent::EncodeLine(
-                    "audio: joining the Opus encode already running for these settings".to_string(),
-                ));
-            } else if let Some(info) = video.as_ref() {
-                let ffmpeg = ffprobe
-                    .as_ref()
-                    .map(|p| p.with_file_name("ffmpeg.exe"))
-                    .filter(|p| p.is_file());
-                match (ffmpeg, &settings.audio) {
-                    (Some(exe), audio) => {
-                        if let Some(req) = audio_pass::build_req(
-                            exe,
-                            &source,
-                            info,
-                            audio,
-                            cancel.clone(),
-                            audio_pid_slot.clone(),
-                        ) {
+        if settings.container == Container::Mkv && settings.audio.opus.reencode {
+            let ffmpeg = ffprobe
+                .as_ref()
+                .map(|p| p.with_file_name("ffmpeg.exe"))
+                .filter(|p| p.is_file());
+            match (ffmpeg, video.as_ref()) {
+                (Some(exe), Some(info)) => {
+                    if let Some((tracks, sig)) =
+                        audio_pass::wanted(true, &source, info, &settings.audio)
+                    {
+                        let (slot, owned) = audio_registry.claim_or_join(&sig);
+                        let (txa, rxa) = std::sync::mpsc::channel();
+                        if owned {
                             send(WorkerEvent::AudioStarted);
                             send(WorkerEvent::EncodeLine(format!(
                                 "audio: encoding {} track(s) to Opus beside the video \
-                                 (FLAC -> gain -> libopus, tracks at once)",
-                                req.tracks.len()
+                                 (FLAC -> measure -> libopus, tracks at once)",
+                                tracks.len()
                             )));
-                            let (txa, rxa) = std::sync::mpsc::channel();
+                            let req = audio_pass::AudioPassReq {
+                                ffmpeg: exe,
+                                source: source.clone(),
+                                cache_dir: essencoder_core::caches::CacheKind::Opus
+                                    .dir(&essencoder_tools::paths::data_dir()),
+                                opus: settings.audio.opus.clone(),
+                                tracks,
+                                sig: sig.clone(),
+                                cancel: cancel.clone(),
+                                pids: audio_pid_slot.clone(),
+                            };
                             let tx_ev = tx.clone();
                             let ctx_ev = ctx.clone();
                             let log_ev = log.clone();
+                            let registry = audio_registry.clone();
                             std::thread::spawn(move || {
                                 // Same contract as the worker's own `send`
-                                // above: every status line lands in the job's
-                                // log file, not only in the window. The audio
-                                // pass runs beside a video encode that can
-                                // take hours, so its per-track lines (which
-                                // step, which track, what the FLAC cost and
-                                // what removing it freed) are exactly what a
-                                // field report needs afterwards.
+                                // above: every status line lands in the
+                                // job's log file, not only in the window.
+                                // The audio pass runs beside a video
+                                // encode that can take hours, so its
+                                // per-track lines are exactly what a field
+                                // report needs afterwards.
                                 let send: Arc<dyn Fn(WorkerEvent) + Send + Sync> =
                                     Arc::new(move |ev: WorkerEvent| {
                                         match &ev {
@@ -285,37 +288,56 @@ pub(crate) fn spawn_worker(
                                     });
                                 let result = audio_pass::run(&req, send.clone());
                                 if let Err(why) = &result {
-                                    // Through `send`: the file AND the window
-                                    // (a failed audio pass must not be
-                                    // readable in the file only).
+                                    // Through `send`: the file AND the
+                                    // window (a failed audio pass must not
+                                    // be readable in the file only).
                                     send(WorkerEvent::EncodeLine(format!(
                                         "audio pass ended: {why}"
                                     )));
                                 }
-                                // The lanes listen to AudioDone to stop their
-                                // bar (the mux itself reads the mpsc result).
+                                // The lanes listen to AudioDone to stop
+                                // their bar; the registry slot hands the
+                                // files to whoever waits on this plan,
+                                // then the plan is forgotten (a re-run is
+                                // an Opus cache hit, for free).
                                 send(WorkerEvent::AudioDone(result.clone()));
+                                *slot.result.lock().unwrap() = Some(result.clone());
+                                registry.release(&sig);
                                 txa.send(result).ok();
                             });
-                            audio_rx = Some(rxa);
+                        } else {
+                            send(WorkerEvent::EncodeLine(
+                                "audio: joining the Opus encode already running for this audio"
+                                    .to_string(),
+                            ));
+                            // The mux reads one channel shape: a small
+                            // waiter relays the running pass's result.
+                            std::thread::spawn(move || loop {
+                                if let Some(r) = slot.result.lock().unwrap().clone() {
+                                    txa.send(r).ok();
+                                    break;
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(250));
+                            });
                         }
+                        audio_rx = Some(rxa);
                     }
-                    (None, audio) if audio.opus.reencode && audio.mode == AudioMode::Select => {
-                        // One statement of the fact here; the warning that
-                        // rides with the finished job (audio_why) carries
-                        // what it cost. Both in the same second used to
-                        // say the same sentence twice, in two tenses.
-                        send(WorkerEvent::EncodeLine(
-                            "audio: ffmpeg not found - the Opus encode is skipped".to_string(),
-                        ));
-                        audio_why = Some(
-                            "the Opus encode could not start (ffmpeg not found) - tracks \
-                             were copied instead"
-                                .to_string(),
-                        );
-                    }
-                    _ => {}
                 }
+                (None, Some(_)) if settings.audio.mode == AudioMode::Select => {
+                    // One statement of the fact here; the warning that
+                    // rides with the finished job (audio_why) carries
+                    // what it cost. Both in the same second used to
+                    // say the same sentence twice, in two tenses.
+                    send(WorkerEvent::EncodeLine(
+                        "audio: ffmpeg not found - the Opus encode is skipped".to_string(),
+                    ));
+                    audio_why = Some(
+                        "the Opus encode could not start (ffmpeg not found) - tracks \
+                         were copied instead"
+                            .to_string(),
+                    );
+                }
+                _ => {}
             }
         }
 
@@ -1431,7 +1453,6 @@ pub(crate) fn spawn_worker(
             dyn_hdr: &dyn_hdr,
             dyn_temps: &mut dyn_temps,
             audio_rx: &audio_rx,
-            audio_slot: audio_slot.clone(),
             ok,
             mux_target: mux_target.clone(),
             why: &mut why,

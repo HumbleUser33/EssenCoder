@@ -13,7 +13,7 @@
 //! `--index-prewarm <source>`: builds the shared LSMAS source index, for
 //! the pre-warm checks.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 pub(crate) fn run(jobs_path: &Path, cancel_after: Option<u64>, pause: Option<(f64, u64)>) -> i32 {
@@ -124,7 +124,7 @@ pub(crate) fn run(jobs_path: &Path, cancel_after: Option<u64>, pause: Option<(f6
         grain_pids,
         audio_pids,
         // The worker plans its own audio pass from the probe it runs.
-        audio_slot: None,
+        audio_registry: Arc::new(crate::app::audio_pass::AudioRegistry::default()),
     };
     // The repaint calls of the worker are harmless on a detached context
     // (nothing renders it); everything else runs exactly as in the GUI.
@@ -700,4 +700,151 @@ pub(crate) fn run_index_prewarm(source: &Path) -> i32 {
             1
         }
     }
+}
+
+/// `--audio-queue <audio-settings.json> <source...> [--audio-queue-cancel-after <secs>]`:
+/// run the Audio page's film queue (its engine, `app::audio_pass`)
+/// synchronously with no window. Each source is probed, the same `wanted`
+/// plan the page builds is queued, and the engine cooks one film at a
+/// time. Machine lines for `test-audio-encode.ps1`:
+/// `AUDIOQ entry <name> tracks=N`, `AUDIOQ skip <path>`,
+/// `AUDIOQ ok|cancelled|failed <name> [why]`, `AUDIOQ exit <code>`.
+/// Exit code: 0 all ready, 1 a failure, 2 setup error, 3 cancelled.
+pub(crate) fn run_audio_queue(
+    settings_path: &Path,
+    sources: &[PathBuf],
+    cancel_after: Option<u64>,
+) -> i32 {
+    let audio: essencoder_core::encode::AudioSettings = match std::fs::read_to_string(settings_path)
+        .map_err(|e| e.to_string())
+        .and_then(|text| {
+            essencoder_core::encode::AudioSettings::from_json_text(&text)
+                .map_err(|e| format!("{}: {e}", settings_path.display()))
+        }) {
+        Ok(audio) => audio,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return 2;
+        }
+    };
+    let manifest =
+        match essencoder_core::ToolManifest::load(&essencoder_tools::paths::manifest_path()) {
+            Ok(manifest) => manifest,
+            Err(err) => {
+                eprintln!("error: loading the tool manifest: {err}");
+                return 2;
+            }
+        };
+    let tools_dir = essencoder_tools::paths::tools_dir();
+    let bin = |id: &str, name: &str| essencoder_tools::binary_path(&manifest, &tools_dir, id, name);
+    let (Some(ffprobe), Some(ffmpeg)) = (
+        bin("ffmpeg", "bin/ffprobe.exe"),
+        bin("ffmpeg", "bin/ffmpeg.exe"),
+    ) else {
+        eprintln!("error: ffmpeg/ffprobe not found - install them with the Tools page first");
+        return 2;
+    };
+    let cache_dir =
+        essencoder_core::caches::CacheKind::Opus.dir(&essencoder_tools::paths::data_dir());
+    let inner = Arc::new(Mutex::new(crate::app::audio_pass::QueueInner::default()));
+    for src in sources {
+        // The probe and vspipe-style children run with this folder as a
+        // relative anchor nowhere - but the queue's log lines and cache
+        // keys are path identities, so make them absolute like the GUI's.
+        let src = if src.is_relative() {
+            std::env::current_dir().unwrap_or_default().join(src)
+        } else {
+            src.clone()
+        };
+        let info = match crate::app::probe_ffprobe(&ffprobe, &src) {
+            Ok(info) => info,
+            Err(err) => {
+                eprintln!("error: probing {}: {err}", src.display());
+                return 2;
+            }
+        };
+        let name = src
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| src.display().to_string());
+        let Some((tracks, sig)) = crate::app::audio_pass::wanted(true, &src, &info, &audio) else {
+            println!("AUDIOQ skip {} (nothing to encode)", src.display());
+            continue;
+        };
+        println!("AUDIOQ entry {name} tracks={}", tracks.len());
+        let mut q = inner.lock().unwrap();
+        let id = q.entries.len() as u64 + 1;
+        q.entries.push(crate::app::audio_pass::AudioQueueEntry {
+            id,
+            name,
+            source: src.clone(),
+            ffmpeg: ffmpeg.clone(),
+            cache_dir: cache_dir.clone(),
+            opus: audio.opus.clone(),
+            tracks,
+            sig,
+            cancel: Arc::new(essencoder_runner::Cancel::new()),
+            pids: Arc::new(Mutex::new(Vec::new())),
+            state: crate::app::audio_pass::EntryState::Waiting,
+        });
+    }
+    if inner.lock().unwrap().entries.is_empty() {
+        println!("AUDIOQ exit 0 (empty)");
+        return 0;
+    }
+    if let Some(secs) = cancel_after {
+        // Stop the queue the way the page's Stop button does, N seconds in:
+        // the running entry's flag + children (test-audio-encode's cancel
+        // section: no orphan ffmpeg, no half FLAC left behind).
+        let inner2 = inner.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(secs));
+            let pids: Vec<u32> = {
+                let mut pids = Vec::new();
+                if let Ok(mut q) = inner2.lock() {
+                    for e in q.entries.iter_mut() {
+                        if e.state == crate::app::audio_pass::EntryState::Running {
+                            e.cancel.signal();
+                            if let Ok(mut v) = e.pids.lock() {
+                                pids.append(&mut *v);
+                            }
+                        }
+                    }
+                }
+                pids
+            };
+            for pid in pids {
+                let _ = essencoder_runner::kill_pid(pid);
+            }
+        });
+    }
+    inner.lock().unwrap().alive = true;
+    let send: Arc<dyn Fn(crate::app::WorkerEvent) + Send + Sync> = Arc::new(|ev| {
+        if let crate::app::WorkerEvent::EncodeLine(line) = ev {
+            println!("{line}");
+        }
+    });
+    let registry = Arc::new(crate::app::audio_pass::AudioRegistry::default());
+    crate::app::audio_pass::engine_pump(&inner, &registry, &send, &crate::app::audio_pass::run);
+    let mut code = 0;
+    for e in inner.lock().unwrap().entries.iter() {
+        match &e.state {
+            crate::app::audio_pass::EntryState::Done => println!("AUDIOQ ok {}", e.name),
+            crate::app::audio_pass::EntryState::Cancelled => {
+                println!("AUDIOQ cancelled {}", e.name);
+                code = code.max(3);
+            }
+            crate::app::audio_pass::EntryState::Failed(why) => {
+                println!("AUDIOQ failed {} {why}", e.name);
+                code = 1;
+            }
+            crate::app::audio_pass::EntryState::Waiting
+            | crate::app::audio_pass::EntryState::Running => {
+                println!("AUDIOQ stuck {}", e.name);
+                code = 1;
+            }
+        }
+    }
+    println!("AUDIOQ exit {code}");
+    code
 }

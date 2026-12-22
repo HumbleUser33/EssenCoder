@@ -19,8 +19,10 @@ const OPUS_FRAMES: [f64; 6] = [2.5, 5.0, 10.0, 20.0, 40.0, 60.0];
 impl EssenCoderApp {
     pub(super) fn audio_tab(&mut self, ui: &mut egui::Ui) {
         // Deferred actions (executed after the widgets, no borrow conflicts).
-        let mut want_start = false;
-        let mut want_cancel = false;
+        let rows = self.audio_queue_rows();
+        let mut want_add = false;
+        let mut want_stop = false;
+        let mut want_remove: Vec<u64> = Vec::new();
         let ctx = ui.ctx().clone();
         egui::ScrollArea::vertical()
             .id_salt("audio_scroll")
@@ -131,29 +133,36 @@ impl EssenCoderApp {
                     ui,
                     a,
                     &self.encode.audio_pass,
-                    &mut want_start,
-                    &mut want_cancel,
+                    &rows,
+                    &mut want_add,
+                    &mut want_stop,
+                    &mut want_remove,
                 );
             });
-        if want_start {
-            self.start_audio_pass(&ctx);
+        if want_add {
+            self.enqueue_audio(&ctx);
         }
-        if want_cancel {
-            self.cancel_audio_pass();
+        if want_stop {
+            self.stop_audio_queue();
+        }
+        for id in want_remove {
+            self.remove_audio_entry(id);
         }
     }
 }
 
 /// The "Encode to Opus" block: only meaningful (and shown) in Select
 /// mode. All values live on `OpusSettings` (serde defaults), so profiles
-/// and queue files carry them like every other setting. `want_start` /
-/// `want_cancel` collect the deferred button presses of the pass itself.
+/// and queue files carry them like every other setting. The button feeds
+/// the film queue (`audio_pass`'s engine); `rows` is that queue.
 fn opus_section_ui(
     ui: &mut egui::Ui,
     a: &mut essencoder_core::encode::AudioSettings,
     st: &super::audio_pass::AudioPassState,
-    want_start: &mut bool,
-    want_cancel: &mut bool,
+    rows: &[super::audio_pass::AudioQueueRow],
+    want_add: &mut bool,
+    want_stop: &mut bool,
+    want_remove: &mut Vec<u64>,
 ) {
     ui.separator();
     ui.checkbox(&mut a.opus.reencode, "Encode chosen tracks to Opus")
@@ -403,33 +412,41 @@ fn opus_section_ui(
                 );
             ui.end_row();
         });
-    // The pass itself: start it here so it cooks while the crop, denoise
-    // and encoder settings are still being worked on; the finished files
-    // are picked up by the mux (or a job started meanwhile, or a later
-    // run through the cache).
+    // The queue: one button puts this film's plan in it, and the engine
+    // cooks one film at a time beside everything else the pages do. The
+    // finished files land in the cache, where the mux - and every later
+    // encode of this film - finds them.
     ui.add_space(8.0);
     ui.horizontal(|ui| {
-        ui.add_enabled_ui(!st.running, |ui| {
-            if ui
-                // The one action of this block.
-                .add(theme::primary_button(
-                    format!("{} Encode to Opus now", theme::icon::PLAY),
-                    !st.running,
-                ))
-                .on_hover_text(
-                    "Runs the encode for the chosen tracks right away (FLAC copy -> measure \
-                     ->\nOpus with the gain), beside whatever else you do on the pages. \
-                     Already cached\ntracks are reused.\nA video encode started afterwards \
-                     uses these files - or runs the same pass\nitself if you never click this \
-                     button.",
-                )
-                .clicked()
-            {
-                *want_start = true;
-            }
-        });
-        if st.running && ui.button("Cancel").clicked() {
-            *want_cancel = true;
+        if ui
+            .add(theme::primary_button(
+                format!("{} Add this audio to the queue", theme::icon::PLUS_CIRCLE),
+                true,
+            ))
+            .on_hover_text(
+                "Queues the Opus encode of the chosen tracks with the settings on this page\n\
+                 (a snapshot at this click - moving the sliders afterwards does not change\n\
+                 the queued plan; add the film again to queue the new one).\n\
+                 Finished files go to data/opuscache, where every later encode of this film\n\
+                 finds them. The queue itself is not saved: closing EssenCoder drops the\n\
+                 waiting entries (finished files stay).",
+            )
+            .clicked()
+        {
+            *want_add = true;
+        }
+        if ui
+            .button("Stop queue")
+            .on_hover_text(
+                "Cancel the film being encoded now (its children die right away) and drop\n\
+                 every waiting entry. Finished files stay in the cache.",
+            )
+            .clicked()
+        {
+            *want_stop = true;
+        }
+        if let Some(note) = &st.note {
+            ui.weak(note);
         }
         // The two codec facts used to be text rows inside the grid (0.6.0
         // field report: they overflowed their column). Nothing changes on
@@ -440,24 +457,81 @@ fn opus_section_ui(
              44.1 kHz track becomes 48 kHz, the codec's rate.",
         );
     });
-    if st.running {
-        super::progress_ui::audio_progress_ui(
-            ui,
-            st.done,
-            st.total,
-            st.progress,
-            &st.label,
-            Some(340.0),
-        );
-    } else if let Some(err) = &st.error {
-        ui.colored_label(theme::danger(), format!("audio encode failed: {err}"));
-    } else if !st.ready.is_empty() {
-        ui.colored_label(
-            theme::ok(),
-            format!(
-                "Opus ready: {} track(s) - the mux will mount them",
-                st.ready.len()
-            ),
-        );
+    // The sentence the queue must never let you wonder about (user rule):
+    // audio you do not queue here is not forgotten - it is the job's own.
+    ui.weak(
+        "Audio you do not queue is never lost: a video encode of this film encodes the \
+         chosen tracks itself while it runs, and any later encode reuses finished files \
+         from the cache.",
+    );
+    if let Some(err) = &st.error {
+        ui.colored_label(theme::danger(), format!("audio: {err}"));
+    }
+    // The queue card: one row per film, the running one with its bar.
+    if rows.is_empty() {
+        ui.weak("Audio queue: empty.");
+    } else {
+        theme::card(ui, |ui| {
+            ui.horizontal(|ui| {
+                theme::section_header(ui, "Audio queue");
+                if rows
+                    .iter()
+                    .any(|r| r.state == super::audio_pass::EntryState::Running)
+                {
+                    ui.weak("encoding one film at a time");
+                }
+            });
+            if let Some(label) = &st.q_label {
+                super::progress_ui::audio_progress_ui(
+                    ui,
+                    st.q_done,
+                    st.q_total,
+                    st.q_progress,
+                    label,
+                    Some(340.0),
+                );
+            }
+            for r in rows {
+                ui.horizontal(|ui| {
+                    let (word, color) = match &r.state {
+                        super::audio_pass::EntryState::Waiting => {
+                            (String::new(), theme::muted_text())
+                        }
+                        super::audio_pass::EntryState::Running => {
+                            ("encoding...".to_string(), theme::info())
+                        }
+                        super::audio_pass::EntryState::Done => ("ready".to_string(), theme::ok()),
+                        super::audio_pass::EntryState::Cancelled => {
+                            ("cancelled".to_string(), theme::muted_text())
+                        }
+                        super::audio_pass::EntryState::Failed(why) => {
+                            (format!("failed: {why}"), theme::danger())
+                        }
+                    };
+                    let mut label = format!("{}  ({} track(s))", r.name, r.tracks);
+                    if !word.is_empty() {
+                        label.push_str("  ");
+                        label.push_str(&word);
+                    }
+                    ui.label(egui::RichText::new(label).color(color).strong())
+                        .on_hover_text(format!(
+                            "{}\nThe plan was taken when the entry was added; changing this \
+                         page afterwards does not move it.",
+                            r.source.display()
+                        ));
+                    if ui
+                        .small_button("x")
+                        .on_hover_text(if r.state == super::audio_pass::EntryState::Running {
+                            "Cancel this film (its children die; the queue moves on)."
+                        } else {
+                            "Remove this row."
+                        })
+                        .clicked()
+                    {
+                        want_remove.push(r.id);
+                    }
+                });
+            }
+        });
     }
 }

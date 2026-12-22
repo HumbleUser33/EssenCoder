@@ -53,6 +53,10 @@ fn main() -> eframe::Result {
         println!("  EssenCoder.exe --index-prewarm <file>");
         println!("      build the shared LSMAS source index (the Video page's");
         println!("      background pre-warm) with no window - for the test scripts");
+        println!("  EssenCoder.exe --audio-queue <audio.json> <file...>");
+        println!("      [--audio-queue-cancel-after <secs>]");
+        println!("      run the Audio page's Opus film queue with no window, one");
+        println!("      film at a time - prints AUDIOQ ... lines (test scripts)");
         std::process::exit(0);
     }
 
@@ -167,6 +171,37 @@ fn main() -> eframe::Result {
             std::process::exit(2);
         };
         std::process::exit(headless::run_index_prewarm(Path::new(path)));
+    }
+
+    // `--audio-queue <audio-settings.json> <source...> [--audio-queue-cancel-after <secs>]`:
+    // run the Audio page's Opus film queue with no window - the engine,
+    // one film at a time (for the end-to-end scripts; prints AUDIOQ ...).
+    if let Some(pos) = args.iter().position(|arg| arg == "--audio-queue") {
+        let Some(path) = args.get(pos + 1) else {
+            eprintln!("usage: EssenCoder --audio-queue <audio-settings.json> <source...>");
+            std::process::exit(2);
+        };
+        let mut sources: Vec<std::path::PathBuf> = Vec::new();
+        let mut cancel_after = None;
+        let mut i = pos + 2;
+        while i < args.len() {
+            if args[i] == "--audio-queue-cancel-after" {
+                cancel_after = args.get(i + 1).and_then(|v| v.parse::<u64>().ok());
+                i += 2;
+                continue;
+            }
+            sources.push(std::path::PathBuf::from(&args[i]));
+            i += 1;
+        }
+        if sources.is_empty() {
+            eprintln!("usage: EssenCoder --audio-queue <audio-settings.json> <source...>");
+            std::process::exit(2);
+        }
+        std::process::exit(headless::run_audio_queue(
+            Path::new(path),
+            &sources,
+            cancel_after,
+        ));
     }
 
     // `--page <name>`: which sidebar page to open on (see Section::from_name).

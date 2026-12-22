@@ -1,6 +1,6 @@
 //! Application state, worker-thread plumbing and the sidebar navigation.
 
-mod audio_pass;
+pub(crate) mod audio_pass;
 mod audio_tab;
 mod autofit_pass;
 mod av1_tab;
@@ -141,6 +141,14 @@ pub enum WorkerEvent {
     AudioStarted,
     /// The audio pass ended: the finished tracks (cache paths), or why not.
     AudioDone(Result<Vec<audio_pass::OpusTrack>, String>),
+    /// One tick of the **queue** engine's running pass (the Audio page
+    /// card's bar only - a video job's own lane uses `AudioProgress`).
+    AudioQueueTick {
+        done: usize,
+        total: usize,
+        progress: f64,
+        label: String,
+    },
 }
 
 /// Left-sidebar pages, in pipeline order: tools first, then the source and
@@ -301,9 +309,11 @@ pub struct EssenCoderApp {
     /// start is waiting or an encode runs); flipped only on transitions.
     keep_awake: bool,
     /// The X was clicked while work ran: the confirmation dialog is open,
-    /// the window close has been cancelled, and the value is the line that
-    /// names the work (see `close_guard` / `running_work`).
-    confirm_close: Option<&'static str>,
+    /// the window close has been cancelled, and the value is the line the
+    /// dialog names the work with ("An encode is running", "The audio
+    /// queue is running (2 film(s) left)") - a `String` because the
+    /// queue sentence carries a count (see `close_guard` / `running_work`).
+    confirm_close: Option<String>,
     /// A download nothing could vouch for: `(plan, sha256)`, kept on disk so
     /// confirming installs it without downloading again (see `pins`).
     pending_fingerprint: Option<(UpdatePlan, String)>,
@@ -801,6 +811,18 @@ impl EssenCoderApp {
                 } => {
                     self.handle_audio_progress(done, total, progress, label);
                 }
+                WorkerEvent::AudioQueueTick {
+                    done,
+                    total,
+                    progress,
+                    label,
+                } => {
+                    let st = &mut self.encode.audio_pass;
+                    st.q_label = (!label.is_empty()).then_some(label);
+                    st.q_done = done;
+                    st.q_total = total;
+                    st.q_progress = progress;
+                }
                 WorkerEvent::AudioStarted => self.handle_audio_started(),
                 WorkerEvent::AudioDone(result) => self.handle_audio_done(result),
                 WorkerEvent::EncodeLine(line) => self.encode.push_line(line),
@@ -935,21 +957,26 @@ impl EssenCoderApp {
     }
 
     /// What is running right now, in the few words the close dialog needs,
-    /// or `None` when the app is idle. The audio encode (the Audio page's
-    /// button, or a job's own pass beside the encoder) and the film analysis
-    /// are real work too: minutes of children, lost silently if the window
-    /// just vanished.
-    fn running_work(&self) -> Option<&'static str> {
+    /// or `None` when the app is idle. The audio encode (a job's own pass
+    /// beside the encoder), the audio QUEUE - waiting entries included,
+    /// they die silently with the window - and the film analysis are real
+    /// work too: minutes of children, lost without a word.
+    fn running_work(&self) -> Option<String> {
         if self.encode.running {
-            Some("An encode is running")
+            Some("An encode is running".to_string())
         } else if self.queue.running_id.is_some() {
-            Some("A queue job is running")
-        } else if self.encode.audio_pass.running {
-            Some("The audio encode is running")
-        } else if self.encode.autofit.running {
-            Some("The film analysis is running")
+            Some("A queue job is running".to_string())
         } else {
-            None
+            let left = self.audio_queue_pending();
+            if left > 0 {
+                Some(format!("The audio queue is running ({left} film(s) left)"))
+            } else if self.encode.audio_pass.running {
+                Some("The audio encode is running".to_string())
+            } else if self.encode.autofit.running {
+                Some("The film analysis is running".to_string())
+            } else {
+                None
+            }
         }
     }
 
@@ -974,7 +1001,7 @@ impl EssenCoderApp {
     /// can draw it without a `Frame`.
     fn close_confirm_ui(&mut self, ctx: &egui::Context) {
         let mut quit = false;
-        let Some(what) = self.confirm_close else {
+        let Some(what) = self.confirm_close.clone() else {
             return;
         };
         egui::Window::new(theme::heading("Work in progress"))
@@ -1006,7 +1033,7 @@ impl EssenCoderApp {
             // no orphan encoder keeps running after the window is gone.
             self.cancel_encode();
             self.cancel_queue();
-            self.cancel_audio_pass();
+            self.stop_audio_queue();
             self.cancel_autofit();
             self.push_log("quit with work running - children stopped");
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -2073,16 +2100,32 @@ mod tests {
     /// exactly like eframe's `logic` pass does.
     #[test]
     fn close_x_while_encoding_cancels_and_opens_the_dialog() {
-        for (running, queue_job, audio, analysis, name) in [
-            (true, false, false, false, "Encode-tab run"),
-            (false, true, false, false, "queue job"),
-            (false, false, true, false, "audio encode on the Audio page"),
+        for (running, queue_job, audio, analysis, audio_q, name) in [
+            (true, false, false, false, false, "Encode-tab run"),
+            (false, true, false, false, false, "queue job"),
+            (
+                false,
+                false,
+                true,
+                false,
+                false,
+                "audio encode on the Audio page",
+            ),
             (
                 false,
                 false,
                 false,
                 true,
+                false,
                 "film analysis on the Denoise page",
+            ),
+            (
+                false,
+                false,
+                false,
+                false,
+                true,
+                "audio queue with waiting entries",
             ),
         ] {
             let mut app = EssenCoderApp::default();
@@ -2092,6 +2135,19 @@ mod tests {
             }
             app.encode.audio_pass.running = audio;
             app.encode.autofit.running = analysis;
+            if audio_q {
+                app.encode
+                    .audio_queue
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .entries
+                    .push(audio_pass::test_entry(
+                        "A",
+                        "s1",
+                        audio_pass::EntryState::Waiting,
+                    ));
+            }
             let ctx = crate::theme::test_context();
             let mut input = egui::RawInput::default();
             input
@@ -2106,8 +2162,57 @@ mod tests {
                 .get(&egui::ViewportId::ROOT)
                 .is_some_and(|cmds| cmds.contains(&egui::ViewportCommand::CancelClose));
             assert!(cancelled, "{name}: the close must be cancelled");
-            assert!(app.confirm_close.is_some(), "{name}: the dialog must open");
+            let msg = app.confirm_close.expect("{name}: the dialog must open");
+            if audio_q {
+                // The user's rule: the queue (waiting entries included)
+                // names itself in the dialog, with what is still left.
+                assert!(msg.contains("audio queue"), "{name}: {msg}");
+                assert!(msg.contains("1"), "{name}: the count must show: {msg}");
+            }
         }
+    }
+
+    /// "Stop queue" (and the dialog's Quit anyway, which calls it): the
+    /// running entry's flag is raised and every waiting entry is dropped -
+    /// nothing stays pending behind a stopped queue.
+    #[test]
+    fn stop_audio_queue_cancels_running_and_waiting() {
+        let mut app = EssenCoderApp::default();
+        {
+            let mut q = app.encode.audio_queue.inner.lock().unwrap();
+            q.entries.push(audio_pass::test_entry(
+                "A",
+                "s1",
+                audio_pass::EntryState::Running,
+            ));
+            q.entries.push(audio_pass::test_entry(
+                "B",
+                "s2",
+                audio_pass::EntryState::Waiting,
+            ));
+            q.entries.push(audio_pass::test_entry(
+                "C",
+                "s3",
+                audio_pass::EntryState::Done,
+            ));
+        }
+        app.stop_audio_queue();
+        let q = app.encode.audio_queue.inner.lock().unwrap();
+        assert_eq!(
+            q.entries
+                .iter()
+                .map(|e| e.state.clone())
+                .collect::<Vec<_>>(),
+            vec![
+                audio_pass::EntryState::Running, // the engine records the cancel when the pass stops
+                audio_pass::EntryState::Cancelled,
+                audio_pass::EntryState::Done, // finished rows stay for the user
+            ]
+        );
+        assert!(
+            q.entries[0].cancel.is_cancelled(),
+            "the running entry was signalled"
+        );
     }
 
     /// With nothing running, X closes straight away: no CancelClose, no
@@ -2138,7 +2243,7 @@ mod tests {
     fn close_confirm_dialog_renders() {
         let mut app = EssenCoderApp::default();
         app.encode.running = true;
-        app.confirm_close = Some("An encode is running");
+        app.confirm_close = Some("An encode is running".to_string());
         let ctx = crate::theme::test_context();
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let ctx = ui.ctx().clone();

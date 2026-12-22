@@ -19,13 +19,17 @@
 //! them instantly. Tracks that already are Opus are never re-encoded
 //! (lossy over lossy); the mux simply copies them.
 //!
-//! One audio slot per app: the Audio page button starts a pass, and a
-//! video job whose plan matches the running pass *attaches* to its shared
-//! result instead of duplicating the work.
+//! The Audio page button queues a film's plan; the queue engine cooks one
+//! film at a time (its tracks cook up to four at once inside one pass).
+//! Every running pass announces itself in the [`AudioRegistry`] by plan
+//! signature: whoever asks for the same plan - a video job starting, a
+//! queue entry - joins the running pass instead of encoding the tracks a
+//! second time.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use eframe::egui;
@@ -95,8 +99,9 @@ pub(crate) struct AudioPassReq {
 /// mode, WebM container, or every chosen track already is Opus), with
 /// the pass signature: the source path + one per-track cache signature.
 /// Two requests with the same signature describe the same finished
-/// files - that is what lets a video job attach to a running page pass.
-fn wanted(
+/// files - that is what lets a video job join a running pass (the one
+/// registry key: the queue engine and the worker both ask here).
+pub(crate) fn wanted(
     mkv: bool,
     source: &Path,
     info: &VideoInfo,
@@ -146,21 +151,9 @@ fn wanted(
     Some((tracks, sig))
 }
 
-/// The signature of the pass these settings describe (None = nothing to
-/// encode). The GUI uses it to decide whether a job can attach to the
-/// running page pass; the worker builds the real plan with the same
-/// [`wanted`] code, so the two can never drift apart.
-pub(crate) fn audio_sig_for(
-    mkv: bool,
-    source: &Path,
-    info: &VideoInfo,
-    audio: &AudioSettings,
-) -> Option<String> {
-    wanted(mkv, source, info, audio).map(|(_, sig)| sig)
-}
-
-/// The result handoff between a page pass and the video jobs that attach
-/// to it: written once by the pass thread, polled by the job at mux time.
+/// The result handoff between a running pass and whoever joins it (a
+/// video job, a queue entry): written once by the pass thread, polled by
+/// the joiners - at mux time for a job.
 #[derive(Default)]
 pub(crate) struct AudioSlot {
     /// The pass identity (the same string a job computes for itself).
@@ -169,9 +162,39 @@ pub(crate) struct AudioSlot {
     pub result: Mutex<Option<Result<Vec<OpusTrack>, String>>>,
 }
 
-impl AudioSlot {
-    pub(crate) fn sig_matches(&self, sig: &str) -> bool {
-        self.sig.lock().is_ok_and(|g| g.as_deref() == Some(sig))
+/// Passes running right now, keyed by plan signature: a video job that
+/// wants an Opus pass asks here first and joins the running pass instead
+/// of encoding the same tracks twice. An owner claims before running and
+/// releases after writing the slot's result, so the map never holds a
+/// finished answer a newcomer could mistake for work to wait on.
+#[derive(Default)]
+pub(crate) struct AudioRegistry {
+    slots: Mutex<HashMap<String, Arc<AudioSlot>>>,
+}
+
+impl AudioRegistry {
+    /// The slot for `sig`: `(slot, true)` = nobody ran this plan, the
+    /// caller owns the pass (run it, write `slot.result`, then
+    /// [`release`][Self::release]); `(slot, false)` = a pass is running,
+    /// wait on `slot.result`.
+    pub(crate) fn claim_or_join(&self, sig: &str) -> (Arc<AudioSlot>, bool) {
+        let mut map = self.slots.lock().unwrap();
+        if let Some(slot) = map.get(sig) {
+            return (slot.clone(), false);
+        }
+        let slot = Arc::new(AudioSlot::default());
+        *slot.sig.lock().unwrap() = Some(sig.to_string());
+        map.insert(sig.to_string(), slot.clone());
+        (slot, true)
+    }
+
+    /// Forget a finished plan (its result stays with whoever holds the
+    /// slot): the next request re-runs - the Opus cache answers that as a
+    /// hit, for free.
+    pub(crate) fn release(&self, sig: &str) {
+        if let Ok(mut map) = self.slots.lock() {
+            map.remove(sig);
+        }
     }
 }
 
@@ -830,9 +853,12 @@ pub(crate) fn opus_mounts<'a>(
     out
 }
 
-/// UI state of the Audio page's own pass. The pid slot belongs to the
-/// page (the job's inline pass uses the EncodeRun's slot); the shared
-/// slot hands the result to any video job that attaches.
+/// UI state of the Opus audio work - display only, never authoritative:
+/// `running`/`done`/... is the Encode-page lane of a **video job's** own
+/// pass, `q_*` is the Audio page card's bar for the running **queue**
+/// entry, `error` the last refusal or failure, `note` a one-line answer
+/// to the Add button. The work itself lives in [`AudioQueueState`] and
+/// the worker threads.
 #[derive(Default)]
 pub(crate) struct AudioPassState {
     pub running: bool,
@@ -844,15 +870,236 @@ pub(crate) struct AudioPassState {
     pub progress: f64,
     pub label: String,
     pub error: Option<String>,
-    /// Finished tracks of the last pass (page or job - the mux reads
-    /// them again from the cache, this is display state).
-    pub ready: Vec<OpusTrack>,
+    /// The running queue entry's live bar (`None` = idle: no tick, or
+    /// the entry just ended and the engine sent the empty label).
+    pub q_label: Option<String>,
+    pub q_progress: f64,
+    pub q_done: usize,
+    pub q_total: usize,
+    /// Muted one-liner beside the Add button ("already in the queue").
+    pub note: Option<String>,
+}
+
+/// One film waiting for (or getting) its Opus pass on the Audio page's
+/// queue. The plan is the SNAPSHOT taken at Add time: page settings
+/// changed afterwards never move a queued pass (the row's tooltip says
+/// so) - add the film again to queue the new plan. The entry never reads
+/// GUI state; the engine thread builds the [`AudioPassReq`] from it.
+pub(crate) struct AudioQueueEntry {
+    pub id: u64,
+    /// File name for the row (the tooltip carries the full path).
+    pub name: String,
+    pub source: PathBuf,
+    pub ffmpeg: PathBuf,
+    pub cache_dir: PathBuf,
+    pub opus: OpusSettings,
+    pub tracks: Vec<AudioPassTrack>,
+    pub sig: String,
     pub cancel: Arc<essencoder_runner::Cancel>,
     pub pids: Arc<Mutex<Vec<u32>>>,
-    /// The running page pass's hand-off slot (cleared when it ends).
-    pub shared: Option<Arc<AudioSlot>>,
-    /// Signature of the running pass (attach key).
-    pub sig: String,
+    pub state: EntryState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum EntryState {
+    Waiting,
+    Running,
+    Done,
+    Cancelled,
+    Failed(String),
+}
+
+/// The queue rows + the engine-alive flag, under one mutex. That single
+/// lock is what makes the race-free handshake: the Add path decides
+/// "engine idle, I spawn it" while holding it, and the engine clears the
+/// flag while holding it when it finds nothing left - an entry can never
+/// be stranded with no engine.
+#[derive(Default)]
+pub(crate) struct QueueInner {
+    pub entries: Vec<AudioQueueEntry>,
+    pub alive: bool,
+}
+
+/// `EncodeState`'s handle to the queue (the engine thread and the GUI
+/// share the same `Arc`). Not persisted: closing EssenCoder drops the
+/// queue - finished files stay in the Opus cache, that is what lasts.
+#[derive(Default)]
+pub(crate) struct AudioQueueState {
+    pub inner: Arc<Mutex<QueueInner>>,
+}
+
+/// A queue row as the card draws it (one lock per frame, no borrow of
+/// the app state held across the widgets).
+#[derive(Clone)]
+pub(crate) struct AudioQueueRow {
+    pub id: u64,
+    pub name: String,
+    pub source: PathBuf,
+    pub tracks: usize,
+    pub state: EntryState,
+}
+
+static NEXT_QUEUE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// A queue entry in a chosen state (close-guard tests + the engine's own
+/// tests: only the fields the engine reads carry real values).
+#[cfg(test)]
+pub(crate) fn test_entry(name: &str, sig: &str, state: EntryState) -> AudioQueueEntry {
+    AudioQueueEntry {
+        id: NEXT_QUEUE_ID.fetch_add(1, Ordering::Relaxed),
+        name: name.to_string(),
+        source: PathBuf::from(format!("C:\\movies\\{name}.mkv")),
+        ffmpeg: PathBuf::from("ffmpeg.exe"),
+        cache_dir: PathBuf::from("cache"),
+        opus: OpusSettings::default(),
+        tracks: vec![AudioPassTrack {
+            stream_index: 1,
+            channels: Some(2),
+            language: None,
+            title: None,
+            duration_secs: None,
+        }],
+        sig: sig.to_string(),
+        cancel: Arc::new(essencoder_runner::Cancel::new()),
+        pids: Arc::new(Mutex::new(Vec::new())),
+        state,
+    }
+}
+
+/// What the engine calls to cook one film's pass: the real [`run`] in the
+/// app, a fake in the unit tests.
+type PassRunner = dyn Fn(&AudioPassReq, Arc<dyn Fn(WorkerEvent) + Send + Sync>) -> Result<Vec<OpusTrack>, String>
+    + Send
+    + Sync;
+
+/// The queue engine: walk the entries, one pass at a time (a pass cooks
+/// up to [`MAX_AUDIO_JOBS`] tracks in parallel already - two films at
+/// once would only steal cores from each other and from a video encode,
+/// never finish sooner). `run_pass` is the real pass ([`run`]) in the
+/// app and a fake in tests. The thread ends when nothing is Waiting,
+/// clearing `alive` under the very lock the Add path uses.
+pub(crate) fn engine_pump(
+    inner: &Arc<Mutex<QueueInner>>,
+    registry: &Arc<AudioRegistry>,
+    send: &Arc<dyn Fn(WorkerEvent) + Send + Sync>,
+    run_pass: &PassRunner,
+) {
+    loop {
+        // Claim the next entry - or clear `alive` and end, in the same
+        // lock critical section (see `QueueInner`).
+        let (id, name, req) = {
+            let Ok(mut q) = inner.lock() else { return };
+            match q
+                .entries
+                .iter_mut()
+                .find(|e| e.state == EntryState::Waiting)
+            {
+                Some(e) => {
+                    e.state = EntryState::Running;
+                    (
+                        e.id,
+                        e.name.clone(),
+                        AudioPassReq {
+                            ffmpeg: e.ffmpeg.clone(),
+                            source: e.source.clone(),
+                            cache_dir: e.cache_dir.clone(),
+                            opus: e.opus.clone(),
+                            tracks: e.tracks.clone(),
+                            sig: e.sig.clone(),
+                            cancel: e.cancel.clone(),
+                            pids: e.pids.clone(),
+                        },
+                    )
+                }
+                None => {
+                    q.alive = false;
+                    return;
+                }
+            }
+        };
+        send(WorkerEvent::EncodeLine(format!(
+            "audio queue: {name} ({} track(s))",
+            req.tracks.len()
+        )));
+        send(WorkerEvent::AudioQueueTick {
+            done: 0,
+            total: 0,
+            progress: 0.0,
+            label: "starting...".to_string(),
+        });
+        // Re-label the pass's own events into the queue card's form: the
+        // Encode-page lane of a video job and this card must never show
+        // each other's work. AudioStarted / AudioDone are swallowed - the
+        // engine reports the outcome itself (row state + log line).
+        let q_send: Arc<dyn Fn(WorkerEvent) + Send + Sync> = {
+            let send = send.clone();
+            Arc::new(move |ev| match ev {
+                WorkerEvent::AudioProgress {
+                    done,
+                    total,
+                    progress,
+                    label,
+                } => send(WorkerEvent::AudioQueueTick {
+                    done,
+                    total,
+                    progress,
+                    label,
+                }),
+                WorkerEvent::AudioStarted | WorkerEvent::AudioDone(_) => {}
+                other => send(other),
+            })
+        };
+        let (slot, owned) = registry.claim_or_join(&req.sig);
+        let result = if owned {
+            let r = run_pass(&req, q_send);
+            *slot.result.lock().unwrap() = Some(r.clone());
+            registry.release(&req.sig);
+            r
+        } else {
+            // The same plan is being encoded right now (a video job's own
+            // pass started before this entry got its turn): wait for its
+            // result instead of cooking the tracks a second time.
+            send(WorkerEvent::EncodeLine(
+                "audio queue: joining the encode already running for this audio".to_string(),
+            ));
+            loop {
+                if let Some(r) = slot.result.lock().unwrap().clone() {
+                    break r;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+        };
+        // Record the outcome (the row can have been removed meanwhile -
+        // then there is nothing to update and the loop simply moves on).
+        if let Ok(mut q) = inner.lock() {
+            if let Some(e) = q.entries.iter_mut().find(|e| e.id == id) {
+                e.state = match &result {
+                    Ok(_) => EntryState::Done,
+                    Err(why) if why == "cancelled" => EntryState::Cancelled,
+                    Err(why) => EntryState::Failed(why.clone()),
+                };
+            }
+        }
+        match &result {
+            Ok(tracks) => send(WorkerEvent::EncodeLine(format!(
+                "audio queue: {name} ready ({} file(s))",
+                tracks.len()
+            ))),
+            Err(why) if why == "cancelled" => send(WorkerEvent::EncodeLine(format!(
+                "audio queue: {name} cancelled"
+            ))),
+            Err(why) => send(WorkerEvent::EncodeLine(format!(
+                "audio queue: {name} failed: {why}"
+            ))),
+        }
+        // The card's bar stops between entries (the empty label ends it).
+        send(WorkerEvent::AudioQueueTick {
+            done: 0,
+            total: 0,
+            progress: 0.0,
+            label: String::new(),
+        });
+    }
 }
 
 impl EssenCoderApp {
@@ -897,14 +1144,14 @@ impl EssenCoderApp {
         out
     }
 
-    /// Start the Audio page pass on its own thread. Tools and settings
-    /// are captured now; the thread touches no GUI state.
-    pub(super) fn start_audio_pass(&mut self, ctx: &egui::Context) {
+    /// The Audio page's "Add this audio to the queue": snapshot the open
+    /// film's chosen tracks + Opus settings into one entry, and start the
+    /// engine when it is idle. Adding the same plan twice is a no-op
+    /// (muted note), and the entry never reads the page again.
+    pub(super) fn enqueue_audio(&mut self, ctx: &egui::Context) {
         let st = &mut self.encode.audio_pass;
-        if st.running {
-            return;
-        }
         st.error = None;
+        st.note = None;
         let source = match &self.encode.source {
             Some(s) => s.clone(),
             None => {
@@ -935,56 +1182,143 @@ impl EssenCoderApp {
                 return;
             }
         };
-        let st = &mut self.encode.audio_pass;
-        let Some(req) = build_req(
-            ffmpeg,
-            &source,
-            &info,
-            &self.encode.settings.audio,
-            st.cancel.clone(),
-            st.pids.clone(),
-        ) else {
+        let Some((tracks, sig)) = wanted(true, &source, &info, &self.encode.settings.audio) else {
             st.error = Some(
                 "nothing to encode: tick tracks, or the chosen ones are already Opus".to_string(),
             );
             return;
         };
-        let sig = req.sig.clone();
-        let slot = Arc::new(AudioSlot::default());
-        *slot.sig.lock().unwrap() = Some(sig.clone());
-        st.shared = Some(slot.clone());
-        st.running = true;
-        st.done = 0;
-        st.total = 0;
-        st.progress = 0.0;
-        st.label = "starting...".to_string();
-        st.ready.clear();
-        st.sig = sig;
-        let tx = self.tx.clone();
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let send: Arc<dyn Fn(WorkerEvent) + Send + Sync> = Arc::new(move |ev| {
-                tx.send(ev).ok();
-                ctx.request_repaint();
+        let inner = self.encode.audio_queue.inner.clone();
+        let spawn = {
+            let mut q = inner.lock().unwrap();
+            if q.entries.iter().any(|e| {
+                e.sig == sig && matches!(e.state, EntryState::Waiting | EntryState::Running)
+            }) {
+                st.note = Some("this audio is already in the queue".to_string());
+                return;
+            }
+            q.entries.push(AudioQueueEntry {
+                id: NEXT_QUEUE_ID.fetch_add(1, Ordering::Relaxed),
+                name: source
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| source.display().to_string()),
+                source: source.clone(),
+                ffmpeg,
+                cache_dir: essencoder_core::caches::CacheKind::Opus
+                    .dir(&essencoder_tools::paths::data_dir()),
+                opus: self.encode.settings.audio.opus.clone(),
+                tracks,
+                sig,
+                cancel: Arc::new(essencoder_runner::Cancel::new()),
+                pids: Arc::new(Mutex::new(Vec::new())),
+                state: EntryState::Waiting,
             });
-            let result = run(&req, send.clone());
-            *slot.result.lock().unwrap() = Some(result.clone());
-            send(WorkerEvent::AudioDone(result));
-        });
+            if q.alive {
+                false
+            } else {
+                q.alive = true;
+                true
+            }
+        };
+        if spawn {
+            let inner = inner.clone();
+            let registry = self.encode.audio_registry.clone();
+            let tx = self.tx.clone();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let send: Arc<dyn Fn(WorkerEvent) + Send + Sync> = Arc::new(move |ev| {
+                    tx.send(ev).ok();
+                    ctx.request_repaint();
+                });
+                engine_pump(&inner, &registry, &send, &run);
+            });
+        }
     }
 
-    /// Cancel the page pass: raise the flag (wakes the kernel waits, the
-    /// children kill themselves there) and kill every registered pid.
-    pub(super) fn cancel_audio_pass(&mut self) {
-        let st = &self.encode.audio_pass;
-        st.cancel.signal();
-        let pids: Vec<u32> = match st.pids.lock() {
-            Ok(mut v) => std::mem::take(&mut *v),
-            Err(_) => Vec::new(),
+    /// "Stop queue": cancel the running entry (its children die like on
+    /// every cancel path) and drop every waiting one. Finished rows stay
+    /// for the user to read; the engine ends itself once nothing runs.
+    pub(super) fn stop_audio_queue(&mut self) {
+        let pids: Vec<u32> = {
+            let mut q = self.encode.audio_queue.inner.lock().unwrap();
+            let mut pids = Vec::new();
+            for e in q.entries.iter_mut() {
+                match e.state {
+                    EntryState::Running => {
+                        e.cancel.signal();
+                        if let Ok(mut v) = e.pids.lock() {
+                            pids.append(&mut *v);
+                        }
+                    }
+                    EntryState::Waiting => e.state = EntryState::Cancelled,
+                    _ => {}
+                }
+            }
+            pids
         };
         for pid in pids {
             let _ = essencoder_runner::kill_pid(pid);
         }
+    }
+
+    /// The row's x mark: a running row is cancelled (kill its children;
+    /// the engine records `cancelled` when the pass stops and the row
+    /// stays for the user), any other row is simply removed.
+    pub(super) fn remove_audio_entry(&mut self, id: u64) {
+        let mut pids: Vec<u32> = Vec::new();
+        {
+            let mut q = self.encode.audio_queue.inner.lock().unwrap();
+            if let Some(pos) = q.entries.iter().position(|e| e.id == id) {
+                if matches!(q.entries[pos].state, EntryState::Running) {
+                    q.entries[pos].cancel.signal();
+                    if let Ok(mut v) = q.entries[pos].pids.lock() {
+                        pids.append(&mut *v);
+                    }
+                } else {
+                    q.entries.remove(pos);
+                }
+            }
+        }
+        for pid in pids {
+            let _ = essencoder_runner::kill_pid(pid);
+        }
+    }
+
+    /// Entries the queue still has to do (the running one counts): the
+    /// close guard asks this - a vanished window would lose them
+    /// silently, which is exactly what the confirmation dialog exists
+    /// for (the same promise as for a running encode).
+    pub(crate) fn audio_queue_pending(&self) -> usize {
+        self.encode
+            .audio_queue
+            .inner
+            .lock()
+            .map(|q| {
+                q.entries
+                    .iter()
+                    .filter(|e| matches!(e.state, EntryState::Waiting | EntryState::Running))
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    /// The rows as the card draws them (one lock, no app borrow held
+    /// across the widgets).
+    pub(crate) fn audio_queue_rows(&self) -> Vec<AudioQueueRow> {
+        let Ok(q) = self.encode.audio_queue.inner.lock() else {
+            return Vec::new();
+        };
+        q.entries
+            .iter()
+            .map(|e| AudioQueueRow {
+                id: e.id,
+                name: e.name.clone(),
+                source: e.source.clone(),
+                tracks: e.tracks.len(),
+                state: e.state.clone(),
+            })
+            .collect()
     }
 
     pub(super) fn handle_audio_started(&mut self) {
@@ -994,6 +1328,8 @@ impl EssenCoderApp {
         st.error = None;
     }
 
+    /// A video job's inline pass tick (the Encode-page lane / queue row).
+    /// The Audio page's card bar is fed by [`WorkerEvent::AudioQueueTick`].
     pub(super) fn handle_audio_progress(
         &mut self,
         done: usize,
@@ -1013,46 +1349,18 @@ impl EssenCoderApp {
         let st = &mut self.encode.audio_pass;
         st.running = false;
         st.label.clear();
-        st.shared = None;
         match result {
-            Ok(tracks) => {
+            Ok(_) => {
                 st.done = st.total;
                 st.error = None;
-                st.ready = tracks;
             }
             Err(why) => {
-                st.ready.clear();
                 if why != "cancelled" {
                     st.error = Some(why);
                 }
             }
         }
     }
-}
-
-/// The page/job request for the current settings (None = nothing to
-/// encode). Shared with the worker through [`wanted`] so both compute the
-/// identical signature.
-pub(crate) fn build_req(
-    ffmpeg: PathBuf,
-    source: &Path,
-    info: &VideoInfo,
-    settings: &AudioSettings,
-    cancel: Arc<essencoder_runner::Cancel>,
-    pids: Arc<Mutex<Vec<u32>>>,
-) -> Option<AudioPassReq> {
-    let (tracks, sig) = wanted(true, source, info, settings)?;
-    Some(AudioPassReq {
-        ffmpeg,
-        source: source.to_path_buf(),
-        cache_dir: essencoder_core::caches::CacheKind::Opus
-            .dir(&essencoder_tools::paths::data_dir()),
-        opus: settings.opus.clone(),
-        tracks,
-        sig,
-        cancel,
-        pids,
-    })
 }
 
 #[cfg(test)]
@@ -1287,5 +1595,140 @@ mod tests {
             let last = events.lock().unwrap().last().unwrap().clone();
             assert_eq!((last.0, last.1), (2, 4), "{last:?}");
         }
+    }
+
+    // ------------------------------------------------------------ engine --
+
+    type EvSink = (
+        Arc<Mutex<Vec<WorkerEvent>>>,
+        Arc<dyn Fn(WorkerEvent) + Send + Sync>,
+    );
+
+    fn sink() -> EvSink {
+        let events: Arc<Mutex<Vec<WorkerEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let ev = events.clone();
+        (events, Arc::new(move |e| ev.lock().unwrap().push(e)))
+    }
+
+    #[test]
+    fn registry_one_owner_one_joiner_then_forgotten() {
+        let reg = AudioRegistry::default();
+        let (slot_a, owned_a) = reg.claim_or_join("sig-1");
+        assert!(owned_a, "the first claim owns the pass");
+        let (slot_b, owned_b) = reg.claim_or_join("sig-1");
+        assert!(!owned_b, "a second claim for the same plan joins");
+        assert!(Arc::ptr_eq(&slot_a, &slot_b), "both hold the same slot");
+        reg.release("sig-1");
+        let (_, owned_c) = reg.claim_or_join("sig-1");
+        assert!(
+            owned_c,
+            "after the pass is over, the next claim runs (the cache answers for free)"
+        );
+    }
+
+    #[test]
+    fn engine_walks_entries_and_records_every_state() {
+        let inner = Arc::new(Mutex::new(QueueInner::default()));
+        {
+            let mut q = inner.lock().unwrap();
+            q.entries.push(test_entry("A", "s1", EntryState::Waiting));
+            q.entries.push(test_entry("B", "s2", EntryState::Waiting));
+            q.entries.push(test_entry("C", "s3", EntryState::Waiting));
+            q.alive = true;
+        }
+        let (events, send) = sink();
+        let registry = Arc::new(AudioRegistry::default());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        engine_pump(&inner, &registry, &send, &move |req, _send| {
+            log.lock().unwrap().push(req.sig.clone());
+            match req.sig.as_str() {
+                "s2" => Err("boom".to_string()),
+                "s3" => Err("cancelled".to_string()),
+                _ => Ok(vec![OpusTrack {
+                    stream_index: 1,
+                    path: PathBuf::from("x.opus"),
+                }]),
+            }
+        });
+        let q = inner.lock().unwrap();
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            ["s1", "s2", "s3"],
+            "one film at a time, in queue order"
+        );
+        assert_eq!(
+            q.entries
+                .iter()
+                .map(|e| e.state.clone())
+                .collect::<Vec<_>>(),
+            vec![
+                EntryState::Done,
+                EntryState::Failed("boom".to_string()),
+                EntryState::Cancelled,
+            ]
+        );
+        assert!(!q.alive, "the engine clears the flag when it ends");
+        drop(q);
+        let ev = events.lock().unwrap();
+        assert!(
+            ev.iter().any(
+                |e| matches!(e, WorkerEvent::EncodeLine(l) if l.contains("A ready (1 file(s))"))
+            ),
+            "the success line names the film and its file count"
+        );
+        assert!(
+            ev.iter()
+                .any(|e| matches!(e, WorkerEvent::EncodeLine(l) if l.contains("B failed: boom"))),
+            "a failure is logged with its reason"
+        );
+        assert!(
+            ev.iter()
+                .any(|e| matches!(e, WorkerEvent::EncodeLine(l) if l.contains("C cancelled"))),
+            "a cancel says cancelled, not failed"
+        );
+        assert!(
+            ev.iter().any(
+                |e| matches!(e, WorkerEvent::AudioQueueTick { label, .. } if label.is_empty())
+            ),
+            "the card's bar is explicitly ended between entries"
+        );
+    }
+
+    #[test]
+    fn engine_joins_a_pass_already_running_for_the_same_plan() {
+        // A video job claimed the plan first (the worker's own registry
+        // path); the queue must wait for its answer, never cook twice.
+        let registry = Arc::new(AudioRegistry::default());
+        let (slot, owned) = registry.claim_or_join("dup");
+        assert!(owned);
+        let inner = Arc::new(Mutex::new(QueueInner::default()));
+        inner
+            .lock()
+            .unwrap()
+            .entries
+            .push(test_entry("A", "dup", EntryState::Waiting));
+        let (events, send) = sink();
+        // The owning pass writes its result shortly, like its thread does.
+        let late = slot.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            *late.result.lock().unwrap() = Some(Ok(vec![OpusTrack {
+                stream_index: 1,
+                path: PathBuf::from("x.opus"),
+            }]));
+        });
+        engine_pump(&inner, &registry, &send, &|_req, _send| {
+            panic!("the engine must not encode a plan that is already encoding")
+        });
+        assert_eq!(inner.lock().unwrap().entries[0].state, EntryState::Done);
+        let ev = events.lock().unwrap();
+        assert!(
+            ev.iter().any(|e| matches!(
+                e,
+                WorkerEvent::EncodeLine(l) if l.contains("joining the encode already running")
+            )),
+            "the join is announced like the worker's own join"
+        );
     }
 }

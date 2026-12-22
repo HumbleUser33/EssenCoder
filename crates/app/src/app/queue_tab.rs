@@ -826,9 +826,8 @@ impl EssenCoderApp {
                 "svt-fg",
                 "SvtScdEssential.exe",
             );
-            // A running Audio-page pass for this exact plan? The job
-            // joins it instead of encoding the tracks twice.
-            let audio_slot = self.audio_attach_slot(&source, &settings);
+            // The Opus registry is shared with the Encode page: a job
+            // whose audio plan matches a running pass joins it there.
             let run = EncodeRun {
                 encoder,
                 source,
@@ -848,7 +847,7 @@ impl EssenCoderApp {
                 pids: self.queue.pids.clone(),
                 grain_pids: self.queue.grain_pids.clone(),
                 audio_pids: self.queue.audio_pids.clone(),
-                audio_slot,
+                audio_registry: self.encode.audio_registry.clone(),
             };
             self.spawn_encode_worker(ctx, run);
             return;

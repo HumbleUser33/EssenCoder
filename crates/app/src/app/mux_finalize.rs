@@ -26,7 +26,7 @@ use eframe::egui;
 use essencoder_core::encode::{DynamicHdr, EncodeSettings};
 use essencoder_core::probe::VideoInfo;
 
-use super::audio_pass::{self, AudioSlot, OpusTrack};
+use super::audio_pass::{self, OpusTrack};
 use super::encode_worker::JobLog;
 use super::page_paths::dyn_meta_temp_path;
 use super::prep::{note_command, run_prep_tool, Prep};
@@ -52,7 +52,6 @@ pub(crate) struct MuxPass<'a> {
     pub dyn_hdr: &'a DynamicHdr,
     pub dyn_temps: &'a mut Vec<PathBuf>,
     pub audio_rx: &'a Option<std::sync::mpsc::Receiver<Result<Vec<OpusTrack>, String>>>,
-    pub audio_slot: Option<Arc<AudioSlot>>,
     pub ok: bool,
     pub mux_target: Option<PathBuf>,
     pub why: &'a mut String,
@@ -77,7 +76,6 @@ pub(crate) fn mux_and_finalize(pass: MuxPass<'_>) -> Option<PathBuf> {
         dyn_hdr,
         dyn_temps,
         audio_rx,
-        audio_slot,
         ok,
         mux_target,
         why,
@@ -114,6 +112,8 @@ pub(crate) fn mux_and_finalize(pass: MuxPass<'_>) -> Option<PathBuf> {
                 };
                 let mut result: Option<Result<Vec<OpusTrack>, String>> = None;
                 if let Some(rx) = &audio_rx {
+                    // Own pass, or a joined one relayed by the worker's
+                    // waiter thread: the mux just reads one channel.
                     loop {
                         match rx.try_recv() {
                             Ok(r) => {
@@ -126,16 +126,6 @@ pub(crate) fn mux_and_finalize(pass: MuxPass<'_>) -> Option<PathBuf> {
                             }
                             Err(std::sync::mpsc::TryRecvError::Empty) => wait_and_log(&mut waited),
                         }
-                    }
-                } else if let Some(slot) = &audio_slot {
-                    // Joined page pass: its thread writes the result.
-                    loop {
-                        let taken = slot.result.lock().unwrap().clone();
-                        if let Some(r) = taken {
-                            result = Some(r);
-                            break;
-                        }
-                        wait_and_log(&mut waited);
                     }
                 }
                 match result {

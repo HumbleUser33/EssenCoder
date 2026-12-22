@@ -104,11 +104,11 @@ pub(crate) struct EncodeRun {
     /// Pids of the Opus audio children this job runs (the audio pass can
     /// cook while the encoder does; Cancel kills all slots alike).
     pub audio_pids: Arc<Mutex<Vec<u32>>>,
-    /// A running Audio-page pass whose signature equals this job's audio
-    /// plan: the job waits for its result instead of encoding twice
-    /// (see `audio_pass::AudioSlot`). `None` = run the pass in the job
-    /// itself, or no audio encode is needed.
-    pub audio_slot: Option<Arc<super::audio_pass::AudioSlot>>,
+    /// Opus passes running right now, keyed by plan signature: after its
+    /// own probe the job asks here and JOINS a pass already encoding this
+    /// exact plan instead of cooking the tracks twice (see
+    /// `audio_pass::AudioRegistry`).
+    pub audio_registry: Arc<super::audio_pass::AudioRegistry>,
 }
 
 /// Screen state for the Encode page.
@@ -177,11 +177,16 @@ pub struct EncodeState {
     /// Auto FFT3D fitting (the Denoise page analysis): owned by
     /// `autofit_pass`, nothing else reads it.
     pub autofit: super::autofit_pass::AutofitState,
-    /// Standalone Opus audio encode (the Audio page): owned by
+    /// Standalone Opus audio encode (the Audio page queue): owned by
     /// `audio_pass`, nothing else reads it.
     pub audio_pass: super::audio_pass::AudioPassState,
-    /// Pids of the audio children of THIS page's job (the page's own
-    /// pass has its slot inside `audio_pass`).
+    /// The Audio page's film queue (engine + rows).
+    pub audio_queue: super::audio_pass::AudioQueueState,
+    /// Opus passes running right now (plan signature -> shared slot):
+    /// video jobs and the queue engine meet here.
+    pub audio_registry: Arc<super::audio_pass::AudioRegistry>,
+    /// Pids of the audio children of THIS page's job (the queue's engine
+    /// keeps one pid slot per entry).
     pub audio_pids: Arc<Mutex<Vec<u32>>>,
     /// Language search box and other widgets state of the Muxing page.
     pub mux: super::muxing_tab::MuxState,
@@ -1029,9 +1034,6 @@ impl EssenCoderApp {
 
         let mut run_settings = self.encode.settings.clone();
         run_settings.boost.force_new = force_fresh;
-        // If the Audio page is already encoding this exact plan, the job
-        // joins that pass instead of encoding the tracks twice.
-        let audio_slot = self.audio_attach_slot(&source, &run_settings);
         let run = EncodeRun {
             encoder,
             source,
@@ -1081,38 +1083,9 @@ impl EssenCoderApp {
             pids: self.encode.pids.clone(),
             grain_pids: self.encode.grain_pids.clone(),
             audio_pids: self.encode.audio_pids.clone(),
-            audio_slot,
+            audio_registry: self.encode.audio_registry.clone(),
         };
         self.spawn_encode_worker(ctx, run);
-    }
-
-    /// When the Audio page's pass is encoding exactly this job's plan
-    /// (same source, same settings, same tracks), the job joins its
-    /// result instead of encoding the same tracks a second time (one
-    /// audio slot per app).
-    pub(super) fn audio_attach_slot(
-        &self,
-        source: &std::path::Path,
-        settings: &essencoder_core::encode::EncodeSettings,
-    ) -> Option<std::sync::Arc<super::audio_pass::AudioSlot>> {
-        let st = &self.encode.audio_pass;
-        if !st.running {
-            return None;
-        }
-        // The page pass encodes the page's source, and the probe used
-        // here describes that same file only.
-        if self.encode.source.as_deref() != Some(source) {
-            return None;
-        }
-        let slot = st.shared.clone()?;
-        let info = self.encode.info.as_ref()?;
-        let sig = super::audio_pass::audio_sig_for(
-            settings.container == essencoder_core::encode::Container::Mkv,
-            source,
-            info,
-            &settings.audio,
-        )?;
-        slot.sig_matches(&sig).then_some(slot)
     }
 
     /// Run one encode on a background thread: optional ffprobe, optional
@@ -1269,10 +1242,11 @@ impl EssenCoderApp {
                     self.push_log("muxing page: dropped track edits this source does not have");
                 }
                 // The finished-Opus status belongs to the previous file
-                // (a running pass keeps its own state and ends as usual).
+                // (a running queue engine keeps its own state and ends as
+                // usual - its entries belong to their own films).
                 if !self.encode.audio_pass.running {
-                    self.encode.audio_pass.ready.clear();
                     self.encode.audio_pass.error = None;
+                    self.encode.audio_pass.note = None;
                     self.encode.audio_pass.label.clear();
                 }
                 // Pre-warm the shared LSMAS index in the background (its
