@@ -2,45 +2,26 @@
 
 All notable changes to EssenCoder, newest release first.
 
-## Unreleased
+## 0.8.8 - 2026-12-22
 
-- **The interface follows the window.** Measured at the app's minimum width:
-  the Video page's track cards (Audio / Subtitle / Chapters) no longer run
-  past the right edge - the note on each row is truncated with `…` and its
-  full sentence in the tooltip, and every card now ends exactly where the
-  cards above it end, with the page's own gap between the side-by-side pair
-  (a row wider than its column had quietly widened the whole page - the
-  track rows became fixed-width cells, so nothing overflows anymore); the Audio page's quiet sentences wrap with
-  the window again; the AV1 command-line preview box now spans the page
-  like the box above it instead of hugging its text; the Muxing page's
-  track-title field grows with the window (the language and flag columns
-  keep their measured widths, so every row stays aligned). On the Encode
-  page the queue toolbar is two fixed rows - job actions on top, list
-  management below - and the log has three tabs instead of four: "Command
-  line" is gone, "Commands run this job" is now "Command lines", and while
-  nothing has run yet that tab shows what a run *would* execute.
-- **The Opus audio work gained a queue.** The Audio page button is now
-  "Add this audio to the queue": queue the Opus plan of several movies and
-  the app cooks them one at a time while you keep working (a film's tracks
-  already encode in parallel with each other). Each row can be cancelled,
-  "Stop queue" clears everything, and finished files land in the Opus
-  cache, where every later encode of that film finds them. Audio you never
-  queued is not forgotten - a video encode of the film runs the same pass
-  itself while it encodes (that is the default, and a job started while
-  the identical audio is being encoded right now joins it instead of
-  encoding twice). The queue itself is not saved: closing EssenCoder drops
-  the waiting entries (finished files stay), and closing the window now
-  asks first when the queue still has films left.
-- **An update of mkvmerge from the Tools page no longer installs the whole
-  MKVToolNix suite.** The official archive *is* the suite: the executable this
-  app runs, plus a GUI, three more tools, translations and documentation
-  (measured on a real install: 259.8 MB unpacked, of which 27.0 MB is
-  `mkvmerge.exe`). The portable zip has always shipped only what is used; an
-  install through the app now ends the same way - the folder keeps the muxer
-  and its install record, and the log says how many files were removed and how
-  much space that freed. A file that cannot be removed (an antivirus still
-  holding the executable written a second ago) is counted and reported, never
-  a failed install.
+- **New audio queue on the Audio page**: the Opus encode of several movies
+  can be queued and gets cooked one film at a time while you keep working.
+  Each row has its Cancel, "Stop queue" stops everything, and finished
+  files land in the Opus cache where later encodes find them. The queue is
+  not saved across restarts (finished files stay), and closing the app
+  asks first while it still has films left.
+- **A video encode never re-encodes audio that is being encoded**: a job
+  whose audio matches a running (or finished) pass joins it or takes the
+  cached files.
+- **mkvmerge updates stay small**: an update through the Tools page keeps
+  only `mkvmerge.exe` (27 MB) and drops the rest of the MKVToolNix suite
+  it ships inside (~230 MB less on disk).
+- **The interface follows the window** down to the minimum width: cards,
+  sentences and fields on the Video / Audio / AV1 / Muxing pages no longer
+  run past the right edge, and all cards line up.
+- **Encode page**: the queue buttons sit in two fixed rows, and the log
+  has three tabs - "Command lines" (which shows what a run *would*
+  execute while nothing has run yet), "Encoder output" and "App log".
 
 ## 0.8.5 - 2026-12-21
 
