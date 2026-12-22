@@ -4,6 +4,18 @@ All notable changes to EssenCoder, newest release first.
 
 ## Unreleased
 
+- **The Opus audio work gained a queue.** The Audio page button is now
+  "Add this audio to the queue": queue the Opus plan of several movies and
+  the app cooks them one at a time while you keep working (a film's tracks
+  already encode in parallel with each other). Each row can be cancelled,
+  "Stop queue" clears everything, and finished files land in the Opus
+  cache, where every later encode of that film finds them. Audio you never
+  queued is not forgotten - a video encode of the film runs the same pass
+  itself while it encodes (that is the default, and a job started while
+  the identical audio is being encoded right now joins it instead of
+  encoding twice). The queue itself is not saved: closing EssenCoder drops
+  the waiting entries (finished files stay), and closing the window now
+  asks first when the queue still has films left.
 - **An update of mkvmerge from the Tools page no longer installs the whole
   MKVToolNix suite.** The official archive *is* the suite: the executable this
   app runs, plus a GUI, three more tools, translations and documentation

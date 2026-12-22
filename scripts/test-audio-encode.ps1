@@ -1,5 +1,6 @@
-# EssenCoder - Opus audio encode end-to-end: the Audio page "Encode to
-# Opus" path run headless.
+# EssenCoder - Opus audio encode end-to-end: the Audio page's Opus work run
+# headless - the pass a video job cooks beside the encoder, and the film
+# queue the page's "Add this audio to the queue" button feeds.
 #
 # The method under test (v0.3.14): per chosen track the pass writes a FLAC
 # copy with NO filter on it, measures that copy (`volumedetect` + `ebur128`,
@@ -24,6 +25,9 @@
 #      turns loud, the gain still comes from the full reading and lands at the
 #      target (reading a fragment is what made v0.3.13 clip - and what made
 #      StaxRip apply +23.3 dB to this user's film).
+#   K  the audio queue: several films cooked one at a time in queue order,
+#      cache reuse, a plan nobody would encode queues nothing, and a stop
+#      that leaves no orphan ffmpeg and no half FLAC behind.
 #
 # Usage: powershell -ExecutionPolicy Bypass -File scripts\test-audio-encode.ps1
 #            -Keep   keep Test-samples\bench\audio-encode-test for inspection
@@ -499,6 +503,79 @@ Check (@($stampsJ | Where-Object { (Get-Content $_.FullName -Raw) -match 'dyn=Ba
 # byte-identical Original answer (Original adds no filter to a floor track).
 $soft5 = Measure-Loudness $outJ1 '0:a:1'
 Check ($null -ne $soft5.I) 'J: the Soft loud track measured (it survived the compressor)' "I=$($soft5.I)"
+
+# --- K: the audio queue (0.8.6) --------------------------------------------
+# The Audio page's queue engine, headless: several films cooked one at a
+# time, cache reuse, and a cancel that leaves no orphan process and no
+# half FLAC. The settings ride as a plain AudioSettings JSON file.
+Write-Host "`n-- K: the audio queue (--audio-queue, one film at a time)"
+$audioKPath = Join-Path $work 'k-audio.json'
+[IO.File]::WriteAllText(
+    $audioKPath,
+    '{"mode":"Select","tracks":[{"stream_index":1,"delay_ms":0},{"stream_index":5,"delay_ms":0}],"opus":{"reencode":true,"target":"Lufs24"}}',
+    $utf8NoBom
+)
+function Run-Queue([string]$tag, [string]$settingsPath, [string[]]$srcList) {
+    $outF = Join-Path $work "$tag.out.txt"
+    $errF = Join-Path $work "$tag.err.txt"
+    $quoted = ($srcList | ForEach-Object { "`"$_`"" }) -join ' '
+    # The redirects live INSIDE cmd: a PowerShell-side `2>` turns any stderr
+    # line into a terminating error under $ErrorActionPreference = 'Stop'.
+    cmd /c "`"$exe`" --audio-queue `"$settingsPath`" $quoted 1> `"$outF`" 2> `"$errF`""
+    $script:exitCode = $LASTEXITCODE
+    (Get-Content $outF -ErrorAction SilentlyContinue) -join "`n"
+}
+$runK = Run-Queue 'k' $audioKPath @($src, $trapSrc)
+$linesK = $runK -split "`n"
+Check ($script:exitCode -eq 0) 'K: both films ready' "exit=$script:exitCode"
+Check (@($linesK | Where-Object { $_ -eq 'AUDIOQ entry src.mkv tracks=2' }).Count -eq 1) 'K: src entry lists its two chosen encodable tracks' ($linesK | Select-String 'entry' | Out-String)
+Check (@($linesK | Where-Object { $_ -eq 'AUDIOQ entry trap.mkv tracks=1' }).Count -eq 1) 'K: the chosen track the trap source lacks is not guessed at' ($linesK | Select-String 'entry' | Out-String)
+$iReadySrc = [Array]::IndexOf($linesK, ($linesK | Where-Object { $_ -match 'audio queue: src\.mkv ready' } | Select-Object -First 1))
+$iTrapStart = [Array]::IndexOf($linesK, ($linesK | Where-Object { $_ -match 'audio queue: trap\.mkv \(' } | Select-Object -First 1))
+Check ($iReadySrc -ge 0 -and $iTrapStart -ge 0 -and $iReadySrc -lt $iTrapStart) 'K: one film at a time (trap starts after src is ready)' "srcReady=$iReadySrc trapStart=$iTrapStart"
+Check ($runK -notmatch 'reused from the Opus cache') 'K: a plan never cached cooks fresh' (($runK -split "`n" | Select-String 'reused') -join ' | ')
+Check (@($linesK | Where-Object { $_ -match '^AUDIOQ ok ' }).Count -eq 2) 'K: both entries report ok' ($linesK | Select-String '^AUDIOQ' | Out-String)
+# The files are really there (the mux of a later encode would find them).
+$kStamps = @(Get-ChildItem $cache -Filter '*.opus.json' -ErrorAction SilentlyContinue |
+    Where-Object { (Get-Content $_.FullName -Raw) -match 'audio-encode-test' -and (Get-Content $_.FullName -Raw) -match 'Lufs24' })
+Check ($kStamps.Count -eq 3) 'K: three cached files (src x2 + trap x1, the -24 target)' "stamps=$($kStamps.Count)"
+# A second run of the same queue: everything from the cache, in the same order.
+$runK2 = Run-Queue 'k2' $audioKPath @($src, $trapSrc)
+Check ($script:exitCode -eq 0) 'K: warm queue run ok' "exit=$script:exitCode"
+Check (@(($runK2 -split "`n") | Where-Object { $_ -match 'reused from the Opus cache' }).Count -eq 2) 'K: both films served from the cache' (($runK2 -split "`n" | Select-String 'cache') -join ' | ')
+# A plan nothing would encode (copy mode) queues no entry at all.
+$audioSkipPath = Join-Path $work 'k-skip.json'
+[IO.File]::WriteAllText($audioSkipPath, '{"mode":"All","tracks":[],"opus":{"reencode":true}}', $utf8NoBom)
+$runK3 = Run-Queue 'k3' $audioSkipPath @($src)
+Check ($script:exitCode -eq 0 -and $runK3 -match 'AUDIOQ exit 0 \(empty\)') 'K: copy mode queues nothing' $runK3
+# The cancel: a 300 s track still writing its FLAC one second in. Stop must
+# kill the ffmpeg children and take the half FLAC with them. The file needs
+# a video stream: the queue probes the source (the mux would need video too).
+$slowSrc = Join-Path $work 'slow.mkv'
+cmd /c "`"$ffmpeg`" -y -hide_banner -loglevel error -f lavfi -i `"sine=frequency=440:duration=300,volume=0.3`" -f lavfi -i `"color=c=black:s=128x72:r=10:d=300`" -map 1:v -map 0:a -c:v libx264 -preset ultrafast -b:a 128k -metadata:s:a:0 language=eng `"$slowSrc`""
+Check ($LASTEXITCODE -eq 0) 'K: 300 s cancel source built' "exit=$LASTEXITCODE"
+$audioCPath = Join-Path $work 'k-cancel.json'
+[IO.File]::WriteAllText(
+    $audioCPath,
+    '{"mode":"Select","tracks":[{"stream_index":1,"delay_ms":0}],"opus":{"reencode":true,"target":"Lufs17"}}',
+    $utf8NoBom
+)
+function Run-QueueCancel([string]$tag, [string]$settingsPath, [string[]]$srcList, [int]$after) {
+    $outF = Join-Path $work "$tag.out.txt"
+    $errF = Join-Path $work "$tag.err.txt"
+    $quoted = ($srcList | ForEach-Object { "`"$_`"" }) -join ' '
+    cmd /c "`"$exe`" --audio-queue `"$settingsPath`" $quoted --audio-queue-cancel-after $after" 1> $outF 2> $errF
+    $script:exitCode = $LASTEXITCODE
+    (Get-Content $outF -ErrorAction SilentlyContinue) -join "`n"
+}
+$runK4 = Run-QueueCancel 'k4' $audioCPath @($slowSrc) 1
+Check ($script:exitCode -eq 3) 'K: cancelled run exits 3' "exit=$script:exitCode"
+Check ($runK4 -match 'AUDIOQ cancelled slow\.mkv') 'K: the entry reports cancelled, not failed' (($runK4 -split "`n" | Select-String '^AUDIOQ|cancelled') -join ' | ')
+Start-Sleep -Seconds 2
+$orphans = @(Get-Process ffmpeg -ErrorAction SilentlyContinue)
+Check ($orphans.Count -eq 0) 'K: no orphan ffmpeg survives the cancel' "n=$($orphans.Count)"
+$halfFlac = @(Get-ChildItem $cache -Filter '*.flac' -ErrorAction SilentlyContinue)
+Check ($halfFlac.Count -eq 0) 'K: the half FLAC is taken with the cancel' ($halfFlac.Name -join ', ')
 
 # --- leftovers -------------------------------------------------------------
 $leftover = @(Get-ChildItem $work -Filter '*.mux-temp.*' -ErrorAction SilentlyContinue)
