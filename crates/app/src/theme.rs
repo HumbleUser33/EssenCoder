@@ -624,16 +624,24 @@ pub fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> egui:
 
 /// The deepest surface inside a page, like a text field: for content the
 /// user reads (a log, a command line) rather than controls they press.
+/// It fills the row like `card_with` (see its comment for the why): a text
+/// the user reads spans the page, it does not hug its first line - the AV1
+/// command-line preview used to size itself to its content instead.
 pub fn text_surface<R>(
     ui: &mut egui::Ui,
     add: impl FnOnce(&mut egui::Ui) -> R,
 ) -> egui::InnerResponse<R> {
-    egui::Frame::new()
+    let inner_width = (ui.available_width() - 22.0).max(0.0); // inner margin 2x10 + stroke 2x1
+    let frame = egui::Frame::new()
         .fill(BG_DEEPEST)
         .stroke(egui::Stroke::new(1.0, BORDER))
         .corner_radius(egui::CornerRadius::same(8))
-        .inner_margin(egui::Margin::same(10))
-        .show(ui, add)
+        .inner_margin(egui::Margin::same(10));
+    let mut prepared = frame.begin(ui);
+    prepared.content_ui.set_min_width(inner_width);
+    let inner = add(&mut prepared.content_ui);
+    let response = prepared.end(ui);
+    egui::InnerResponse { inner, response }
 }
 
 /// A text cell of a fixed width inside a row: pinned to the cell's left,

@@ -461,7 +461,7 @@ fn tracks_card(ui: &mut egui::Ui, title: &str, tracks: &[Track], fate: &str) {
             return;
         }
         let w_fate = 205.0;
-        let w_desc = (ui.available_width() - 34.0 - w_fate - 24.0).max(140.0);
+        let w_desc = (ui.available_width() - 34.0 - w_fate - 24.0).max(100.0);
         egui::Grid::new(format!("tracks_{title}"))
             .num_columns(3)
             .spacing([12.0, 3.0])
@@ -469,7 +469,13 @@ fn tracks_card(ui: &mut egui::Ui, title: &str, tracks: &[Track], fate: &str) {
                 for track in tracks {
                     ui.monospace(format!("#{}", track.index));
                     theme::cell_label(ui, w_desc, track.describe()).on_hover_text(track.describe());
-                    ui.weak(egui::RichText::new(fate).small());
+                    // The fate note is a bounded cell too: as a plain label
+                    // the Grid measured it unconstrained and the card grew
+                    // past its column - and past the window (field report
+                    // at the minimum window width). cell_label elides and
+                    // the tooltip carries the whole sentence.
+                    theme::cell_label(ui, w_fate, egui::RichText::new(fate).weak().small())
+                        .on_hover_text(fate);
                     ui.end_row();
                 }
             });
@@ -491,19 +497,18 @@ fn chapters_card(ui: &mut egui::Ui, info: &VideoInfo) {
             theme::section_header(ui, "Chapters");
             ui.weak(format!("{}", info.chapters.len()));
         });
+        // The title is a bounded cell (see tracks_card): a plain label is
+        // measured unconstrained and the card then grows past the window.
+        let w_title = (ui.available_width() - 116.0).max(80.0);
         for (i, chapter) in info.chapters.iter().enumerate() {
             ui.horizontal(|ui| {
                 ui.monospace(format!("{:>2}", i + 1));
                 ui.monospace(fmt_secs(chapter.start_secs));
-                ui.add(
-                    egui::Label::new(
-                        chapter
-                            .title
-                            .clone()
-                            .unwrap_or_else(|| "(untitled)".to_string()),
-                    )
-                    .truncate(),
-                );
+                let title = chapter
+                    .title
+                    .clone()
+                    .unwrap_or_else(|| "(untitled)".to_string());
+                theme::cell_label(ui, w_title, title.clone()).on_hover_text(title);
             });
         }
     });

@@ -28,6 +28,14 @@ impl EssenCoderApp {
             .id_salt("audio_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                // Pin the content width to the viewport: one wide child (a
+                // long sentence beside a button row, once) used to widen the
+                // scroll content, and every label after it wrapped at that
+                // inflated width - so they ran past the window edge instead
+                // of responding to it (0.8.6 field report, minimum width).
+                let content_w = ui.available_width();
+                ui.set_min_width(content_w);
+                ui.set_max_width(content_w);
                 if self.encode.settings.container == Container::WebM {
                     ui.colored_label(
                         theme::warning(),
@@ -445,18 +453,22 @@ fn opus_section_ui(
         {
             *want_stop = true;
         }
-        if let Some(note) = &st.note {
-            ui.weak(note);
-        }
-        // The two codec facts used to be text rows inside the grid (0.6.0
-        // field report: they overflowed their column). Nothing changes on
-        // the page about them - one quiet line beside the action they
-        // describe, wrapping with the window.
-        ui.weak(
-            "libopus' complexity is fixed at 10 (\"best\") - nothing to tune there. And a \
-             44.1 kHz track becomes 48 kHz, the codec's rate.",
-        );
+        // (the two quiet lines this row used to carry moved below it: a long
+        // label in a button row measures at its full width and widened the
+        // whole scroll content - the sentences under the row ran past the
+        // window instead of wrapping with it.)
     });
+    if let Some(note) = &st.note {
+        ui.weak(note);
+    }
+    // The two codec facts used to be text rows inside the grid (0.6.0
+    // field report: they overflowed their column). Nothing changes on
+    // the page about them - one quiet line under the action they
+    // describe, wrapping with the window.
+    ui.weak(
+        "libopus' complexity is fixed at 10 (\"best\") - nothing to tune there. And a \
+         44.1 kHz track becomes 48 kHz, the codec's rate.",
+    );
     // The sentence the queue must never let you wonder about (user rule):
     // audio you do not queue here is not forgotten - it is the job's own.
     ui.weak(

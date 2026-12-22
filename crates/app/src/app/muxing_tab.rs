@@ -319,10 +319,21 @@ impl EssenCoderApp {
                                 ));
                             }
                             let mut name = ov.name.clone().unwrap_or_default();
+                            // The one field on the row that grows with the
+                            // window: everything after it keeps a fixed
+                            // width (language 146 + two flag combos 148 +
+                            // spacings), so its width is what is left, and
+                            // every row's language/flag columns stay aligned.
+                            // 86 is the floor measured at the minimum window.
+                            let name_w = (ui.available_width()
+                                - 146.0
+                                - 2.0 * 148.0
+                                - 4.0 * ui.spacing().item_spacing.x)
+                                .max(86.0);
                             if ui
                                 .add(
                                     egui::TextEdit::singleline(&mut name)
-                                        .desired_width(86.0)
+                                        .desired_width(name_w - 16.0) // TextEdit chrome
                                         .hint_text(name_hint),
                                 )
                                 .on_hover_text(name_hover)
