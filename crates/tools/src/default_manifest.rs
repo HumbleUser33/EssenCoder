@@ -178,6 +178,13 @@ mod tests {
         assert_eq!(mkvmerge.repo, "web:mkvtoolnix");
         assert_eq!(mkvmerge.binaries, ["mkvmerge.exe"]);
         assert_eq!(mkvmerge.asset_glob, "mkvtoolnix-64-bit-*.7z");
+        // The rule that keeps `tools/mkvmerge/` to what is actually run
+        // (`install::prune_after_install`) keys on exactly those two fields:
+        // an edit here must not silently switch the cleanup off.
+        assert!(
+            crate::install::prune_after_install(&mkvmerge.repo, &mkvmerge.binaries),
+            "the shipped mkvmerge entry must be recognised as the suite it is"
+        );
         // mkvmerge is NOT optional: since 0.5.0 it writes the final MKV.
         // (The flag only drives the Tools page's color for a missing row -
         // an existing user's manifest keeps what it had, the real gate is

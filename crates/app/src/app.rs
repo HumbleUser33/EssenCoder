@@ -736,6 +736,24 @@ impl EssenCoderApp {
                         report.sha256,
                         report.verified.label()
                     ));
+                    if let Some(pruned) = &report.pruned {
+                        // The artifact was a whole suite and this app runs one
+                        // binary of it: say what the cleanup took away, so the
+                        // folder's size is never a mystery afterwards.
+                        let mut line = format!(
+                            "cleaned {}: {} unused file(s) removed ({} MB freed)",
+                            report.tool_id,
+                            pruned.removed_files,
+                            pruned.removed_bytes / 1_000_000
+                        );
+                        if pruned.left_files > 0 {
+                            line.push_str(&format!(
+                                ", {} could not be removed (close any running encode)",
+                                pruned.left_files
+                            ));
+                        }
+                        self.push_log(line);
+                    }
                     self.busy = None;
                     self.plans.retain(|p| p.tool_id != report.tool_id);
                     self.start_tools_scan(ctx);
@@ -2152,6 +2170,7 @@ mod tests {
             size: 0,
             install_dir: "test-unknown".into(),
             binaries: vec![],
+            prune_unlisted: false,
             checksum_asset: None,
             checksum_url: None,
         };

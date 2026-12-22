@@ -118,6 +118,11 @@ pub struct UpdatePlan {
     /// Manifest binary names (relative to `install_dir`), so the install
     /// can record their hashes for future verification.
     pub binaries: Vec<String>,
+    /// The artifact is a whole suite and only `binaries` of it can ever be
+    /// run here: after the swap, remove the rest of the folder
+    /// (`install::prune_after_install`). False for every tool that ships
+    /// runtime files beside its executable.
+    pub prune_unlisted: bool,
     /// The release's own checksum side-car for `asset_name`
     /// (`checksums.sha256` or `<asset_name>.sha256`), when the project
     /// publishes one. The installer reads it when no fingerprint of this
@@ -281,6 +286,7 @@ pub fn plan_updates(
 
                 install_dir: info.install_dir.clone(),
                 binaries: info.binaries.clone(),
+                prune_unlisted: crate::install::prune_after_install(&info.repo, &info.binaries),
                 checksum_asset: checksum.as_ref().map(|(name, _)| name.clone()),
                 checksum_url: checksum.as_ref().map(|(_, url)| url.clone()),
             })

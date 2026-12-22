@@ -2,6 +2,19 @@
 
 All notable changes to EssenCoder, newest release first.
 
+## Unreleased
+
+- **An update of mkvmerge from the Tools page no longer installs the whole
+  MKVToolNix suite.** The official archive *is* the suite: the executable this
+  app runs, plus a GUI, three more tools, translations and documentation
+  (measured on a real install: 259.8 MB unpacked, of which 27.0 MB is
+  `mkvmerge.exe`). The portable zip has always shipped only what is used; an
+  install through the app now ends the same way - the folder keeps the muxer
+  and its install record, and the log says how many files were removed and how
+  much space that freed. A file that cannot be removed (an antivirus still
+  holding the executable written a second ago) is counted and reported, never
+  a failed install.
+
 ## 0.8.5 - 2026-12-21
 
 - **The HDR page's Chroma siting row now says what auto really is**:

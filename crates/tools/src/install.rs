@@ -39,6 +39,20 @@ pub struct InstallReport {
     pub sha256: String,
     pub verified: Trust,
     pub install_dir: PathBuf,
+    /// Set when the artifact was a whole suite this app only uses part of
+    /// (see [`prune_after_install`]): what the cleanup after the swap did.
+    pub pruned: Option<PruneReport>,
+}
+
+/// What cleaning a suite artifact left behind. A file that refuses to go -
+/// an antivirus holding the executable that was written a second ago - is
+/// counted and reported, never a failed install: the tool works either way.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PruneReport {
+    pub removed_files: usize,
+    pub removed_bytes: u64,
+    /// Files that could not be removed.
+    pub left_files: usize,
 }
 
 /// Where a downloaded artifact waits: `data/downloads/<asset name>`.
@@ -156,6 +170,15 @@ fn finish(
 
     activate(&staging, &target)?;
 
+    // An artifact that is really a suite leaves far more here than this app
+    // can run. The install stamp is written after this, so it can never be
+    // in the way.
+    let pruned = if plan.prune_unlisted {
+        Some(prune_unlisted(&target, &plan.binaries))
+    } else {
+        None
+    };
+
     std::fs::remove_file(archive).ok();
 
     let installed = InstalledInfo {
@@ -174,6 +197,7 @@ fn finish(
         sha256,
         verified: trust,
         install_dir: target,
+        pruned,
     })
 }
 
@@ -445,6 +469,79 @@ fn single_root_child(dir: &Path) -> Option<PathBuf> {
     }
 }
 
+/// `.installed.json`, next to the binaries (written by `InstalledInfo`).
+const STAMP_FILE: &str = ".installed.json";
+
+/// Some upstream artifacts are a whole suite while EssenCoder runs **one**
+/// binary out of them: the MKVToolNix `.7z` is `mkvmerge.exe` plus a GUI,
+/// three more tools, locales and documentation (measured on this machine -
+/// 259,8 MB installed, of which 27,0 MB is the one binary this app calls).
+/// The portable zip has always shipped only what is used
+/// (`scripts/package.ps1`), so an install through the Tools page must not
+/// quietly grow `tools/<id>/` tenfold either.
+///
+/// Keyed on the **artifact** (the manifest's repo + the binaries it needs),
+/// not on the tool id: an install made before this rule existed gets the
+/// same clean folder as a fresh one, no manifest migration involved, and a
+/// manifest the user repurposed for something else is left alone. A tool
+/// with runtime files beside its exe (the encoder's FFMS2 DLLs, the
+/// VapourSynth Python tree) is never matched, and pruning one of those
+/// would be a real bug.
+pub(crate) fn prune_after_install(repo: &str, binaries: &[String]) -> bool {
+    repo == "web:mkvtoolnix" && binaries.iter().map(String::as_str).eq(["mkvmerge.exe"])
+}
+
+/// Remove what `keep` does not name from an activated tool folder, then the
+/// directories that ended up empty. Sizes are read before each removal, so
+/// the report says what actually left. Never fails the install: a file that
+/// is locked is counted in `left_files` and mentioned in the log.
+fn prune_unlisted(target: &Path, keep: &[String]) -> PruneReport {
+    let mut kept: Vec<String> = keep
+        .iter()
+        .map(|name| name.replace('\\', "/").to_lowercase())
+        .collect();
+    kept.push(STAMP_FILE.to_string());
+    let mut report = PruneReport::default();
+    prune_dir(target, "", &kept, &mut report);
+    report
+}
+
+/// One folder of [`prune_unlisted`], depth first so a child folder is
+/// emptied before the parent asks whether it is empty.
+fn prune_dir(dir: &Path, prefix: &str, keep: &[String], report: &mut PruneReport) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let rel = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        let path = entry.path();
+        if path.is_dir() {
+            prune_dir(&path, &rel, keep, report);
+            // Only an emptied folder goes; anything holding a kept file
+            // stays by construction (removing a non-empty folder fails, and
+            // a failure here is not a file, so it is not counted).
+            let _ = std::fs::remove_dir(&path);
+            continue;
+        }
+        if keep.iter().any(|k| k.eq_ignore_ascii_case(&rel)) {
+            continue;
+        }
+        let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        match std::fs::remove_file(&path) {
+            Ok(()) => {
+                report.removed_files += 1;
+                report.removed_bytes += bytes;
+            }
+            Err(_) => report.left_files += 1,
+        }
+    }
+}
+
 /// Minimal UTC timestamp without pulling in chrono: "2026-12-04T15:30:00Z".
 pub fn now_utc_ish() -> String {
     let secs = std::time::SystemTime::now()
@@ -577,6 +674,107 @@ mod tests {
     }
 
     #[test]
+    fn only_the_suite_artifact_is_pruned() {
+        // The MKVToolNix page and the one binary the manifest needs: this is
+        // the archive that carries a GUI, three more tools, locales and docs.
+        assert!(prune_after_install(
+            "web:mkvtoolnix",
+            &["mkvmerge.exe".to_string()]
+        ));
+        // The encoder ships FFMS2 DLLs beside its exe and VapourSynth a whole
+        // Python tree: pruning one of those would break the install outright.
+        assert!(!prune_after_install(
+            "Uranite/SVT-AV1-Essential-Builds",
+            &["SvtAv1EncApp.exe".to_string()]
+        ));
+        assert!(!prune_after_install("web:mkvtoolnix", &[]));
+        // A manifest the user repurposed (same page, other binaries): nothing
+        // is known about what those need, so nothing is ever removed.
+        assert!(!prune_after_install(
+            "web:mkvtoolnix",
+            &["mkvmerge.exe".to_string(), "mkvextract.exe".to_string()]
+        ));
+    }
+
+    #[test]
+    fn a_suite_folder_keeps_only_what_essencoder_runs() {
+        // The layout of the real portable archive (measured in the dev
+        // folder: 218 files, 259,8 MB, of which mkvmerge.exe is 27 MB).
+        let dir = std::env::temp_dir().join("essencoder-prune");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("doc")).unwrap();
+        std::fs::create_dir_all(dir.join("locale/fr")).unwrap();
+        std::fs::write(dir.join("mkvmerge.exe"), b"the one binary we call").unwrap();
+        std::fs::write(dir.join("mkvtoolnix-gui.exe"), vec![7u8; 4096]).unwrap();
+        std::fs::write(dir.join("mkvinfo.exe"), vec![7u8; 4096]).unwrap();
+        std::fs::write(dir.join("MKVToolNix.url"), b"[InternetShortcut]").unwrap();
+        std::fs::write(dir.join("doc").join("index.html"), vec![7u8; 4096]).unwrap();
+        std::fs::write(
+            dir.join("locale").join("fr").join("mkvmerge.mo"),
+            vec![7u8; 4096],
+        )
+        .unwrap();
+        // The stamp the flow writes after the swap must survive a re-run.
+        std::fs::write(dir.join(STAMP_FILE), b"{}").unwrap();
+
+        let report = prune_unlisted(&dir, &["mkvmerge.exe".to_string()]);
+        assert_eq!(report.removed_files, 5, "{report:?}");
+        assert_eq!(report.left_files, 0, "{report:?}");
+        assert!(report.removed_bytes >= 4 * 4096, "{report:?}");
+        assert!(
+            dir.join("mkvmerge.exe").is_file(),
+            "the listed binary stays"
+        );
+        assert!(dir.join(STAMP_FILE).is_file(), "the install stamp stays");
+        assert!(!dir.join("mkvtoolnix-gui.exe").exists());
+        assert!(!dir.join("MKVToolNix.url").exists());
+        assert!(!dir.join("doc").exists(), "an emptied folder goes");
+        assert!(!dir.join("locale").exists(), "recursively");
+
+        // A nested manifest path is honoured, not only flat names.
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::write(dir.join("bin").join("tool.exe"), b"x").unwrap();
+        std::fs::write(dir.join("bin").join("other.exe"), b"x").unwrap();
+        let report = prune_unlisted(&dir, &["mkvmerge.exe".into(), "bin/tool.exe".into()]);
+        assert!(
+            dir.join("bin").join("tool.exe").is_file(),
+            "a nested keep path survives"
+        );
+        assert!(!dir.join("bin").join("other.exe").exists());
+        assert_eq!(report.removed_files, 1, "{report:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The two steps the swap really performs, composed: a suite payload
+    /// activated into place comes out as only what this app runs. (There is
+    /// deliberately no "file that cannot be deleted" test here - `std` opens
+    /// files with `FILE_SHARE_DELETE` on Windows, so a held file is deleted
+    /// fine, and no portable way exists to force the refusal; the branch that
+    /// counts it stays a one-liner.)
+    #[test]
+    fn activating_a_suite_payload_leaves_only_the_runnable_binary() {
+        let root = std::env::temp_dir().join("essencoder-activate-prune");
+        let _ = std::fs::remove_dir_all(&root);
+        // The real `.7z` unpacks to a single top folder named `mkvtoolnix`.
+        let payload = root.join("tools/.staging-mkvmerge/mkvtoolnix");
+        std::fs::create_dir_all(payload.join("doc")).unwrap();
+        std::fs::write(payload.join("mkvmerge.exe"), b"the one we call").unwrap();
+        std::fs::write(payload.join("mkvtoolnix-gui.exe"), vec![7u8; 4096]).unwrap();
+        std::fs::write(payload.join("doc").join("README.html"), vec![7u8; 4096]).unwrap();
+
+        let target = root.join("tools/mkvmerge");
+        activate(&root.join("tools/.staging-mkvmerge"), &target).unwrap();
+        let report = prune_unlisted(&target, &["mkvmerge.exe".to_string()]);
+
+        assert!(target.join("mkvmerge.exe").is_file(), "the muxer survives");
+        assert!(!target.join("mkvtoolnix-gui.exe").exists());
+        assert!(!target.join("doc").exists(), "with its folders emptied");
+        assert_eq!(report.removed_files, 2, "{report:?}");
+        assert!(report.removed_bytes >= 2 * 4096, "{report:?}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn a_pinned_hit_and_a_miss_and_nothing_known_decide_differently() {
         let plan = UpdatePlan {
             tool_id: "dovi_tool".into(),
@@ -590,6 +788,7 @@ mod tests {
             size: 900_000,
             install_dir: "dovi_tool".into(),
             binaries: vec!["dovi_tool.exe".into()],
+            prune_unlisted: false,
             checksum_asset: None,
             checksum_url: None,
         };
@@ -640,6 +839,7 @@ mod tests {
             size: 3,
             install_dir: "dovi_tool".into(),
             binaries: vec!["dovi_tool.exe".into()],
+            prune_unlisted: false,
             checksum_asset: None,
             checksum_url: None,
         };
