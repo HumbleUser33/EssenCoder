@@ -446,10 +446,13 @@ fn hdr_card(ui: &mut egui::Ui, info: &VideoInfo) {
     });
 }
 
-/// Audio or subtitle tracks, one row each: fixed columns (# / description /
-/// what the mux does with it), so the notes line up down the card - and the
-/// description gets the room that is left and elides instead of pushing the
-/// note out when the card is half the page (side by side with the chapters).
+/// Audio or subtitle tracks, one row each. Every column of a row is a
+/// fixed-width cell (`theme::cell_label`, elided, full text in the
+/// tooltip), so the row's width is exactly the sum of the cells and the
+/// card can never outgrow its column - a `Grid` measured the monospace
+/// column unconstrained, and the card then overflowed the half-page
+/// column into its neighbour, which made the two cards touch (0.8.6
+/// field report).
 fn tracks_card(ui: &mut egui::Ui, title: &str, tracks: &[Track], fate: &str) {
     theme::card(ui, |ui| {
         ui.horizontal(|ui| {
@@ -460,25 +463,22 @@ fn tracks_card(ui: &mut egui::Ui, title: &str, tracks: &[Track], fate: &str) {
             ui.weak("none in this file");
             return;
         }
+        let w_idx = 36.0;
         let w_fate = 205.0;
-        let w_desc = (ui.available_width() - 34.0 - w_fate - 24.0).max(100.0);
-        egui::Grid::new(format!("tracks_{title}"))
-            .num_columns(3)
-            .spacing([12.0, 3.0])
-            .show(ui, |ui| {
-                for track in tracks {
-                    ui.monospace(format!("#{}", track.index));
-                    theme::cell_label(ui, w_desc, track.describe()).on_hover_text(track.describe());
-                    // The fate note is a bounded cell too: as a plain label
-                    // the Grid measured it unconstrained and the card grew
-                    // past its column - and past the window (field report
-                    // at the minimum window width). cell_label elides and
-                    // the tooltip carries the whole sentence.
-                    theme::cell_label(ui, w_fate, egui::RichText::new(fate).weak().small())
-                        .on_hover_text(fate);
-                    ui.end_row();
-                }
+        let row_fixed = w_idx + w_fate + 2.0 * ui.spacing().item_spacing.x;
+        let w_desc = (ui.available_width() - row_fixed).max(100.0);
+        for track in tracks {
+            ui.horizontal(|ui| {
+                theme::cell_label(
+                    ui,
+                    w_idx,
+                    egui::RichText::new(format!("#{}", track.index)).monospace(),
+                );
+                theme::cell_label(ui, w_desc, track.describe()).on_hover_text(track.describe());
+                theme::cell_label(ui, w_fate, egui::RichText::new(fate).weak().small())
+                    .on_hover_text(fate);
             });
+        }
     });
 }
 

@@ -7,7 +7,10 @@ All notable changes to EssenCoder, newest release first.
 - **The interface follows the window.** Measured at the app's minimum width:
   the Video page's track cards (Audio / Subtitle / Chapters) no longer run
   past the right edge - the note on each row is truncated with `…` and its
-  full sentence in the tooltip; the Audio page's quiet sentences wrap with
+  full sentence in the tooltip, and every card now ends exactly where the
+  cards above it end, with the page's own gap between the side-by-side pair
+  (a row wider than its column had quietly widened the whole page - the
+  track rows became fixed-width cells, so nothing overflows anymore); the Audio page's quiet sentences wrap with
   the window again; the AV1 command-line preview box now spans the page
   like the box above it instead of hugging its text; the Muxing page's
   track-title field grows with the window (the language and flag columns
