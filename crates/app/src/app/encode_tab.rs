@@ -472,10 +472,7 @@ impl EssenCoderApp {
                 self.encode.log_tab = LogTab::Encoder;
             }
             if ui
-                .selectable_label(
-                    self.encode.log_tab == LogTab::Vpy,
-                    "VapourSynth script",
-                )
+                .selectable_label(self.encode.log_tab == LogTab::Vpy, "VapourSynth script")
                 .on_hover_text(
                     "the .vpy this encode ran through vspipe, exactly as written \
                      to disk (or a note when the job read the source file directly)",
@@ -599,45 +596,43 @@ impl EssenCoderApp {
                         .id_salt("vpy_script_scroll")
                         .max_height(panel_h)
                         .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            match &self.encode.vpy_script {
-                                None => {
-                                    ui.weak(
-                                        "No encode has run yet: its VapourSynth script (or the \
+                        .show(ui, |ui| match &self.encode.vpy_script {
+                            None => {
+                                ui.weak(
+                                    "No encode has run yet: its VapourSynth script (or the \
                                          note that it reads the file directly) appears here.",
-                                    );
-                                }
-                                Some((_, script)) if script.is_empty() => {
-                                    ui.weak(
-                                        "This encode read the source file directly - no filter \
+                                );
+                            }
+                            Some((_, script)) if script.is_empty() => {
+                                ui.weak(
+                                    "This encode read the source file directly - no filter \
                                          runs, so there is no VapourSynth script.",
-                                    );
-                                }
-                                Some((command, script)) => {
-                                    ui.horizontal(|ui| {
-                                        ui.label(theme::strong("vspipe feeds the encoder:"));
-                                        if ui
-                                            .button("Copy")
-                                            .on_hover_text("copy the vspipe command line")
-                                            .clicked()
-                                        {
-                                            ui.ctx().copy_text(command.clone());
-                                        }
-                                    });
-                                    ui.monospace(egui::RichText::new(command).small());
-                                    ui.add_space(6.0);
-                                    ui.horizontal(|ui| {
-                                        ui.label(theme::strong("The .vpy script:"));
-                                        if ui
-                                            .button("Copy")
-                                            .on_hover_text("copy the script exactly as written")
-                                            .clicked()
-                                        {
-                                            ui.ctx().copy_text(script.clone());
-                                        }
-                                    });
-                                    ui.monospace(egui::RichText::new(script).small());
-                                }
+                                );
+                            }
+                            Some((command, script)) => {
+                                ui.horizontal(|ui| {
+                                    ui.label(theme::strong("vspipe feeds the encoder:"));
+                                    if ui
+                                        .button("Copy")
+                                        .on_hover_text("copy the vspipe command line")
+                                        .clicked()
+                                    {
+                                        ui.ctx().copy_text(command.clone());
+                                    }
+                                });
+                                ui.monospace(egui::RichText::new(command).small());
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(theme::strong("The .vpy script:"));
+                                    if ui
+                                        .button("Copy")
+                                        .on_hover_text("copy the script exactly as written")
+                                        .clicked()
+                                    {
+                                        ui.ctx().copy_text(script.clone());
+                                    }
+                                });
+                                ui.monospace(egui::RichText::new(script).small());
                             }
                         });
                 }
