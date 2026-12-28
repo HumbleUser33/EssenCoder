@@ -2,7 +2,7 @@
 
 All notable changes to EssenCoder, newest release first.
 
-## 0.9.0 - unreleased
+## 0.8.9 - unreleased
 
 - **New "Extract HDR metadata" button on the HDR page**: runs the encoder's
   own dovi_tool / hdr10plus_tool extraction on this movie (MP4 sources

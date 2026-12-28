@@ -193,8 +193,8 @@ impl DynamicHdr {
 }
 
 /// `dovi_tool` args extracting the Dolby Vision RPU from the source
-/// (verified against dovi_tool 2.3.4: reads Matroska directly and picks
-/// the video track itself).
+/// (verified against dovi_tool 2.3.4 and 2.3.5: reads Matroska directly and
+/// picks the video track itself).
 pub fn dovi_extract_args(source: &std::path::Path, out: &std::path::Path) -> Vec<String> {
     vec![
         "extract-rpu".to_string(),

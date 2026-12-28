@@ -40,7 +40,8 @@ pub enum ProgressStage {
     GrainScenes,
     /// Dynamic HDR metadata extraction (`dovi_tool` / `hdr10plus_tool`).
     /// One silent child process: their progress bars hide themselves when
-    /// stderr is a pipe (indicatif, verified with dovi_tool 2.3.4: nothing
+    /// stderr is a pipe (indicatif, verified with dovi_tool 2.3.4 and 2.3.5:
+    /// nothing
     /// at all reaches the pipe, and upstream offers no flag to force it),
     /// so this stage has no counters - an animated bar.
     HdrExtract,

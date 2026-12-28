@@ -6,6 +6,10 @@
       "2.3.4": {
         "dovi_tool-2.3.4-x86_64-pc-windows-msvc.zip": "0d9733d311dfe49f9dca0c350f7e6d978182673d333c6f07f7365daf9e6c81eb",
         "libdovi-3.4.0-x86_64-pc-windows-msvc.zip": "d3479f756c81cbb2b77dfeefd070caf06593eb30da10876915f3bd3e1ebcc2e3"
+      },
+      "2.3.5": {
+        "dovi_tool-2.3.5-x86_64-pc-windows-msvc.zip": "244b71cb4cbb589e35afb153828549b5e8b4092f1164a44eda703e1d8db54c87",
+        "libdovi-3.5.0-x86_64-pc-windows-msvc.zip": "f8b98059b253e19e597c3377026b7205695dda1fd015e48baf874dcb92e9dea1"
       }
     },
     "fft3dneocl": {
