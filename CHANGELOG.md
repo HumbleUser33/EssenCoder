@@ -2,6 +2,26 @@
 
 All notable changes to EssenCoder, newest release first.
 
+## 0.9.0 - unreleased
+
+- **New "Extract HDR metadata" button on the HDR page**: runs the encoder's
+  own dovi_tool / hdr10plus_tool extraction on this movie (MP4 sources
+  included) without committing to an encode, shows the result files, and
+  warms the metadata cache so the next encode skips it. Cancellable.
+- **New log tab on the Encode page: "VapourSynth script"** - the exact .vpy
+  (and the vspipe line) the running or finished job went through, with Copy
+  buttons; a job that read the file directly says so.
+- **The Denoise strength picker is a frame now**: one fixed-size picture
+  area across the page instead of a small window; the large pictures show
+  as many real pixels as the frame holds and pan from the film's grain
+  region.
+- **Audio track rows use the room they have**: the description stops being
+  cut at a fixed width, and the full line shows on hover.
+- **Opus for 7.1 now targets 300 kbps** (mono / stereo / 5.1 unchanged).
+- **Fresh installs start with Dynamics = Soft** (gentler volume for evening
+  listening); existing installs keep their sound.
+- **Queue rows stopped repeating** the encoder's last line under the bar.
+
 ## 0.8.8 - 2026-12-22
 
 - **New audio queue on the Audio page**: the Opus encode of several movies
