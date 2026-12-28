@@ -1322,9 +1322,11 @@ impl EssenCoderApp {
             });
         self.encode.autofit.sample_sel = sel;
         // The pan sliders open ON the grain region the probe picked (the
-        // small pictures show exactly that window), so they start where
-        // the film says the grain lives - and the reset button returns
-        // there. Frame size = the user-cropped frame, like the masters.
+        // small pictures show exactly that window): the region's own size
+        // is the anchor, so the first master window - wider than the region
+        // - reveals extra film to the right/below, and the "Back to the
+        // grain region" button returns to this exact pan (same anchor, no
+        // jump). Frame size = the user-cropped frame, like the masters.
         if let Some(info) = &self.encode.info {
             let c = self.encode.settings.filters.crop;
             let r = &samples.info.region;
@@ -1334,6 +1336,7 @@ impl EssenCoderApp {
                     info.width.saturating_sub(c.left + c.right),
                     info.height.saturating_sub(c.top + c.bottom),
                 ),
+                (r[2], r[3]),
             );
             self.encode.autofit.pan_x = px;
             self.encode.autofit.pan_y = py;

@@ -760,23 +760,34 @@ pub fn sample_sigma(kind: &str) -> f64 {
         .unwrap_or(0.0)
 }
 
-/// The pan values (0..=1, the axis `crop::view_origin` reads) that put
-/// the picker window exactly on a region the probe picked: the full-frame
-/// preview opens ON the grainy region, and the reset button returns
-/// there. An axis where the frame is exactly the window's size has one
-/// position only: 0.0.
-pub fn pan_for_region(region: (u32, u32, u32, u32), frame: (u32, u32)) -> (f32, f32) {
-    let one = |extent: u32, view: u32, at: u32| -> f32 {
+/// The fixed height (UI points) of the Denoise picker's picture frame:
+/// every strength draws inside the same rectangle, whatever the window or
+/// the texture. The width is the page's.
+pub const PICKER_FRAME_H_PT: f32 = 300.0;
+
+/// The pan values (0..=1, the axis `crop::view_origin` reads) that bring a
+/// region the probe picked to the CENTER of a preview window of `view` px
+/// moving over a `frame` px film: the full-frame preview opens ON the
+/// grainy region, and the reset button returns there. An axis where the
+/// frame is not larger than the window has one position only: 0.0.
+pub fn pan_for_region(
+    region: (u32, u32, u32, u32),
+    frame: (u32, u32),
+    view: (u32, u32),
+) -> (f32, f32) {
+    let one = |extent: u32, view: u32, at: u32, size: u32| -> f32 {
         let free = extent.saturating_sub(view);
         if free == 0 {
             0.0
         } else {
-            (at.min(free) as f64 / free as f64) as f32
+            // Region center, minus half the window, clamped to the travel.
+            let origin = (at + size / 2).saturating_sub(view / 2).min(free);
+            (origin as f64 / free as f64) as f32
         }
     };
     (
-        one(frame.0, region.2, region.0),
-        one(frame.1, region.3, region.1),
+        one(frame.0, view.0, region.0, region.2),
+        one(frame.1, view.1, region.1, region.3),
     )
 }
 
@@ -1121,15 +1132,25 @@ mod tests {
 
     #[test]
     fn pan_for_region_lands_the_window_exactly_on_the_picked_cut() {
-        // The picker's pan starts where the probe measured the grain:
-        // view_origin(pan_for_region(region)) must give the region back.
-        let (px, py) = pan_for_region((1000, 500, 480, 270), (3840, 2160));
+        // A window exactly the region's size: the old exact placement, the
+        // round-trip through view_origin must give the region back.
+        let (px, py) = pan_for_region((1000, 500, 480, 270), (3840, 2160), (480, 270));
         assert_eq!(crate::crop::view_origin(3840, 480, px), 1000);
         assert_eq!(crate::crop::view_origin(2160, 270, py), 500);
+        // A wider window (the picker's real shape): the region ends up
+        // CENTERED, origin = region center - window/2 = 1240 - 480 = 760.
+        let (px, _) = pan_for_region((1000, 500, 480, 270), (3840, 2160), (960, 270));
+        assert_eq!(crate::crop::view_origin(3840, 960, px), 760);
         // An axis with no room has one position, and a region past the
         // travel (small source) clamps to the far end instead of 1.0+.
-        assert_eq!(pan_for_region((0, 700, 480, 270), (480, 2160)).0, 0.0);
-        assert_eq!(pan_for_region((9999, 0, 480, 270), (1000, 1000)).0, 1.0);
+        assert_eq!(
+            pan_for_region((0, 700, 480, 270), (480, 2160), (480, 270)).0,
+            0.0
+        );
+        assert_eq!(
+            pan_for_region((9999, 0, 480, 270), (1000, 1000), (480, 270)).0,
+            1.0
+        );
     }
 
     #[test]

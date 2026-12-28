@@ -245,12 +245,22 @@ impl EssenCoderApp {
                                     info.region[2], info.region[3], info.frame
                                 ));
                                 // 1:1 like the crop preview: real pixels
-                                // at any Windows display scaling.
+                                // at any Windows display scaling. The frame
+                                // is a FIXED height (300 UI px) and takes the
+                                // page's whole width; a master picture fills
+                                // it 1:1 by showing exactly as many source
+                                // pixels as the box (vw x vh), so a wider
+                                // window reveals more of the frame. The small
+                                // cached pictures (only iw x ih pixels) draw
+                                // centered at their native 1:1 size.
                                 let ppp = ui.ctx().pixels_per_point().max(0.1);
+                                let (iw, ih) = (info.region[2], info.region[3]);
                                 let size = egui::vec2(
-                                    info.region[2] as f32 / ppp,
-                                    info.region[3] as f32 / ppp,
+                                    ui.available_width().max(iw as f32 / ppp),
+                                    af::PICKER_FRAME_H_PT,
                                 );
+                                let vw = (size.x * ppp).round().max(1.0) as u32;
+                                let vh = (af::PICKER_FRAME_H_PT * ppp).round().max(1.0) as u32;
                                 // One picture at a time in a single fixed
                                 // frame: the buttons swap the image INSIDE
                                 // the same rectangle, so switching between
@@ -427,7 +437,6 @@ impl EssenCoderApp {
                                             i.height.saturating_sub(c.top + c.bottom),
                                         )
                                     });
-                                let (iw, ih) = (info.region[2], info.region[3]);
                                 let mut pan_x = st.pan_x;
                                 let mut pan_y = st.pan_y;
                                 let masters = st
@@ -435,7 +444,9 @@ impl EssenCoderApp {
                                     .as_ref()
                                     .filter(|m| m.key == samples.paths[0]);
                                 let masters_running = st.masters_busy;
-                                if theme::pan_sliders(ui, &mut pan_x, &mut pan_y, mw > iw, mh > ih)
+                                // The window that pans is the box's pixel
+                                // size (vw x vh), not the probe's 480x270.
+                                if theme::pan_sliders(ui, &mut pan_x, &mut pan_y, mw > vw, mh > vh)
                                 {
                                     new_pan = Some((pan_x, pan_y));
                                     want_masters = true;
@@ -452,6 +463,7 @@ impl EssenCoderApp {
                                         let (px, py) = af::pan_for_region(
                                             (info.region[0], info.region[1], iw, ih),
                                             (mw, mh),
+                                            (iw, ih),
                                         );
                                         pan_x = px;
                                         pan_y = py;
@@ -528,35 +540,51 @@ impl EssenCoderApp {
                                         let (rect, _) =
                                             ui.allocate_exact_size(size, egui::Sense::hover());
                                         // A master draws its pan window out of
-                                        // the full frame; the small cached
-                                        // picture fills the frame as before.
-                                        let uv = match master_tex {
+                                        // the full frame at 1:1 (the window is
+                                        // the box's pixel size); the small cached
+                                        // picture has only iw x ih pixels, so it
+                                        // draws centered at its native size (still
+                                        // 1:1), never stretched to fill the box.
+                                        match master_tex {
                                             Some(_) => {
                                                 let res = t.resolution();
                                                 let (tw, th) = (res[0] as u32, res[1] as u32);
+                                                let (vw, vh) = (vw.min(tw), vh.min(th));
                                                 let ox = essencoder_core::crop::view_origin(
-                                                    tw, iw, pan_x,
+                                                    tw, vw, pan_x,
                                                 );
                                                 let oy = essencoder_core::crop::view_origin(
-                                                    th, ih, pan_y,
+                                                    th, vh, pan_y,
                                                 );
-                                                egui::Rect::from_min_max(
+                                                let uv = egui::Rect::from_min_max(
                                                     egui::pos2(
                                                         ox as f32 / tw as f32,
                                                         oy as f32 / th as f32,
                                                     ),
                                                     egui::pos2(
-                                                        (ox + iw) as f32 / tw as f32,
-                                                        (oy + ih) as f32 / th as f32,
+                                                        (ox + vw) as f32 / tw as f32,
+                                                        (oy + vh) as f32 / th as f32,
                                                     ),
-                                                )
+                                                );
+                                                ui.painter()
+                                                    .image(t.id(), rect, uv, egui::Color32::WHITE);
                                             }
-                                            None => egui::Rect::from_min_max(
-                                                egui::pos2(0.0, 0.0),
-                                                egui::pos2(1.0, 1.0),
-                                            ),
-                                        };
-                                        ui.painter().image(t.id(), rect, uv, egui::Color32::WHITE);
+                                            None => {
+                                                let sub = egui::Rect::from_center_size(
+                                                    rect.center(),
+                                                    egui::vec2(
+                                                        iw as f32 / ppp,
+                                                        ih as f32 / ppp,
+                                                    ),
+                                                );
+                                                let uv = egui::Rect::from_min_max(
+                                                    egui::pos2(0.0, 0.0),
+                                                    egui::pos2(1.0, 1.0),
+                                                );
+                                                ui.painter()
+                                                    .image(t.id(), sub, uv, egui::Color32::WHITE);
+                                            }
+                                        }
                                         // Border so the fixed frame reads as
                                         // one slot even while the image swaps.
                                         ui.painter().rect_stroke(
