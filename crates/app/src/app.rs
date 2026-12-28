@@ -79,6 +79,13 @@ pub enum WorkerEvent {
     EncodeLine(String),
     /// Exact command line of the final pass (for the "Command line" block).
     CommandLine(String),
+    /// The VapourSynth script the worker actually wrote for this encode,
+    /// plus the `vspipe -c y4m <script> -` line that fed the encoder: the
+    /// "VapourSynth script" tab. An empty `script` means the job read the
+    /// source file directly (no filter, no pipe) - sent once per job either
+    /// way, so a queued run (whose settings are frozen at add time) reports
+    /// the same truth the page shows.
+    VpyScript { command: String, script: String },
     /// One child process a job started: its stage label and the exact
     /// command line, in spawn order (the "Command lines" card -
     /// remote diagnosis without the log file, since 0.6.0).
@@ -833,6 +840,9 @@ impl EssenCoderApp {
                         .push_job_command("final pass".to_string(), line.clone());
                     self.encode.command_line = Some(line);
                 }
+                WorkerEvent::VpyScript { command, script } => {
+                    self.encode.vpy_script = Some((command, script));
+                }
                 WorkerEvent::JobCommand { label, line } => {
                     self.encode.push_job_command(label, line);
                 }
@@ -1229,11 +1239,27 @@ mod tests {
         for tab in [
             encode_tab::LogTab::Commands,
             encode_tab::LogTab::Encoder,
+            encode_tab::LogTab::Vpy,
             encode_tab::LogTab::App,
         ] {
             for with_commands in [true, false] {
                 let mut app = EssenCoderApp::default();
                 app.encode.log_tab = tab;
+                // The VapourSynth tab in both of its real states: a written
+                // script (tall, to stress the panel) or a direct-read job.
+                if tab == encode_tab::LogTab::Vpy {
+                    app.encode.vpy_script = Some(if with_commands {
+                        (
+                            "vspipe -c y4m out.essencoder.vpy -".to_string(),
+                            (0..20)
+                                .map(|i| format!("clip = step_{i} # a long script line"))
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                        )
+                    } else {
+                        (String::new(), String::new())
+                    });
+                }
                 for i in 0..7 {
                     app.log.push(format!("[2026-12-07] app line {i}"));
                 }

@@ -67,6 +67,9 @@ pub enum LogTab {
     /// The encoder's own output - the page's default.
     #[default]
     Encoder,
+    /// The `.vpy` the encode ran through vspipe (or "no pipe" for a direct
+    /// job): the filter chain, exactly as the worker wrote it to disk.
+    Vpy,
     /// What EssenCoder itself reports (the same lines as data/app.log).
     App,
 }
@@ -141,6 +144,11 @@ pub struct EncodeState {
     /// The command line the worker actually started the final pass with
     /// (shown in the "Command line" block; empty until an encode ran).
     pub command_line: Option<String>,
+    /// The VapourSynth script the worker wrote for the running/last encode
+    /// (the "VapourSynth script" tab): the vspipe line + the `.vpy` text,
+    /// or `Some(("", ""))` when the job read the source directly. `None`
+    /// until a job reaches that point; cleared when a job starts.
+    pub vpy_script: Option<(String, String)>,
     /// Every child process this job started, in spawn order (the
     /// "Command lines" block): stage label + exact command line.
     /// Cleared when a job starts, kept after it ends for diagnosis.
@@ -465,6 +473,19 @@ impl EssenCoderApp {
             }
             if ui
                 .selectable_label(
+                    self.encode.log_tab == LogTab::Vpy,
+                    "VapourSynth script",
+                )
+                .on_hover_text(
+                    "the .vpy this encode ran through vspipe, exactly as written \
+                     to disk (or a note when the job read the source file directly)",
+                )
+                .clicked()
+            {
+                self.encode.log_tab = LogTab::Vpy;
+            }
+            if ui
+                .selectable_label(
                     self.encode.log_tab == LogTab::App,
                     format!("App log ({app_n})"),
                 )
@@ -570,6 +591,53 @@ impl EssenCoderApp {
                         .show(ui, |ui| {
                             for line in &self.encode.encoder_log {
                                 ui.monospace(egui::RichText::new(line).small());
+                            }
+                        });
+                }
+                LogTab::Vpy => {
+                    egui::ScrollArea::vertical()
+                        .id_salt("vpy_script_scroll")
+                        .max_height(panel_h)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            match &self.encode.vpy_script {
+                                None => {
+                                    ui.weak(
+                                        "No encode has run yet: its VapourSynth script (or the \
+                                         note that it reads the file directly) appears here.",
+                                    );
+                                }
+                                Some((_, script)) if script.is_empty() => {
+                                    ui.weak(
+                                        "This encode read the source file directly - no filter \
+                                         runs, so there is no VapourSynth script.",
+                                    );
+                                }
+                                Some((command, script)) => {
+                                    ui.horizontal(|ui| {
+                                        ui.label(theme::strong("vspipe feeds the encoder:"));
+                                        if ui
+                                            .button("Copy")
+                                            .on_hover_text("copy the vspipe command line")
+                                            .clicked()
+                                        {
+                                            ui.ctx().copy_text(command.clone());
+                                        }
+                                    });
+                                    ui.monospace(egui::RichText::new(command).small());
+                                    ui.add_space(6.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(theme::strong("The .vpy script:"));
+                                        if ui
+                                            .button("Copy")
+                                            .on_hover_text("copy the script exactly as written")
+                                            .clicked()
+                                        {
+                                            ui.ctx().copy_text(script.clone());
+                                        }
+                                    });
+                                    ui.monospace(egui::RichText::new(script).small());
+                                }
                             }
                         });
                 }
@@ -1015,6 +1083,7 @@ impl EssenCoderApp {
         self.encode.stage_shown = None;
         self.encode.encoder_log.clear();
         self.encode.command_line = None;
+        self.encode.vpy_script = None;
         self.encode.job_commands.clear();
         self.encode.cancel = Arc::new(Cancel::new());
         self.encode.pids = Arc::new(Mutex::new(Vec::new()));

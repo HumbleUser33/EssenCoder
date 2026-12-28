@@ -403,9 +403,22 @@ pub(crate) fn spawn_worker(
             for note in refresh_vapoursynth_plugins(&vs_root) {
                 send(WorkerEvent::EncodeLine(note));
             }
+            // Report the exact script the encode runs: the page's
+            // "VapourSynth script" tab, and a queued job (settings frozen at
+            // add time) tells the same truth the worker really used.
+            send(WorkerEvent::VpyScript {
+                command: format!("{} -c y4m {} -", vspipe_exe.display(), vpy_path.display()),
+                script,
+            });
             pipeline = Some((vspipe_exe, vpy_path));
             PathBuf::from("-")
         } else {
+            // No filter: the encoder demuxes the source itself. Say so so
+            // the tab never looks like it lost the script.
+            send(WorkerEvent::VpyScript {
+                command: String::new(),
+                script: String::new(),
+            });
             source.clone()
         };
 

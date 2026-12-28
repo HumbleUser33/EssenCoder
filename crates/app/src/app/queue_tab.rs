@@ -803,6 +803,7 @@ impl EssenCoderApp {
             self.encode.stage_shown = None;
             self.encode.encoder_log.clear();
             self.encode.command_line = None;
+            self.encode.vpy_script = None;
             self.encode.job_commands.clear();
             self.push_log(format!("job #{id} started: {}", output.display()));
             self.persist_queue();
