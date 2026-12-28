@@ -107,9 +107,18 @@ impl EssenCoderApp {
                                 a.tracks.remove(p);
                             }
                         }
-                        // Fixed width keeps the delay columns aligned.
-                        theme::cell_label(ui, 260.0, tr.describe());
-                        if a.opus.reencode && tr.codec.eq_ignore_ascii_case("opus") {
+                        // The description takes everything the row has left
+                        // after the delay field (and the rare "already Opus"
+                        // note): the old fixed 260 column hid the channel
+                        // count of the longer lines. Every row starts at the
+                        // same x and measures the same room, so the delay
+                        // fields still line up.
+                        let note = a.opus.reencode && tr.codec.eq_ignore_ascii_case("opus");
+                        let reserve = if note { 235.0 } else { 120.0 };
+                        let desc_w = (ui.available_width() - reserve).max(260.0);
+                        let full = tr.describe();
+                        theme::cell_label(ui, desc_w, full.clone()).on_hover_text(full);
+                        if note {
                             ui.weak("already Opus - copied").on_hover_text(
                                 "Re-encoding Opus over Opus would only lose quality \
                                      again: this track is copied into the MKV unchanged \
