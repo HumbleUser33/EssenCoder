@@ -531,17 +531,8 @@ impl EssenCoderApp {
                     }
                 });
             }
-            // Running job: the newest encoder line, so the startup phase is
-            // not a black hole (its own line, never crowding the bar).
-            if matches!(job.state, JobState::Running) {
-                if let Some(line) = self.encode.encoder_log.iter().last() {
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(line).weak().small())
-                            .truncate()
-                            .selectable(false),
-                    );
-                }
-            }
+            // (No encoder-line echo here: the "Encoder output" tab at the
+            // bottom of the page is the one place that text belongs to.)
             ui.separator();
         }
 
