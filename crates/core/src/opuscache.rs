@@ -36,10 +36,14 @@ use crate::hdrcache::{fnv1a64, stamp_of, stamp_path};
 /// sound); the version bump means every movie is encoded once more with the
 /// new method, then the cache replays as before.
 ///
-/// The `dynamics` mode is in the key ONLY when it is not the default
-/// (`Original`): a default-mode key must stay byte-identical to the ones
-/// written before the option existed, or every cached movie would re-encode
-/// for an option its user never touched (the item 45 pattern).
+/// The `dynamics` mode is in the key for every mode except `Original`: the
+/// suffix-free shape is, and stays, the key of the files encoded without a
+/// compressor (those written before the option, and `Original` ones since).
+/// This is deliberately not tied to the shipped default, which 0.9 flipped
+/// to `Soft` - a Soft request must carry its own key even though it is the
+/// default now (the item 45 pattern for the other options stays: a default
+/// a user never touched must not re-encode their movies, and Original
+/// installs never touched anything).
 pub fn settings_signature(s: &OpusSettings, stream_index: u32) -> String {
     let mut sig = format!(
         "opus-v2;idx={stream_index};br={};mode={:?};tune={:?};frame={};loss={};downmix={:?};norm={};phase={};target={:?};floor={}",
@@ -54,7 +58,12 @@ pub fn settings_signature(s: &OpusSettings, stream_index: u32) -> String {
         s.target,
         s.never_reduce
     );
-    if s.dynamics != OpusDynamics::default() {
+    // The suffix marker is keyed on `Original` itself, never on
+    // `OpusDynamics::default()`: the no-suffix shape is the historical key
+    // of files encoded without a compressor (before the option, and in
+    // `Original` since), and a `Soft` request must never look like one of
+    // them just because 0.9 made `Soft` the shipped default.
+    if s.dynamics != OpusDynamics::Original {
         sig.push_str(&format!(";dyn={:?}", s.dynamics));
     }
     sig
@@ -320,30 +329,33 @@ mod tests {
     }
 
     #[test]
-    fn dynamics_only_moves_the_key_when_a_mode_is_chosen() {
-        // The shipped default (`Original`) must keep the key byte-identical
-        // to the ones written before the option existed, or every cached
-        // movie would re-encode for a feature its user never touched.
+    fn only_original_keeps_the_historical_suffix_free_key() {
+        // The no-suffix key shape belongs to `Original` forever - it is what
+        // every file written before the option carried. The 0.9 flip of the
+        // shipped default to Soft must NOT let a Soft key look like that
+        // (the signature function is keyed on `Original`, not on
+        // `default()`), or a compressor-less file would be served for a
+        // Soft request.
         let f = fixture("dynamics");
-        let default = settings_signature(&settings(), 1);
-        assert!(!default.contains("dyn"), "{default}");
-        let mut soft = settings();
-        soft.dynamics = crate::encode::OpusDynamics::Soft;
-        let soft_sig = settings_signature(&soft, 1);
+        let mut original = settings();
+        original.dynamics = crate::encode::OpusDynamics::Original;
+        let orig_sig = settings_signature(&original, 1);
+        assert!(!orig_sig.contains("dyn"), "{orig_sig}");
+        let soft_sig = settings_signature(&settings(), 1); // the new default is Soft
         assert!(soft_sig.contains(";dyn=Soft"), "{soft_sig}");
         let mut balanced = settings();
         balanced.dynamics = crate::encode::OpusDynamics::Balanced;
         let bal_sig = settings_signature(&balanced, 1);
         assert!(bal_sig.contains(";dyn=Balanced"), "{bal_sig}");
-        assert_ne!(soft_sig, default);
-        assert_ne!(bal_sig, default);
+        assert_ne!(soft_sig, orig_sig);
+        assert_ne!(bal_sig, orig_sig);
         assert_ne!(soft_sig, bal_sig);
         // And the split is real, not just words: the modes keep their own
         // files side by side.
-        produce(&f, &default, b"opus original");
+        produce(&f, &orig_sig, b"opus original");
         produce(&f, &soft_sig, b"opus soft");
         assert_eq!(
-            std::fs::read(lookup(&f.cache, &f.source, &f.ffmpeg, &default).unwrap()).unwrap(),
+            std::fs::read(lookup(&f.cache, &f.source, &f.ffmpeg, &orig_sig).unwrap()).unwrap(),
             b"opus original"
         );
         assert_eq!(

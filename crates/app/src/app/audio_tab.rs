@@ -200,10 +200,10 @@ fn opus_section_ui(
                 )
                 .on_hover_text(
                     "0 = automatic by the track's channel count AFTER Downmix: mono 96, \
-                     stereo 160, 5.1 and above 250 kbps.\nAny other value forces that \
+                     stereo 160, 5.1 250, 7.1 and above 300 kbps.\nAny other value forces that \
                      bitrate on every re-encoded track.",
                 );
-                ui.weak("0 = auto (mono 96 / stereo 160 / 5.1 250)");
+                ui.weak("0 = auto (mono 96 / stereo 160 / 5.1 250 / 7.1 300)");
             });
             ui.end_row();
             ui.label("Mode");
@@ -389,7 +389,8 @@ fn opus_section_ui(
                                 "after the gain, a gentle compressor pulls sustained loud\n\
                                  passages down a few dB: dialogue does not move, the 30 ms\n\
                                  attack keeps a fast hit's punch. Good for evening listening\n\
-                                 without riding the volume. 5.1 stays 5.1 (measured).",
+                                 without riding the volume. 5.1 stays 5.1 (measured).\n\
+                                 New installs start on this choice.",
                             ),
                             (
                                 OpusDynamics::Balanced,

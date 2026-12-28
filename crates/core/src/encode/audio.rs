@@ -117,15 +117,19 @@ impl OpusTarget {
 /// changed downstream).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OpusDynamics {
-    /// One static gain, the film's own contrast preserved (the behavior of
-    /// every EssenCoder release before this option).
+    /// One static gain, the film's own contrast preserved. The enum default
+    /// ON PURPOSE: it is the fallback for files written before the option
+    /// existed (see [`OpusSettingsRepr::dynamics`]), and those files did
+    /// exactly this - no settings migration may ever make an existing
+    /// install change its sound by itself. New installs get Soft through
+    /// [`OpusSettings::default`].
     #[default]
     Original,
     /// After the gain, a gentle compressor: sustained loud passages come
     /// down a few dB, quiet ones do not move, transients keep their punch
     /// (30 ms attack). The threshold is linear 0.126, which is -18 dBFS
     /// (the bundled build takes a linear value here, NOT the `-18dB` text
-    /// other ffmpeg docs show).
+    /// other ffmpeg docs show). Shipped default for new installs since 0.9.
     Soft,
     /// ffmpeg's `loudnorm` in dynamic mode: dialogue and action meet in the
     /// middle around the [`OpusSettings::target`]. Clearly flattens the
@@ -203,7 +207,7 @@ pub struct OpusSettings {
     #[serde(default)]
     pub reencode: bool,
     /// Opus bitrate in kbit/s; 0 = auto by channel count
-    /// (mono 96, stereo 160, 5.1 and above 250 - the 250 the user
+    /// (mono 96, stereo 160, 5.1 250, 7.1 and above 300 - the 250 the user
     /// standardizes on for 5.1, scaled down where it would be wasted).
     #[serde(default)]
     pub bitrate_kbps: u32,
@@ -236,7 +240,8 @@ pub struct OpusSettings {
     /// both ways can turn this off.
     pub never_reduce: bool,
     /// How the loud/quiet contrast is treated on the way in (see
-    /// [`OpusDynamics`]). Applies only while `normalize` is on - the same
+    /// [`OpusDynamics`]; a fresh install starts on `Soft`). Applies only
+    /// while `normalize` is on - the same
     /// gate as the target: normalize off keeps the source sound exactly.
     pub dynamics: OpusDynamics,
 }
@@ -322,7 +327,12 @@ impl Default for OpusSettings {
             phase_inversion: true,
             target: OpusTarget::default(),
             never_reduce: true,
-            dynamics: OpusDynamics::default(),
+            // New installs start on Soft (0.9). Deliberately NOT
+            // `OpusDynamics::default()`: the enum default is Original, the
+            // fallback every file written before the option must keep, and
+            // a stored file keeps its own value either way - only a
+            // settings.json that does not exist yet reaches this line.
+            dynamics: OpusDynamics::Soft,
         }
     }
 }
@@ -409,9 +419,9 @@ fn opus_effective_channels(s: &OpusSettings, source_channels: Option<u32>) -> u3
 
 /// Opus bitrate for one track (kbit/s): the manual value when > 0, else
 /// auto by the effective channel count (a downmix on the Audio page
-/// counts) - mono 96, stereo 160, 5.1 and above 250 (the 250 the user
-/// standardizes on for 5.1, scaled down where it would only bloat the
-/// file). An unknown channel count assumes stereo: a smaller file beats
+/// counts) - mono 96, stereo 160, 5.1 250 (the 250 the user standardizes
+/// on), 7.1 and above 300 (the extra channels need proportionally more).
+/// An unknown channel count assumes stereo: a smaller file beats
 /// an over-sized guess.
 pub(crate) fn opus_bitrate_kbps(s: &OpusSettings, channels: Option<u32>) -> u32 {
     if s.bitrate_kbps > 0 {
@@ -420,7 +430,8 @@ pub(crate) fn opus_bitrate_kbps(s: &OpusSettings, channels: Option<u32>) -> u32 
     match opus_effective_channels(s, channels) {
         0 | 1 => 96,
         2 => 160,
-        _ => 250,
+        3..=6 => 250,
+        _ => 300,
     }
 }
 

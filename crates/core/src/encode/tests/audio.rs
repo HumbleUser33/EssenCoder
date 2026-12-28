@@ -7,8 +7,11 @@ fn opus_direct_fallback_mirrors_the_flac_pair_in_one_run() {
     // settings (including the canonical surround layout) as step 3,
     // same explicit `-f opus` for the staged name - and no FLAC.
     let p = std::path::Path::new;
+    // Original dynamics: this test pins the one static gain + downmix, and
+    // a compressor would clutter the exact filter string it checks.
     let s = crate::encode::OpusSettings {
         reencode: true,
+        dynamics: crate::encode::OpusDynamics::Original,
         ..Default::default()
     };
     let args = opus_direct_args(
@@ -42,6 +45,7 @@ fn opus_direct_fallback_mirrors_the_flac_pair_in_one_run() {
     let s_mono = crate::encode::OpusSettings {
         reencode: true,
         downmix: OpusDownmix::Mono,
+        dynamics: crate::encode::OpusDynamics::Original,
         ..Default::default()
     };
     let args = opus_direct_args(
@@ -78,7 +82,8 @@ fn opus_bitrate_is_auto_by_channel_count_or_manual() {
     assert_eq!(opus_bitrate_kbps(&auto, Some(1)), 96);
     assert_eq!(opus_bitrate_kbps(&auto, Some(2)), 160);
     assert_eq!(opus_bitrate_kbps(&auto, Some(6)), 250); // 5.1
-    assert_eq!(opus_bitrate_kbps(&auto, Some(8)), 250); // 7.1
+    assert_eq!(opus_bitrate_kbps(&auto, Some(7)), 300); // 6.1
+    assert_eq!(opus_bitrate_kbps(&auto, Some(8)), 300); // 7.1
                                                         // A probe that did not report channels assumes stereo.
     assert_eq!(opus_bitrate_kbps(&auto, None), 160);
     let manual = crate::encode::OpusSettings {
@@ -86,6 +91,13 @@ fn opus_bitrate_is_auto_by_channel_count_or_manual() {
         ..Default::default()
     };
     assert_eq!(opus_bitrate_kbps(&manual, Some(6)), 192);
+    // The bitrate counts the EFFECTIVE channels: a 7.1 downmixed to stereo
+    // pays the stereo rung, not 300.
+    let down = crate::encode::OpusSettings {
+        downmix: crate::encode::OpusDownmix::Stereo,
+        ..Default::default()
+    };
+    assert_eq!(opus_bitrate_kbps(&down, Some(8)), 160);
 }
 
 #[test]
@@ -485,8 +497,11 @@ fn the_opus_step_applies_the_gain_exactly_like_the_direct_path() {
     // Both paths must hand ffmpeg the same filter string, or the FLAC
     // relay would silently change the volume of the track it rescues.
     let p = std::path::Path::new;
+    // Original dynamics: both paths must agree on the bare gain string,
+    // which is what the FLAC relay shares with the direct rescue.
     let s = crate::encode::OpusSettings {
         downmix: OpusDownmix::Stereo,
+        dynamics: crate::encode::OpusDynamics::Original,
         ..Default::default()
     };
     let want = "-af volume=-3.5dB -ac 2";

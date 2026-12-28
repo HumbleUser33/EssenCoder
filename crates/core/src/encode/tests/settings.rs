@@ -67,6 +67,33 @@ fn dynamics_default_is_original_for_every_older_file() {
 }
 
 #[test]
+fn a_fresh_install_starts_on_soft_while_old_files_stay_original() {
+    // 0.9: the shipped default is Soft for settings.json files that do not
+    // exist yet (and so for every settings built in memory - profiles,
+    // test jobs). A file already on disk carries its own value or, when it
+    // predates the option, the enum fallback - Original, the sound it made.
+    assert_eq!(OpusSettings::default().dynamics, OpusDynamics::Soft);
+    let fresh: OpusSettings = serde_json::from_str("{}").unwrap();
+    assert_eq!(
+        fresh.dynamics,
+        OpusDynamics::Original,
+        "no key = the old sound"
+    );
+    // Soft rides the encode: the static gain stays, the compressor follows.
+    let p = std::path::Path::new;
+    let a = opus_encode_args(
+        p("a.flac"),
+        p("a.opus"),
+        &OpusSettings::default(),
+        Some(2),
+        Some(4.0),
+    )
+    .join(" ");
+    assert!(a.contains("volume=+4.0dB"), "{a}");
+    assert!(a.contains("acompressor=threshold=0.126"), "{a}");
+}
+
+#[test]
 fn the_volume_target_defaults_and_lists_its_four_choices() {
     // The shipped default, and the number behind each label of the
     // Audio page combo.
