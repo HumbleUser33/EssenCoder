@@ -14,6 +14,7 @@ mod errtail;
 mod grain_pass;
 mod grain_tab;
 mod hdr_extract;
+mod hdr_extract_pass;
 mod hdr_tab;
 pub(crate) mod index_prewarm;
 mod mux_finalize;
@@ -85,7 +86,10 @@ pub enum WorkerEvent {
     /// source file directly (no filter, no pipe) - sent once per job either
     /// way, so a queued run (whose settings are frozen at add time) reports
     /// the same truth the page shows.
-    VpyScript { command: String, script: String },
+    VpyScript {
+        command: String,
+        script: String,
+    },
     /// One child process a job started: its stage label and the exact
     /// command line, in spawn order (the "Command lines" card -
     /// remote diagnosis without the log file, since 0.6.0).
@@ -1929,11 +1933,13 @@ mod tests {
     /// read yet (auto = nothing found), a probed HDR10 + DV + HDR10+ hybrid
     /// with every row on auto, forced values with a half-typed
     /// mastering text (red note, `auto` resets), a "use my file" path that
-    /// is not there, and a ticked box with no file chosen yet.
+    /// is not there, a ticked box with no file chosen yet, and the two
+    /// states of the standalone extraction pass (running, then finished
+    /// with its result lines).
     #[test]
     fn hdr_page_renders_its_states() {
         let ctx = crate::theme::test_context();
-        for state in 0..5u8 {
+        for state in 0..7u8 {
             let mut app = EssenCoderApp::default();
             if state >= 1 {
                 let mut info = essencoder_core::probe::VideoInfo {
@@ -1984,6 +1990,29 @@ mod tests {
                 // layer is used, and this still counts as "no edit".
                 app.encode.settings.hdr.custom_rpu = Some(String::new());
             }
+            if state >= 5 {
+                // The standalone extraction pass: the page only shows a
+                // slot whose source is the current one, so the fixture
+                // needs both. The paths display only - nothing reads them.
+                let src = std::path::PathBuf::from("C:\\test\\hdr-extract-slot.mkv");
+                app.encode.source = Some(src.clone());
+                if state == 5 {
+                    super::hdr_extract_pass::install_slot_for_test(src, None, vec![], false);
+                } else {
+                    super::hdr_extract_pass::install_slot_for_test(
+                        src,
+                        Some(super::hdr_extract_pass::HdrResult {
+                            dovi: Some(std::path::PathBuf::from("C:\\test\\hdrcache\\rpu-abc.bin")),
+                            hdr10plus: None,
+                        }),
+                        vec![
+                            "extracting the DV layer: cached hit".to_string(),
+                            "HDR10+ metadata: none found in this stream".to_string(),
+                        ],
+                        true,
+                    );
+                }
+            }
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                 let c = ui.ctx().clone();
                 egui::CentralPanel::default().show(ui, |ui| {
@@ -1992,6 +2021,9 @@ mod tests {
             });
             out.textures_delta.clear();
         }
+        // The extraction slot lives in a process-wide registry: drop it so
+        // later tests never see this fixture's source.
+        super::hdr_extract_pass::stop_current();
     }
 
     /// The "Preview the command line" snapshot of the AV1 page: fast pass

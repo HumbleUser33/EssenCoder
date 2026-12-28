@@ -153,6 +153,9 @@ impl EssenCoderApp {
         // `.lwi` is for another file): stop a running one. Its thread
         // removes any partial index the killed child left behind.
         index_prewarm::stop_current();
+        // Likewise the standalone HDR extraction: its tool reads the
+        // previous movie, so stop it (and drop the shown line) on a switch.
+        super::hdr_extract_pass::stop_current();
         // The film analysis (the Denoise page's "Analyze film") belongs to
         // the previous movie like the crop does: its verdict, ladder and
         // pictures describe another frame. Stop a running pass or master

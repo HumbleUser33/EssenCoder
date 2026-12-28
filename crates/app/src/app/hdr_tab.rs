@@ -49,6 +49,28 @@ impl EssenCoderApp {
             Some(i) if i.hdr.hdr10_plus => "detected".to_string(),
             Some(_) => "not detected".to_string(),
         };
+        // The standalone "Extract HDR metadata" pass: its slot (only shown
+        // for the current source), and whether a dynamic layer exists to
+        // extract at all (the button's enable state).
+        let ctx = ui.ctx().clone();
+        let source = self.encode.source.clone();
+        let hdr_view = super::hdr_extract_pass::active_slot()
+            .as_ref()
+            .filter(|s| source.as_ref().is_some_and(|src| s.source() == src))
+            .map(|s| s.view());
+        let hdr_running = hdr_view.as_ref().is_some_and(|(r, _, _)| *r);
+        let hdr_result = hdr_view.as_ref().and_then(|(_, res, _)| res.clone());
+        let hdr_lines = hdr_view.map(|(_, _, l)| l).unwrap_or_default();
+        let plan = self
+            .encode
+            .info
+            .as_ref()
+            .map(|i| essencoder_core::encode::dynamic_hdr_plan(&i.hdr, false));
+        let has_dynamic = plan
+            .as_ref()
+            .is_some_and(|p| p.extract_rpu || p.extract_hdr10plus);
+        let mut want_extract = false;
+        let mut want_cancel = false;
         // A "use my file" box whose path is not a readable file: shown
         // red under the field, and the worker logs the same fallback it
         // takes (so the page and the log never disagree).
@@ -284,6 +306,91 @@ impl EssenCoderApp {
                          one it must describe THIS movie - and note that the HDR10 static \
                          block above still comes from the source unless you type your own.",
                     );
+
+                    // Standalone extraction: run the encoder's own extraction
+                    // for this movie NOW (into the metadata cache), so the
+                    // files are in hand and the next encode starts warm - no
+                    // encode committed to. Cancellable; a missing tool or a
+                    // failed layer only shows a line, never an error state.
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if hdr_running {
+                            // The tools print no frame counter and an MP4
+                            // source first costs a full stream copy: the
+                            // sweep shows the pass is alive (same idiom as
+                            // the encode page's prep lanes).
+                            ui.ctx()
+                                .request_repaint_after(std::time::Duration::from_millis(90));
+                            ui.add(
+                                egui::ProgressBar::new(super::progress_ui::sweep_frac(ui))
+                                    .text("extracting HDR metadata...")
+                                    .fill(theme::lane_cool(false))
+                                    .desired_width(240.0),
+                            );
+                            if ui
+                                .button("Cancel")
+                                .on_hover_text("stop the extraction (kills the running tool)")
+                                .clicked()
+                            {
+                                want_cancel = true;
+                            }
+                        } else {
+                            let hover = if has_dynamic {
+                                "run dovi_tool / hdr10plus_tool on this movie now and keep the \
+                                 result in the metadata cache - the next encode of this film \
+                                 then skips the extraction. Same pipeline the encoder uses \
+                                 (MP4 sources go through an ffmpeg bitstream copy first)."
+                            } else if source.is_some() {
+                                "no Dolby Vision or HDR10+ metadata was detected in this source"
+                            } else {
+                                "open a movie first"
+                            };
+                            let btn = ui
+                                .add_enabled(
+                                    has_dynamic && source.is_some(),
+                                    egui::Button::new("Extract HDR metadata"),
+                                )
+                                .on_hover_text(hover);
+                            if btn.clicked() {
+                                want_extract = true;
+                            }
+                        }
+                    });
+                    // The outcome: what came out, and the tool's own last
+                    // lines so a skip or failure explains itself in place.
+                    if let Some(res) = &hdr_result {
+                        for (name, file) in [
+                            ("Dolby Vision RPU", res.dovi.as_deref()),
+                            ("HDR10+ JSON", res.hdr10plus.as_deref()),
+                        ] {
+                            if let Some(f) = file {
+                                ui.horizontal(|ui| {
+                                    ui.label(format!("{name}:"));
+                                    if ui
+                                        .button("Show file")
+                                        .on_hover_text("opens Explorer with this file selected")
+                                        .clicked()
+                                    {
+                                        let _ = std::process::Command::new("explorer.exe")
+                                            .args(["/select,", &f.display().to_string()])
+                                            .spawn();
+                                    }
+                                });
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(f.display().to_string())
+                                            .monospace()
+                                            .small(),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                        }
+                    }
+                    for line in hdr_lines.iter().rev().take(4) {
+                        ui.add(egui::Label::new(egui::RichText::new(line).weak().small()).wrap());
+                    }
                 });
 
                 if self.encode.info.is_none() {
@@ -294,6 +401,47 @@ impl EssenCoderApp {
                     );
                 }
             });
+
+        // ---- deferred: start / cancel the standalone extraction -----------
+        // The tool paths and the probe-derived flag are resolved here, not in
+        // the closure, so the thread gets owned `Send` values.
+        if want_cancel {
+            super::hdr_extract_pass::cancel_current();
+        }
+        if want_extract {
+            if let (Some(src), Some(plan)) = (self.encode.source.clone(), plan) {
+                let tools_dir = essencoder_tools::paths::tools_dir();
+                let ffmpeg = essencoder_tools::binary_path(
+                    &self.manifest,
+                    &tools_dir,
+                    "ffmpeg",
+                    "bin/ffmpeg.exe",
+                )
+                .filter(|p| p.is_file());
+                let req = super::hdr_extract_pass::HdrExtractReq {
+                    source: src,
+                    dovi_tool: essencoder_tools::binary_path(
+                        &self.manifest,
+                        &tools_dir,
+                        "dovi_tool",
+                        "",
+                    ),
+                    hdr10plus_tool: essencoder_tools::binary_path(
+                        &self.manifest,
+                        &tools_dir,
+                        "hdr10plus_tool",
+                        "",
+                    ),
+                    ffmpeg,
+                    annexb_detour: self.encode.info.as_ref().is_some_and(|v| {
+                        essencoder_core::encode::hevc_needs_annexb_detour(&v.format_name, &v.codec)
+                    }),
+                    want_dovi: plan.extract_rpu,
+                    want_hdr10plus: plan.extract_hdr10plus,
+                };
+                super::hdr_extract_pass::start(req, ctx);
+            }
+        }
     }
 }
 
