@@ -53,6 +53,9 @@ fn main() -> eframe::Result {
         println!("  EssenCoder.exe --index-prewarm <file>");
         println!("      build the shared LSMAS source index (the Video page's");
         println!("      background pre-warm) with no window - for the test scripts");
+        println!("  EssenCoder.exe --extract-hdr <file>");
+        println!("      the HDR page's standalone metadata extraction with no");
+        println!("      window (dovi_tool / hdr10plus_tool into the cache) - HDREX lines");
         println!("  EssenCoder.exe --audio-queue <audio.json> <file...>");
         println!("      [--audio-queue-cancel-after <secs>]");
         println!("      run the Audio page's Opus film queue with no window, one");
@@ -171,6 +174,17 @@ fn main() -> eframe::Result {
             std::process::exit(2);
         };
         std::process::exit(headless::run_index_prewarm(Path::new(path)));
+    }
+
+    // `--extract-hdr <source>`: run the HDR page's standalone "Extract HDR
+    // metadata" pass with no window, synchronously, for the end-to-end
+    // scripts (prints the pipeline's lines then HDREX ...).
+    if let Some(pos) = args.iter().position(|arg| arg == "--extract-hdr") {
+        let Some(path) = args.get(pos + 1) else {
+            eprintln!("usage: EssenCoder --extract-hdr <source>");
+            std::process::exit(2);
+        };
+        std::process::exit(headless::run_extract_hdr(Path::new(path)));
     }
 
     // `--audio-queue <audio-settings.json> <source...> [--audio-queue-cancel-after <secs>]`:

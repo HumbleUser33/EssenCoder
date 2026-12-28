@@ -91,6 +91,20 @@ fn registry() -> &'static Mutex<Option<Arc<HdrSlot>>> {
     REGISTRY.get_or_init(Default::default)
 }
 
+/// The headless `--extract-hdr` entry: the same run as the GUI thread,
+/// synchronously, no registry and no window. Returns what the pass produced
+/// plus its log lines, for the end-to-end script to read.
+pub(crate) fn run_blocking(req: HdrExtractReq) -> (HdrResult, Vec<String>) {
+    // dovi_tool / the ffmpeg detour read the source path from the child's
+    // cwd; make it absolute so a relative argument resolves for the caller.
+    let source = std::path::absolute(&req.source).unwrap_or_else(|_| req.source.clone());
+    let req = HdrExtractReq { source, ..req };
+    let slot = Arc::new(HdrSlot::new(req.source.clone()));
+    run(req, slot.clone(), egui::Context::default());
+    let (_running, result, lines) = slot.view();
+    (result.unwrap_or_default(), lines)
+}
+
 /// Counter behind the per-pass temp folder names (see `run`).
 static PASS_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -179,7 +193,6 @@ pub(crate) struct HdrExtractReq {
 /// Start a pass. Cancels any still-running one (a source switch). The HDR
 /// page only calls this when at least one dynamic layer was detected.
 pub(crate) fn start(req: HdrExtractReq, ctx: egui::Context) {
-    sweep_orphan_passes();
     let slot = Arc::new(HdrSlot::new(req.source.clone()));
     if let Some(old) = lock(registry()).replace(slot.clone()) {
         if !old.done() {
@@ -201,6 +214,10 @@ fn run(req: HdrExtractReq, slot: Arc<HdrSlot>, ctx: egui::Context) {
     // one starts, and the extraction helpers name their temps after the
     // base. The folder belongs to this pass alone, so it goes recursively
     // at the end - a killed child's partial Annex-B copy with it.
+    // Delete dead processes' leftover pass folders before laying down our
+    // own. Done inside `run`, the body both the GUI thread and the headless
+    // entry share, so no path can skip it.
+    sweep_orphan_passes();
     let seq = PASS_SEQ.fetch_add(1, Ordering::Relaxed);
     let pass_dir = hdr_extract_root().join(format!("pass-{}-{seq}", std::process::id()));
     if std::fs::create_dir_all(&pass_dir).is_err() {

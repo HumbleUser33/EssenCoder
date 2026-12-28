@@ -848,3 +848,65 @@ pub(crate) fn run_audio_queue(
     println!("AUDIOQ exit {code}");
     code
 }
+
+/// `--extract-hdr <source>`: run the HDR page's standalone "Extract HDR
+/// metadata" pass synchronously with no window (end-to-end scripts): the
+/// encoder's own extraction into `data/hdrcache`, cold or warm. Machine
+/// lines: the pipeline's own log lines verbatim, then `HDREX dovi <path>`
+/// / `HDREX hdr10plus <path>` for what was produced, and `HDREX exit
+/// <code>` (0 done - a missing layer is a logged line, not a failure;
+/// 2 setup error - no source, no tool installed, no dynamic layer found).
+pub(crate) fn run_extract_hdr(source: &Path) -> i32 {
+    let manifest =
+        match essencoder_core::ToolManifest::load(&essencoder_tools::paths::manifest_path()) {
+            Ok(manifest) => manifest,
+            Err(err) => {
+                eprintln!("error: loading the tool manifest: {err}");
+                return 2;
+            }
+        };
+    let tools_dir = essencoder_tools::paths::tools_dir();
+    let bin = |id: &str, name: &str| essencoder_tools::binary_path(&manifest, &tools_dir, id, name);
+    let Some(ffprobe) = bin("ffmpeg", "bin/ffprobe.exe") else {
+        eprintln!("error: ffprobe not found - install ffmpeg with the Tools page first");
+        return 2;
+    };
+    let info = match crate::app::probe_ffprobe(&ffprobe, source) {
+        Ok(info) => info,
+        Err(err) => {
+            eprintln!("error: probing {}: {err}", source.display());
+            return 2;
+        }
+    };
+    // Same plan the HDR page gates its button on (no test-encode flag:
+    // extraction is always real here).
+    let plan = essencoder_core::encode::dynamic_hdr_plan(&info.hdr, false);
+    if !(plan.extract_rpu || plan.extract_hdr10plus) {
+        eprintln!("HDREX exit 2 (no Dolby Vision or HDR10+ metadata in this source)");
+        return 2;
+    }
+    let req = crate::app::hdr_extract_pass::HdrExtractReq {
+        source: source.to_path_buf(),
+        dovi_tool: bin("dovi_tool", ""),
+        hdr10plus_tool: bin("hdr10plus_tool", ""),
+        ffmpeg: bin("ffmpeg", "bin/ffmpeg.exe").filter(|p| p.is_file()),
+        annexb_detour: essencoder_core::encode::hevc_needs_annexb_detour(
+            &info.format_name,
+            &info.codec,
+        ),
+        want_dovi: plan.extract_rpu,
+        want_hdr10plus: plan.extract_hdr10plus,
+    };
+    let (result, lines) = crate::app::hdr_extract_pass::run_blocking(req);
+    for line in &lines {
+        println!("{line}");
+    }
+    if let Some(f) = &result.dovi {
+        println!("HDREX dovi {}", f.display());
+    }
+    if let Some(f) = &result.hdr10plus {
+        println!("HDREX hdr10plus {}", f.display());
+    }
+    println!("HDREX exit 0");
+    0
+}

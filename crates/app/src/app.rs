@@ -14,7 +14,7 @@ mod errtail;
 mod grain_pass;
 mod grain_tab;
 mod hdr_extract;
-mod hdr_extract_pass;
+pub(crate) mod hdr_extract_pass;
 mod hdr_tab;
 pub(crate) mod index_prewarm;
 mod mux_finalize;
